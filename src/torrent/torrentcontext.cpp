@@ -349,6 +349,9 @@ bool TorrentContext::hasTorrent(Torrent *torrent)
  ******************************************************************************/
 bool TorrentContext::addTorrent(Torrent *torrent)
 {
+    if (!torrent) {
+        return false;
+    }
     try {
         if (!_addTorrent(torrent)) {
             torrent->setError(
@@ -359,8 +362,8 @@ bool TorrentContext::addTorrent(Torrent *torrent)
         return true;
     } catch (std::exception const& e) {
         qWarning() << "Caught exception in " << Q_FUNC_INFO << ": " << QString::fromUtf8(e.what());
+        return false;
     }
-    return false;
 }
 
 void TorrentContext::removeTorrent(Torrent *torrent)
@@ -796,14 +799,25 @@ void TorrentContext::archiveExistingFile(const QString &filename)
     }
 }
 
-void TorrentContext::writeTorrentFile(const QString &filename, QIODevice *data)
+bool TorrentContext::writeTorrentFile(const QString &filename, QIODevice *data)
 {
+    if (!data || !data->isOpen()) {
+        return false;
+    }
+
+    const QByteArray content = data->readAll();
+    if (content.isEmpty()) {
+        return false;
+    }
+
     archiveExistingFile(filename);
     QFile file(filename);
     if (file.open(QIODevice::WriteOnly)) {
         file.write(data->readAll());
         file.close();
+        return true;
     }
+    return false;
 }
 
 void TorrentContext::writeTorrentFileFromMagnet(
