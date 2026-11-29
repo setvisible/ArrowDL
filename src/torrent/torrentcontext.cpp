@@ -97,7 +97,7 @@ static QString localSource(const QString &source)
     // Url from app's argument
     auto url2 = QUrl::fromEncoded(source.toLocal8Bit());
     if (QFileInfo::exists(url2.path())) {
-        return fromPercentEncoding;
+        return url2.toLocalFile().isEmpty() ? url2.path() : url2.toLocalFile();
     }
 
     return {};
