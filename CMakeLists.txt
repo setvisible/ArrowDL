@@ -11,7 +11,6 @@ option(BUILD_LAUNCHER "Set to ON to build the Launcher (default)" ON)
 option(BUILD_MAIN_APPLICATION "Set to ON to build the Application (default)" ON)
 option(BUILD_TESTS "Set to ON to build test applications (default)" ON)
 
-set(Boost_ROOT "" CACHE PATH "Where to find Boost root (i.e. directory where the 'INSTALL' file is)")
 set(LibtorrentRasterbar_ROOT "" CACHE PATH "Where to find LibtorrentRasterbar root")
 set(OpenSSL_ROOT_DIR "" CACHE PATH "Where to find OpenSSL root")
 
@@ -131,9 +130,16 @@ message("")
 
 
 # ################################
+# Dependencies
+# ################################
+find_package(OpenSSLPreferablyFromQt6)
+
+
+# ################################
 # 3rd-party libraries
 # ################################
 add_subdirectory(${CMAKE_SOURCE_DIR}/3rd/google-gumbo-parser)
+add_subdirectory(${CMAKE_SOURCE_DIR}/3rd/boost)
 
 
 # ################################
@@ -152,16 +158,6 @@ configure_file(
 # ################################
 # other
 # ################################
-find_package(BoostForLibtorrent)
-find_package(OpenSSLPreferablyFromQt6)
-find_package(LibtorrentRasterbar)
-
-if(MSVC OR MSYS OR MINGW) # for detecting Windows compilers
-
-else() # MacOS or Unix Compilers
-    find_package(Threads REQUIRED)
-endif()
-
 message("------------------------------------------------------------------------")
 message("FYI, the project dependencies are found:")
 message(" - LibtorrentRasterbar_FOUND = ${LibtorrentRasterbar_FOUND}")
@@ -170,11 +166,6 @@ message(" - LibtorrentRasterbar_LIBRARIES = ${LibtorrentRasterbar_LIBRARIES}")
 message(" - LibtorrentRasterbar_INCLUDE_DIRS = ${LibtorrentRasterbar_INCLUDE_DIRS}")
 message(" - LibtorrentRasterbar_VERSION = ${LibtorrentRasterbar_VERSION}")
 message(" - LibtorrentRasterbar_OPENSSL_ENABLED = ${LibtorrentRasterbar_OPENSSL_ENABLED}")
-message("")
-message(" - Boost_FOUND = ${Boost_FOUND}")
-message(" - Boost_ROOT = ${Boost_ROOT}")
-message(" - Boost_INCLUDE_DIR = ${Boost_INCLUDE_DIR}")
-message(" - BOOST_VERSION_STR = ${BOOST_VERSION_STR}")
 message("")
 message(" - OpenSSL_ROOT_DIR = ${OpenSSL_ROOT_DIR}")
 message(" - OPENSSL_FOUND = ${OPENSSL_FOUND}")
@@ -189,6 +180,11 @@ message("")
 # Project
 # ################################
 # All the required libs for building the project, demos and tests
+# No problemo if it's more than the strictly necessary...
+set(Project_LIBRARIES
+    LibBoost
+)
+
 set(Project_INCLUDE_DIRS
     ${CMAKE_SOURCE_DIR}/include/
 )

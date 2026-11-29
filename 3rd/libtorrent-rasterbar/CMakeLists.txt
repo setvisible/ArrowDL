@@ -607,8 +607,10 @@ if (NOT WIN32)
 endif()
 
 target_link_libraries(torrent-rasterbar
-	PUBLIC
-		Threads::Threads
+    PUBLIC
+    LibBoost
+
+    Threads::Threads
 )
 
 # Unconditional platform-specific settings
@@ -805,14 +807,6 @@ if (dht)
 	)
 else()
 	target_compile_definitions(torrent-rasterbar PUBLIC TORRENT_DISABLE_DHT)
-endif()
-
-# Boost
-find_public_dependency(Boost REQUIRED)
-target_link_libraries(torrent-rasterbar PUBLIC Boost::headers)
-if (Boost_MAJOR_VERSION LESS_EQUAL 1 AND Boost_MINOR_VERSION LESS 69)
-	find_public_dependency(Boost REQUIRED COMPONENTS system)
-	target_link_libraries(torrent-rasterbar PUBLIC Boost::system)
 endif()
 
 if (exceptions)

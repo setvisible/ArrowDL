@@ -17,8 +17,6 @@ env:
   CXX_FLAGS_Project: "-Wall -Wextra -Wpedantic -Wvla -ftemplate-depth=512"
 
   BUILD_TYPE: "Release" # Customize the CMake build type here (Release, Debug, RelWithDebInfo, etc.)
-  BOOST_VERSION: 1.77.0
-  BOOST_PATH: ${{github.workspace}}/../install/boost/
   #rem qt_standard_project_setup()  was introduced in Qt 6.3.
   Qt6_VERSION: 6.5.3
   LibtorrentRasterbar_SOURCE_DIR: ${{github.workspace}}/3rd/libtorrent-rasterbar
@@ -95,9 +93,6 @@ jobs:
             qt_modules: ''
             Qt6_CUSTOM_INSTALL_PATH: "/home/runner/work/ArrowDL/qt/"
             DIRECTIVE_CMAKE_GENERATOR: ''
-            INSTALL_BOOST_PLATFORM_VERSION: '18.04'  # 18.04, 20.04 Rem: Ubuntu 20.04 doesn't have Boost 1.77.0
-            INSTALL_BOOST_TOOLSET: '' # gcc Rem: Setting the toolset with boost version < 1.78.0 may cause issues
-            INSTALL_BOOST_ARCH: '' # x86
           - os: windows-latest
             qt_host: 'windows'
             qt_target: 'desktop'
@@ -106,9 +101,6 @@ jobs:
             qt_modules: ''
             Qt6_CUSTOM_INSTALL_PATH: "D:\\a\\ArrowDL\\qt\\"
             DIRECTIVE_CMAKE_GENERATOR: '-G "MinGW Makefiles"'
-            INSTALL_BOOST_PLATFORM_VERSION: '2019' # 2019, 2022
-            INSTALL_BOOST_TOOLSET: '' # mingw, msvc Rem: Setting the toolset with boost version < 1.78.0 may cause issues
-            INSTALL_BOOST_ARCH: '' # x86
 
     runs-on: ${{matrix.os}}
 
@@ -256,30 +248,6 @@ jobs:
       if: ${{ matrix.os == 'windows-latest' }}
       run: makensis -HDRINFO
 
-    - name: Install Boost
-      uses: MarkusJx/install-boost@v2.6.0
-      id: install-boost
-      with:
-        boost_version: ${{env.BOOST_VERSION}}
-        boost_install_dir: ${{env.BOOST_PATH}}
-        platform_version: ${{matrix.INSTALL_BOOST_PLATFORM_VERSION}}
-        toolset: ${{matrix.INSTALL_BOOST_TOOLSET}}
-        arch: ${{matrix.INSTALL_BOOST_ARCH}}
-        cache: true
-
-    - name: List files in Boost (if Debug Logging is enabled)
-      if:  runner.debug == '1'
-      shell: bash
-      env:
-        Installed_Boost_VER: ${{ steps.install-boost.outputs.Boost_VER }}
-        Installed_Boost_ROOT: ${{ steps.install-boost.outputs.Boost_ROOT }}
-      run: |
-           echo "Installed version: ${{env.Installed_Boost_VER}}"
-           echo "Installation Dir: ${{env.Installed_Boost_ROOT}}"
-           echo ""
-           cd "${{env.Installed_Boost_ROOT}}"
-           ls -al
-
     - name: Install Qt
       uses: jurplel/install-qt-action@v4
       # Rem: Once installed, ${{env.QT_ROOT_DIR}} is set.
@@ -361,7 +329,6 @@ jobs:
     - name: Configure Libtorrent
       if: ${{ steps.cache-libtorrent.outputs.cache-hit != 'true' }}
       env:
-        Boost_ROOT: ${{ steps.install-boost.outputs.Boost_ROOT }}
         Qt6_Dir2: ${{env.QT_ROOT_DIR}}
         DIRECTIVE_CMAKE_GENERATOR: ${{matrix.DIRECTIVE_CMAKE_GENERATOR}}
         BUILD_TESTS: "OFF" # OFF because they take 10+ minutes to build and 776.74 sec to run tests on Ubuntu
@@ -376,7 +343,6 @@ jobs:
           -DCMAKE_PREFIX_PATH="${{env.Qt6_Dir2}}"
           -DCMAKE_CXX_FLAGS="${{env.CXX_FLAGS_Libtorrent}}"
           -DCMAKE_INSTALL_PREFIX="${{env.LibtorrentRasterbar_INSTALL_DIR}}"
-          -DBoost_ROOT:PATH="${{env.Boost_ROOT}}"
           -DBUILD_SHARED_LIBS=OFF
           -Dstatic_runtime=ON
           -Dbuild_tests=${{env.BUILD_TESTS}}
@@ -410,7 +376,6 @@ jobs:
 
     - name: Configure Project
       env:
-        Boost_ROOT: ${{ steps.install-boost.outputs.Boost_ROOT }}
         Qt6_Dir2: ${{env.QT_ROOT_DIR}}
         OpenSSL_ROOT_DIR: ${{ steps.qt6openssl.outputs.OpenSSL_ROOT_DIR }}
         DIRECTIVE_CMAKE_GENERATOR: ${{matrix.DIRECTIVE_CMAKE_GENERATOR}}
@@ -422,7 +387,6 @@ jobs:
           -DCMAKE_CXX_FLAGS="${{env.CXX_FLAGS_Project}}"
           -DCMAKE_INSTALL_PREFIX="${{env.Project_INSTALL_DIR}}"
           -DOpenSSL_ROOT_DIR="${{env.OpenSSL_ROOT_DIR}}"
-          -DBoost_ROOT:PATH="${{env.Boost_ROOT}}"
           -DLibtorrentRasterbar_ROOT:PATH="${{env.LibtorrentRasterbar_INSTALL_DIR}}"
           -DBUILD_LAUNCHER=ON
           -DBUILD_MAIN_APPLICATION=ON
