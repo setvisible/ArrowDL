@@ -19,18 +19,14 @@ env:
   BUILD_TYPE: "Release" # Customize the CMake build type here (Release, Debug, RelWithDebInfo, etc.)
   #rem qt_standard_project_setup()  was introduced in Qt 6.3.
   Qt6_VERSION: 6.5.3
-  LibtorrentRasterbar_SOURCE_DIR: ${{github.workspace}}/3rd/libtorrent-rasterbar
-  LibtorrentRasterbar_BUILD_DIR: ${{github.workspace}}/00/build/libtorrent-rasterbar
-  LibtorrentRasterbar_INSTALL_DIR: ${{github.workspace}}/00/install/libtorrent-rasterbar
-  #                                                      ^^
-  # HACK actions/cache@v3: using '/00/' instead of '/../': Relative pathing '.' and '..' is not allowed.
-  LibtorrentRasterbar_VERSION_FILE: ${{github.workspace}}/3rd/libtorrent-rasterbar/include/libtorrent/version.hpp
   Application_VERSION_FILE: ${{github.workspace}}/version
   Changelog_FILE_NAME: ${{github.workspace}}/00/GIT-CHANGELOG.txt
   Project_SOURCE_DIR: ${{github.workspace}}
   Project_BUILD_DIR: ${{github.workspace}}/00/build/project
   Project_INSTALL_DIR: ${{github.workspace}}/00/install/project
   Project_RELEASE_DIR: ${{github.workspace}}/00/release
+  #                                          ^^
+  # HACK actions/cache@v3: using '/00/' instead of '/../': Relative pathing '.' and '..' is not allowed.
 
 jobs:
   job-web-addons:
@@ -120,10 +116,6 @@ jobs:
 #           print("Relative pathing '.' and '..' is not allowed.")
 #           
 #           output_pairs = {
-#               'LibtorrentRasterbar_SOURCE_DIR': r"${{env.LibtorrentRasterbar_SOURCE_DIR}}",
-#               'LibtorrentRasterbar_BUILD_DIR': r"${{env.LibtorrentRasterbar_BUILD_DIR}}",
-#               'LibtorrentRasterbar_INSTALL_DIR': r"${{env.LibtorrentRasterbar_INSTALL_DIR}}",
-#               'LibtorrentRasterbar_VERSION_FILE': r"${{env.LibtorrentRasterbar_VERSION_FILE}}",
 #               'Application_VERSION_FILE': r"${{env.Application_VERSION_FILE}}",
 #               'Changelog_FILE_NAME': r"${{env.Changelog_FILE_NAME}}",
 #               'Project_SOURCE_DIR': r"${{env.Project_SOURCE_DIR}}",
@@ -147,8 +139,6 @@ jobs:
            import os
            
            directories = [
-               r"${{env.LibtorrentRasterbar_BUILD_DIR}}",
-               r"${{env.LibtorrentRasterbar_INSTALL_DIR}}",
                r"${{env.Project_BUILD_DIR}}",
                r"${{env.Project_INSTALL_DIR}}",
                r"${{env.Project_RELEASE_DIR}}",
@@ -165,40 +155,13 @@ jobs:
       shell: python
       run: |
            import os
-           import re
-           
-           regex_major = re.compile(r"#define LIBTORRENT_VERSION_MAJOR (?P<value>\d+)")
-           regex_minor = re.compile(r"#define LIBTORRENT_VERSION_MINOR (?P<value>\d+)")
-           regex_tiny = re.compile(r"#define LIBTORRENT_VERSION_TINY (?P<value>\d+)")
            
            with open(r"${{env.Application_VERSION_FILE}}", "rt") as my_file:
                version = my_file.readline()
                version = ''.join(version.split())
            
-           version_major = None
-           version_minor = None
-           version_tiny = None
-           
-           with open(r"${{env.LibtorrentRasterbar_VERSION_FILE}}", "rt") as my_file:
-               for line in my_file:
-                   x = regex_major.search(line)
-                   if x is not None:
-                       version_major = x.group('value')
-                   x = regex_minor.search(line)
-                   if x is not None:
-                       version_minor = x.group('value')
-                   x = regex_tiny.search(line)
-                   if x is not None:
-                       version_tiny = x.group('value')
-           
-           if version_major is not None and len(str(version_major)) > 0:
-               libtorrent_version = f"{version_major}.{version_minor}.{version_tiny}"
-           else:
-               libtorrent_version = ""
-           
            output_pairs = {
                'Application_VERSION': version,
-               'LibtorrentRasterbar_VERSION': libtorrent_version,
                'Application_Linux_NAME': f"ArrowDL_v{version}_x86_64",
                'Application_Windows_MinGW_x64_NAME': f"ArrowDL_v{version}_windows-mingw-x64",
            }
@@ -214,23 +177,9 @@ jobs:
     - name: Echo Versions
       env:
         Application_VERSION: ${{ steps.getversion.outputs.Application_VERSION }}
-        LibtorrentRasterbar_VERSION: ${{ steps.getversion.outputs.LibtorrentRasterbar_VERSION }}
       shell: bash # otherwise Windows uses Powershell
       run: |
            echo "Application_VERSION: '${{env.Application_VERSION}}'"
-           echo "LibtorrentRasterbar_VERSION: '${{env.LibtorrentRasterbar_VERSION}}'"
-
-    - name: Cache Libtorrent Static Libraries
-      uses: actions/cache@v5
-      id: cache-libtorrent
-      env:
-        LibtorrentRasterbar_VERSION: ${{ steps.getversion.outputs.LibtorrentRasterbar_VERSION }}
-      with:
-        key: libtorrent-rasterbar-${{ matrix.os }}-v${{env.LibtorrentRasterbar_VERSION}}
-        restore-keys: |
-          libtorrent-rasterbar-${{ matrix.os }}
-        path: |
-          ${{env.LibtorrentRasterbar_INSTALL_DIR}}
 
     - name: Install NSIS
       # Note: Github runners after windows-2022 don't include NSIS. NSIS must be installed manually
@@ -324,55 +273,6 @@ jobs:
       env:
         OpenSSL_ROOT_DIR: ${{ steps.qt6openssl.outputs.OpenSSL_ROOT_DIR }}
       run: cd "${{env.OpenSSL_ROOT_DIR}}" && ls -alR
-      
-
-    - name: Configure Libtorrent
-      if: ${{ steps.cache-libtorrent.outputs.cache-hit != 'true' }}
-      env:
-        Qt6_Dir2: ${{env.QT_ROOT_DIR}}
-        DIRECTIVE_CMAKE_GENERATOR: ${{matrix.DIRECTIVE_CMAKE_GENERATOR}}
-        BUILD_TESTS: "OFF" # OFF because they take 10+ minutes to build and 776.74 sec to run tests on Ubuntu
-        DEPRECATED_FUNCTIONS: "OFF" # OFF to remove deprecated functions
-        OPENSSL_INCLUDE_DIR: "${{ steps.qt6openssl.outputs.OpenSSL_ROOT_DIR }}/include"
-        OpenSSL_LIB_EAY: ${{ steps.qt6openssl.outputs.OpenSSL_LIB_EAY }}
-        OpenSSL_SSL_EAY: ${{ steps.qt6openssl.outputs.OpenSSL_SSL_EAY }}
-      working-directory: "${{env.LibtorrentRasterbar_BUILD_DIR}}"
-      run:
-        cmake "${{env.LibtorrentRasterbar_SOURCE_DIR}}"
-          ${{env.DIRECTIVE_CMAKE_GENERATOR}}
-          -DCMAKE_PREFIX_PATH="${{env.Qt6_Dir2}}"
-          -DCMAKE_CXX_FLAGS="${{env.CXX_FLAGS_Libtorrent}}"
-          -DCMAKE_INSTALL_PREFIX="${{env.LibtorrentRasterbar_INSTALL_DIR}}"
-          -DBUILD_SHARED_LIBS=OFF
-          -Dstatic_runtime=ON
-          -Dbuild_tests=${{env.BUILD_TESTS}}
-          -Ddeprecated-functions=${{env.DEPRECATED_FUNCTIONS}}
-          -DCMAKE_BUILD_TYPE="${{env.BUILD_TYPE}}"
-          -DOPENSSL_INCLUDE_DIR="${{env.OPENSSL_INCLUDE_DIR}}"
-          -DLIB_EAY="${{env.OpenSSL_LIB_EAY}}"
-          -DSSL_EAY="${{env.OpenSSL_SSL_EAY}}"
-
-    - name: Build Libtorrent
-      if: ${{ steps.cache-libtorrent.outputs.cache-hit != 'true' }}
-      working-directory: "${{env.LibtorrentRasterbar_BUILD_DIR}}"
-      run: cmake --build . --config "${{env.BUILD_TYPE}}"
-
-    - name: Test Libtorrent
-      if: ${{ steps.cache-libtorrent.outputs.cache-hit != 'true' }}
-      working-directory: "${{env.LibtorrentRasterbar_BUILD_DIR}}"
-      run: |
-           ctest -N  # -N gets the list of all the tests in CTest
-           ctest . --verbose
-
-    - name: Install Libtorrent
-      if: ${{ steps.cache-libtorrent.outputs.cache-hit != 'true' }}
-      working-directory: "${{env.LibtorrentRasterbar_BUILD_DIR}}"
-      run: cmake --build . --target install
-
-    - name: List files in Libtorrent (if Debug Logging is enabled)
-      if:  runner.debug == '1'
-      shell: bash
-      run: cd "${{env.LibtorrentRasterbar_INSTALL_DIR}}" && ls -alR
 
     - name: Configure Project
       env:
@@ -387,7 +287,6 @@ jobs:
           -DCMAKE_CXX_FLAGS="${{env.CXX_FLAGS_Project}}"
           -DCMAKE_INSTALL_PREFIX="${{env.Project_INSTALL_DIR}}"
           -DOpenSSL_ROOT_DIR="${{env.OpenSSL_ROOT_DIR}}"
-          -DLibtorrentRasterbar_ROOT:PATH="${{env.LibtorrentRasterbar_INSTALL_DIR}}"
           -DBUILD_LAUNCHER=ON
           -DBUILD_MAIN_APPLICATION=ON
           -DBUILD_TESTS=ON

@@ -11,7 +11,6 @@ option(BUILD_LAUNCHER "Set to ON to build the Launcher (default)" ON)
 option(BUILD_MAIN_APPLICATION "Set to ON to build the Application (default)" ON)
 option(BUILD_TESTS "Set to ON to build test applications (default)" ON)
 
-set(LibtorrentRasterbar_ROOT "" CACHE PATH "Where to find LibtorrentRasterbar root")
 set(OpenSSL_ROOT_DIR "" CACHE PATH "Where to find OpenSSL root")
 
 
@@ -140,6 +139,7 @@ find_package(OpenSSLPreferablyFromQt6)
 # ################################
 add_subdirectory(${CMAKE_SOURCE_DIR}/3rd/google-gumbo-parser)
 add_subdirectory(${CMAKE_SOURCE_DIR}/3rd/boost)
+add_subdirectory(${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar)
 
 
 # ################################
@@ -160,13 +160,6 @@ configure_file(
 # ################################
 message("------------------------------------------------------------------------")
 message("FYI, the project dependencies are found:")
-message(" - LibtorrentRasterbar_FOUND = ${LibtorrentRasterbar_FOUND}")
-message(" - LibtorrentRasterbar_ROOT = ${LibtorrentRasterbar_ROOT}")
-message(" - LibtorrentRasterbar_LIBRARIES = ${LibtorrentRasterbar_LIBRARIES}")
-message(" - LibtorrentRasterbar_INCLUDE_DIRS = ${LibtorrentRasterbar_INCLUDE_DIRS}")
-message(" - LibtorrentRasterbar_VERSION = ${LibtorrentRasterbar_VERSION}")
-message(" - LibtorrentRasterbar_OPENSSL_ENABLED = ${LibtorrentRasterbar_OPENSSL_ENABLED}")
-message("")
 message(" - OpenSSL_ROOT_DIR = ${OpenSSL_ROOT_DIR}")
 message(" - OPENSSL_FOUND = ${OPENSSL_FOUND}")
 message(" - OPENSSL_INCLUDE_DIRS = ${OPENSSL_INCLUDE_DIRS}")
@@ -183,6 +176,7 @@ message("")
 # No problemo if it's more than the strictly necessary...
 set(Project_LIBRARIES
     LibBoost
+    LibTorrent
 )
 
 set(Project_INCLUDE_DIRS
