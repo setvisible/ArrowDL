@@ -400,7 +400,14 @@ endif()
 if(MINGW)
     target_compile_options(LibTorrent
         PRIVATE
-            -Wa,-mbig-obj # Large COFF object support (MinGW)
+            # BUGFIX for GNU Binutils COFF string table limit
+            # we don't debug LibTorrent, so -O2 is fine
+            # without -O, there is  bigfile error in debug with :
+            # "${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/http_connection.cpp"
+            $<$<CONFIG:Debug>:-O2>
+
+            # Large COFF object support (MinGW)
+            -Wa,-mbig-obj
     )
 endif()
 
