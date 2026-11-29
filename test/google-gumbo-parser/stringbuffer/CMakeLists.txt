@@ -1,7 +1,5 @@
 set(MY_TEST_TARGET tst_stringbuffer)
 
-find_package(GoogleGumboParser REQUIRED)
-
 find_package(Qt6 REQUIRED COMPONENTS
     Core
     Test
@@ -20,9 +18,10 @@ add_executable(${MY_TEST_TARGET} WIN32
 )
 
 target_link_libraries(${MY_TEST_TARGET}
-    ${GoogleGumboParser_LIBRARIES}
-    Qt::Core
-    Qt::Test
+    PRIVATE
+        LibGoogleGumboParser
+        Qt::Core
+        Qt::Test
 )
 
 add_test(NAME ${MY_TEST_TARGET} COMMAND ${MY_TEST_TARGET})

@@ -5,8 +5,6 @@ else()
     set(TARGET_NAME "ArrowDL")
 endif()
 
-find_package(GoogleGumboParser REQUIRED)
-
 find_package(Qt6 REQUIRED COMPONENTS
     Core
     Gui
@@ -102,7 +100,7 @@ if(MSVC OR MSYS OR MINGW) # for detecting Windows compilers
 
     target_link_libraries(${TARGET_NAME}
         PRIVATE
-            ${GoogleGumboParser_LIBRARIES}
+            LibGoogleGumboParser
             ${LibtorrentRasterbar_LIBRARIES}
             wsock32
             ws2_32
@@ -128,7 +126,7 @@ else() # MacOS or Unix Compilers
 
     target_link_libraries(${TARGET_NAME}
         PRIVATE
-            ${GoogleGumboParser_LIBRARIES}
+            LibGoogleGumboParser
             ${LibtorrentRasterbar_LIBRARIES}
 
             Threads::Threads
