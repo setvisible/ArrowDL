@@ -5,6 +5,9 @@
 #
 #-------------------------------------------------
 
+# ------------------------------------------------
+# 1. Determine OpenSSL root directory
+# ------------------------------------------------
 if(NOT OpenSSL_ROOT_DIR)
 
     if(MSVC OR MSYS OR MINGW) # for detecting Windows compilers
@@ -15,66 +18,157 @@ if(NOT OpenSSL_ROOT_DIR)
 
         if(Qt6Core_DIR)
 
-            # Qt6Core_DIR: D:\a\project\my-qt\X.Y.Z\mingw_64\lib\cmake\Qt6Core
-            # TODO use cmake_path?
-            get_filename_component(Qt6_OPENSSL_DIR ${Qt6Core_DIR} DIRECTORY)
-            get_filename_component(Qt6_OPENSSL_DIR ${Qt6_OPENSSL_DIR} DIRECTORY) # like "cd ..". Move to parent directory.
-            get_filename_component(Qt6_OPENSSL_DIR ${Qt6_OPENSSL_DIR} DIRECTORY)
-            get_filename_component(Qt6_OPENSSL_DIR ${Qt6_OPENSSL_DIR} DIRECTORY)
-            get_filename_component(Qt6_OPENSSL_DIR ${Qt6_OPENSSL_DIR} DIRECTORY)
-            set(OpenSSL_ROOT_DIR "${Qt6_OPENSSL_DIR}/Tools/OpenSSLv3/Win_x64/")
+            # Qt6Core_DIR:
+            # D:\a\project\my-qt\X.Y.Z\mingw_64\lib\cmake\Qt6Core
+            # Qt6Core_DIR:
+            # .../Qt/6.5.3/mingw_64/lib/cmake/Qt6Core
+
+            get_filename_component(
+                Qt6_INSTALL_DIR
+                "${Qt6Core_DIR}/../../../../.."
+                ABSOLUTE
+            )
+
+            set(OpenSSL_ROOT_DIR
+                "${Qt6_INSTALL_DIR}/Tools/OpenSSLv3/Win_x64"
+            )
 
         endif()
 
     else() # MacOS or Unix Compilers
 
+        # Ubuntu / Linux
+        set(OpenSSL_ROOT_DIR "/usr")
+
     endif()
 
 endif()
 
-if(EXISTS "${OpenSSL_ROOT_DIR}/include/openssl/ssl.h")
 
-    if(MSVC OR MSYS OR MINGW) # for detecting Windows compilers
+# ------------------------------------------------
+# 2. Verify OpenSSL headers
+# ------------------------------------------------
 
-        set(OPENSSL_CRYPTO_LIBRARY "${OpenSSL_ROOT_DIR}/lib/libcrypto.lib" CACHE PATH "Location of the OpenSSL Crypto Lib")
-        set(OPENSSL_SSL_LIBRARY "${OpenSSL_ROOT_DIR}/lib/libssl.lib" CACHE PATH "Location of the OpenSSL SSL Lib")
-        set(OPENSSL_INCLUDE_DIRS "${OpenSSL_ROOT_DIR}/include" CACHE PATH "Location of the OpenSSL include files")
-        set(OPENSSL_CRYPTO_BIN "${OpenSSL_ROOT_DIR}/bin/libcrypto-3-x64.dll" CACHE PATH "Location of the OpenSSL Crypto DLL")
-        set(OPENSSL_SSL_BIN "${OpenSSL_ROOT_DIR}/bin/libssl-3-x64.dll" CACHE PATH "Location of the OpenSSL SSL DLL")
+set(OPENSSL_INCLUDE_DIRS
+    "${OpenSSL_ROOT_DIR}/include"
+)
 
-    else() # MacOS or Unix Compilers
+if(NOT EXISTS "${OPENSSL_INCLUDE_DIRS}/openssl/ssl.h")
+    message(FATAL_ERROR
+        "OpenSSL ssl.h not found:\n"
+        "  ${OPENSSL_INCLUDE_DIRS}/openssl/ssl.h\n"
+        "OpenSSL_ROOT_DIR = ${OpenSSL_ROOT_DIR}"
+    )
+endif()
 
-        # To use preinstalled libssl-dev in Ubuntu:
-        # OpenSSL_ROOT_DIR = '/usr'
-        set(OPENSSL_CRYPTO_LIBRARY "${OpenSSL_ROOT_DIR}/lib/x86_64-linux-gnu/libcrypto.so" CACHE PATH "Location of the OpenSSL Crypto Lib")
-        set(OPENSSL_SSL_LIBRARY "${OpenSSL_ROOT_DIR}/lib/x86_64-linux-gnu/libssl.so" CACHE PATH "Location of the OpenSSL SSL Lib")
-        set(OPENSSL_INCLUDE_DIRS "${OpenSSL_ROOT_DIR}/include" CACHE PATH "Location of the OpenSSL include files")
-        set(OPENSSL_CRYPTO_BIN "${OpenSSL_ROOT_DIR}/lib/x86_64-linux-gnu/libcrypto.so.3" CACHE PATH "Location of the OpenSSL Crypto DLL")
-        set(OPENSSL_SSL_BIN "${OpenSSL_ROOT_DIR}/lib/x86_64-linux-gnu/libssl.so.3" CACHE PATH "Location of the OpenSSL SSL DLL")
+if(NOT EXISTS "${OPENSSL_INCLUDE_DIRS}/openssl/opensslv.h")
+    message(FATAL_ERROR
+        "OpenSSL opensslv.h not found:\n"
+        "  ${OPENSSL_INCLUDE_DIRS}/openssl/opensslv.h"
+    )
+endif()
 
-        # ...or to build it from Qt:
-        # OpenSSL_ROOT_DIR = '~/work/ArrowDL/qt/Qt/Tools/OpenSSLv3/src'
-        # set(OPENSSL_CRYPTO_LIBRARY "${OpenSSL_ROOT_DIR}/lib/libcrypto.so" CACHE PATH "Location of the OpenSSL Crypto Lib")
-        # set(OPENSSL_SSL_LIBRARY "${OpenSSL_ROOT_DIR}/lib/libssl.so" CACHE PATH "Location of the OpenSSL SSL Lib")
-        # set(OPENSSL_INCLUDE_DIRS "${OpenSSL_ROOT_DIR}/include" CACHE PATH "Location of the OpenSSL include files")
-        # set(OPENSSL_CRYPTO_BIN "${OpenSSL_ROOT_DIR}/lib/libcrypto.so.3" CACHE PATH "Location of the OpenSSL Crypto DLL")
-        # set(OPENSSL_SSL_BIN "${OpenSSL_ROOT_DIR}/lib/libssl.so.3" CACHE PATH "Location of the OpenSSL SSL DLL")
 
-    endif()
+# ------------------------------------------------
+# 3. Determine libraries
+# ------------------------------------------------
 
-    set(OPENSSL_FOUND True)
-    set(LIB_EAY ${OPENSSL_CRYPTO_LIBRARY})
-    set(SSL_EAY ${OPENSSL_SSL_LIBRARY})
+if(MSVC OR MSYS OR MINGW)
+
+    set(OPENSSL_CRYPTO_LIBRARY
+        "${OpenSSL_ROOT_DIR}/lib/libcrypto.lib"
+    )
+
+    set(OPENSSL_SSL_LIBRARY
+        "${OpenSSL_ROOT_DIR}/lib/libssl.lib"
+    )
+
+    set(OPENSSL_CRYPTO_BIN
+        "${OpenSSL_ROOT_DIR}/bin/libcrypto-3-x64.dll"
+    )
+
+    set(OPENSSL_SSL_BIN
+        "${OpenSSL_ROOT_DIR}/bin/libssl-3-x64.dll"
+    )
 
 else()
 
-    message("Can't find OpenSSL with Qt6.")
-    message("The path doesn't exist: '${OpenSSL_ROOT_DIR}'.")
-    message("Tip: OpenSSL's libs and source code must be installed explicitly, see Qt's Tools options.")
+    set(OPENSSL_CRYPTO_LIBRARY
+        "${OpenSSL_ROOT_DIR}/lib/x86_64-linux-gnu/libcrypto.so"
+    )
+
+    set(OPENSSL_SSL_LIBRARY
+        "${OpenSSL_ROOT_DIR}/lib/x86_64-linux-gnu/libssl.so"
+    )
+
+    set(OPENSSL_CRYPTO_BIN
+        "${OpenSSL_ROOT_DIR}/lib/x86_64-linux-gnu/libcrypto.so.3"
+    )
+
+    set(OPENSSL_SSL_BIN
+        "${OpenSSL_ROOT_DIR}/lib/x86_64-linux-gnu/libssl.so.3"
+    )
 
 endif()
 
-#if(NOT OPENSSL_FOUND)
-# Rem: This package points to the system's OpenSSL, but doesn't give the INCLUDE DIR.
-#    find_package(OpenSSL REQUIRED)
-#endif()
+
+# ------------------------------------------------
+# 4. Verify libraries
+# ------------------------------------------------
+
+if(NOT EXISTS "${OPENSSL_CRYPTO_LIBRARY}")
+    message(FATAL_ERROR
+        "OpenSSL Crypto library not found:\n"
+        "  ${OPENSSL_CRYPTO_LIBRARY}"
+    )
+endif()
+
+if(NOT EXISTS "${OPENSSL_SSL_LIBRARY}")
+    message(FATAL_ERROR
+        "OpenSSL SSL library not found:\n"
+        "  ${OPENSSL_SSL_LIBRARY}"
+    )
+endif()
+
+
+# ------------------------------------------------
+# 5. Export variables
+# ------------------------------------------------
+
+set(OPENSSL_INCLUDE_DIRS
+    "${OPENSSL_INCLUDE_DIRS}"
+    CACHE PATH "OpenSSL include directory" FORCE
+)
+
+set(OPENSSL_CRYPTO_LIBRARY
+    "${OPENSSL_CRYPTO_LIBRARY}"
+    CACHE FILEPATH "OpenSSL Crypto library" FORCE
+)
+
+set(OPENSSL_SSL_LIBRARY
+    "${OPENSSL_SSL_LIBRARY}"
+    CACHE FILEPATH "OpenSSL SSL library" FORCE
+)
+
+set(LIB_EAY "${OPENSSL_CRYPTO_LIBRARY}")
+set(SSL_EAY "${OPENSSL_SSL_LIBRARY}")
+
+set(OPENSSL_FOUND TRUE)
+set(OpenSSL_FOUND TRUE)
+
+
+# ------------------------------------------------
+# 6. Display configuration
+# ------------------------------------------------
+
+message(STATUS "----------------------------------------")
+message(STATUS "OpenSSL configuration")
+message(STATUS "----------------------------------------")
+message(STATUS "OpenSSL_ROOT_DIR       = ${OpenSSL_ROOT_DIR}")
+message(STATUS "OPENSSL_INCLUDE_DIRS   = ${OPENSSL_INCLUDE_DIRS}")
+message(STATUS "OPENSSL_CRYPTO_LIBRARY = ${OPENSSL_CRYPTO_LIBRARY}")
+message(STATUS "OPENSSL_SSL_LIBRARY    = ${OPENSSL_SSL_LIBRARY}")
+message(STATUS "OPENSSL_CRYPTO_BIN     = ${OPENSSL_CRYPTO_BIN}")
+message(STATUS "OPENSSL_SSL_BIN        = ${OPENSSL_SSL_BIN}")
+message(STATUS "OPENSSL_FOUND          = ${OPENSSL_FOUND}")
+message(STATUS "----------------------------------------")
