@@ -1,7 +1,5 @@
 set(MY_TEST_TARGET tst_vector)
 
-find_package(GoogleGumboParser REQUIRED)
-
 find_package(Qt6 REQUIRED COMPONENTS
     Core
     Test
@@ -19,10 +17,11 @@ add_executable(${MY_TEST_TARGET} WIN32
     ${MY_TEST_SOURCES}
 )
 
-target_link_libraries(${MY_TEST_TARGET} PRIVATE
-    ${GoogleGumboParser_LIBRARIES}
-    Qt::Core
-    Qt::Test
+target_link_libraries(${MY_TEST_TARGET} 
+    PRIVATE
+        LibGoogleGumboParser
+        Qt::Core
+        Qt::Test
 )
 
 add_test(NAME ${MY_TEST_TARGET} COMMAND ${MY_TEST_TARGET})

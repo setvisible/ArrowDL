@@ -21,6 +21,7 @@
 #include <Torrent/Utils>
 #include <Torrent/WorkerThread>
 
+#include <QtCore/QBuffer>
 #include <QtCore/QDir>
 #include <QtCore/QFileInfo>
 #include <QtCore/QUrl>
@@ -97,7 +98,7 @@ static QString localSource(const QString &source)
     // Url from app's argument
     auto url2 = QUrl::fromEncoded(source.toLocal8Bit());
     if (QFileInfo::exists(url2.path())) {
-        return fromPercentEncoding;
+        return url2.toLocalFile().isEmpty() ? url2.path() : url2.toLocalFile();
     }
 
     return {};
@@ -348,6 +349,9 @@ bool TorrentContext::hasTorrent(Torrent *torrent)
  ******************************************************************************/
 bool TorrentContext::addTorrent(Torrent *torrent)
 {
+    if (!torrent) {
+        return false;
+    }
     try {
         if (!_addTorrent(torrent)) {
             torrent->setError(
@@ -358,8 +362,8 @@ bool TorrentContext::addTorrent(Torrent *torrent)
         return true;
     } catch (std::exception const& e) {
         qWarning() << "Caught exception in " << Q_FUNC_INFO << ": " << QString::fromUtf8(e.what());
+        return false;
     }
-    return false;
 }
 
 void TorrentContext::removeTorrent(Torrent *torrent)
@@ -760,10 +764,16 @@ void TorrentContext::onNetworkReplyFinished()
         return;
     }
 
+    QByteArray data = reply->readAll();
+
     reply->deleteLater();
 
     auto torrentFile = torrent->localFullFileName(); // destination
-    writeTorrentFile(torrentFile, reply);
+
+    QBuffer buffer(&data);
+    buffer.open(QIODevice::ReadOnly);
+
+    writeTorrentFile(torrentFile, &buffer);
     /*
      * The .torrent file is immediately loaded after being written,
      * so that the program ensures the file is correctly written
@@ -789,14 +799,25 @@ void TorrentContext::archiveExistingFile(const QString &filename)
     }
 }
 
-void TorrentContext::writeTorrentFile(const QString &filename, QIODevice *data)
+bool TorrentContext::writeTorrentFile(const QString &filename, QIODevice *data)
 {
+    if (!data || !data->isOpen()) {
+        return false;
+    }
+
+    const QByteArray content = data->readAll();
+    if (content.isEmpty()) {
+        return false;
+    }
+
     archiveExistingFile(filename);
     QFile file(filename);
     if (file.open(QIODevice::WriteOnly)) {
         file.write(data->readAll());
         file.close();
+        return true;
     }
+    return false;
 }
 
 void TorrentContext::writeTorrentFileFromMagnet(
@@ -950,10 +971,9 @@ bool TorrentContext::_addTorrent(Torrent *torrent) // resumeTorrent
             // is the only known property of the torrent. i.e. you don't have a
             // .torrent file nor a magnet link.
 
-            auto s = source.toLocal8Bit().data();
-            lt::sha1_hash h1(s);
+            auto bytes = source.toLocal8Bit();
+            lt::sha1_hash h1(bytes.constData());
             lt::info_hash_t infohashes(h1);
-            lt::add_torrent_params p;
             p.info_hashes = infohashes;
         }
 
