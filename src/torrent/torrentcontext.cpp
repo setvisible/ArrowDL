@@ -21,6 +21,7 @@
 #include <Torrent/Utils>
 #include <Torrent/WorkerThread>
 
+#include <QtCore/QBuffer>
 #include <QtCore/QDir>
 #include <QtCore/QFileInfo>
 #include <QtCore/QUrl>
@@ -760,10 +761,16 @@ void TorrentContext::onNetworkReplyFinished()
         return;
     }
 
+    QByteArray data = reply->readAll();
+
     reply->deleteLater();
 
     auto torrentFile = torrent->localFullFileName(); // destination
-    writeTorrentFile(torrentFile, reply);
+
+    QBuffer buffer(&data);
+    buffer.open(QIODevice::ReadOnly);
+
+    writeTorrentFile(torrentFile, &buffer);
     /*
      * The .torrent file is immediately loaded after being written,
      * so that the program ensures the file is correctly written
