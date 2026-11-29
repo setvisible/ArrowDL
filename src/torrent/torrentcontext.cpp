@@ -950,10 +950,9 @@ bool TorrentContext::_addTorrent(Torrent *torrent) // resumeTorrent
             // is the only known property of the torrent. i.e. you don't have a
             // .torrent file nor a magnet link.
 
-            auto s = source.toLocal8Bit().data();
-            lt::sha1_hash h1(s);
+            auto bytes = source.toLocal8Bit();
+            lt::sha1_hash h1(bytes.constData());
             lt::info_hash_t infohashes(h1);
-            lt::add_torrent_params p;
             p.info_hashes = infohashes;
         }
 
