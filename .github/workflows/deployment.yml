@@ -236,7 +236,7 @@ jobs:
       # Note: Github runners after windows-2022 don't include NSIS. NSIS must be installed manually
       # Source: https://github.com/NSIS-Dev/ci-examples/blob/main/.github/workflows/windows-latest.yml
       if: ${{ matrix.os == 'windows-latest' }}
-      uses: repolevedavaj/install-nsis@v1.1.0
+      uses: repolevedavaj/install-nsis@v1.3.0
       with:
         nsis-version: '3.12'
 
