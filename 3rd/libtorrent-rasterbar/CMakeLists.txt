@@ -240,6 +240,8 @@ target_link_libraries(LibTorrent
     LibBoost
 
     Threads::Threads
+    ${OPENSSL_CRYPTO_LIBRARY}
+    ${OPENSSL_SSL_LIBRARY}
 )
 
 target_compile_definitions(LibTorrent
@@ -357,8 +359,8 @@ endif()
 if (WIN32)
     target_link_libraries(LibTorrent
         PUBLIC
-            # wsock32  # Winsock 1.1 (from Windows 95 / NT 3.5)
-            # mswsock  # Winsock extensions (specific to Microsoft)
+            wsock32    # Winsock 1.1 (from Windows 95 / NT 3.5)
+            mswsock    # Winsock extensions (specific to Microsoft)
             ws2_32     # Winsock 2.x
             Iphlpapi   # IP Helper API
             # debug
@@ -367,8 +369,6 @@ if (WIN32)
             bcrypt     # required by the DHT, libtorrent-rasterbar >= 2.0.9
 
             crypt32    # required by openssl
-            ${OPENSSL_CRYPTO_LIBRARY}
-            ${OPENSSL_SSL_LIBRARY}
     )
 
     target_compile_definitions(LibTorrent
