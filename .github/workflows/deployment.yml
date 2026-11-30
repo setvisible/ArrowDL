@@ -300,6 +300,10 @@ jobs:
       continue-on-error: true
       working-directory: "${{env.Project_BUILD_DIR}}"
       timeout-minutes: 15
+      env:
+        # GitHub Actions executes Linux tests on a runner without X11 graphic server.
+        # To solve it, Qt provides a dedicated 'offscreen' plugin that fakes the missing server.
+        QT_QPA_PLATFORM: ${{ matrix.os == 'ubuntu-latest' && 'offscreen' || '' }}
       run: |
            ctest -N  # -N gets the list of all the tests in CTest
            ctest . --verbose --timeout 120
