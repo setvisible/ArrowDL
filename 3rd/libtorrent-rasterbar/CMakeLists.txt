@@ -355,6 +355,45 @@ if (NOT WIN32)
 endif()
 
 
+if(CMAKE_CXX_COMPILER_ID MATCHES Clang)
+    target_compile_options(LibTorrent
+        PRIVATE
+        -Weverything
+        -Wno-c++98-compat-pedantic
+        -Wno-c++11-compat-pedantic
+        -Wno-padded
+        -Wno-alloca
+        -Wno-global-constructors
+        -Wno-exit-time-destructors
+        -Wno-weak-vtables
+        -Wno-return-std-move-in-c++11
+        -Wno-unsafe-buffer-usage
+        -Wno-unknown-warning-option
+    )
+elseif(CMAKE_CXX_COMPILER_ID MATCHES GNU)
+    target_compile_options(LibTorrent
+        PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Wvla
+        -Wno-noexcept-type
+        -Wno-format-zero-length
+        -ftemplate-depth=512
+    )
+elseif(MSVC)
+    target_compile_options(LibTorrent
+        PRIVATE
+        /W4
+
+        /wd4251 # C4251: Member needs DLL interface
+        /wd4268 # C4268: Const static data zero-initialized
+        /wd4275 # C4275: Non-DLL base class used
+        /wd4373 # C4373: Virtual override const/volatile diff
+        /wd4503 # C4503: Decorated name length exceeded
+    )
+endif()
+
 # Unconditional platform-specific settings
 if (WIN32)
     target_link_libraries(LibTorrent
