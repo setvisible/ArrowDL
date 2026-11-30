@@ -299,9 +299,10 @@ jobs:
     - name: Test Project
       continue-on-error: true
       working-directory: "${{env.Project_BUILD_DIR}}"
+      timeout-minutes: 15
       run: |
            ctest -N  # -N gets the list of all the tests in CTest
-           ctest . --verbose
+           ctest . --verbose --timeout 120
 
     - name: Install Project
       working-directory: "${{env.Project_BUILD_DIR}}"
