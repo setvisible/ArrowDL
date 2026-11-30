@@ -123,23 +123,24 @@ public:
 
     auto operator<=>(const TorrentFileMetaInfo&) const = default;
 
+    qsizetype bytesTotal = 0;
+    qsizetype bytesOffset = 0;
+
+    quint32 crc32FilePathHash = 0;
+
+    QString fileName = {};
+    QString filePath = {};
+
     QString hash = {}; // unique identifier
 
     QDateTime modifiedTime = {};
 
     QString symlink = {};
-    QString fileName = {};
-    QString filePath = {};
 
     QString shortFilePath() const;
 
     bool isPathAbsolute = false;
     bool isPadFile = false;
-
-    qsizetype bytesTotal = 0;
-    qsizetype bytesOffset = 0;
-
-    quint32 crc32FilePathHash = 0;
 
     Flags flags;
 
