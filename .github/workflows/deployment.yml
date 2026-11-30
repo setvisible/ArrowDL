@@ -96,7 +96,7 @@ jobs:
             qt_tools: 'tools_opensslv3_x64'
             qt_modules: ''
             Qt6_CUSTOM_INSTALL_PATH: "D:\\a\\ArrowDL\\qt\\"
-            DIRECTIVE_CMAKE_GENERATOR: '-G "MinGW Makefiles"'
+            DIRECTIVE_CMAKE_GENERATOR: '-G Ninja'
 
     runs-on: ${{matrix.os}}
 
