@@ -93,10 +93,10 @@ jobs:
             qt_host: 'windows'
             qt_target: 'desktop'
             qt_arch: 'win64_mingw'
-            qt_tools: 'tools_opensslv3_x64'
+            qt_tools: 'tools_mingw90 tools_opensslv3_x64'  # 90=1120 ; force install tools_mingw1120
             qt_modules: ''
             Qt6_CUSTOM_INSTALL_PATH: "D:\\a\\ArrowDL\\qt\\"
-            DIRECTIVE_CMAKE_GENERATOR: '-G "MinGW Makefiles"'
+            DIRECTIVE_CMAKE_GENERATOR: '-G Ninja'
 
     runs-on: ${{matrix.os}}
 
@@ -202,7 +202,7 @@ jobs:
       # Rem: Once installed, ${{env.QT_ROOT_DIR}} is set.
       # https://ddalcino.github.io/aqt-list-server/
       with:
-        aqtversion: '==3.1.*'
+        aqtversion: '==3.3.*'
         version: ${{env.Qt6_VERSION}}
         dir: ${{matrix.Qt6_CUSTOM_INSTALL_PATH}}
         host: ${{matrix.qt_host}}
@@ -211,7 +211,7 @@ jobs:
         tools: ${{matrix.qt_tools}}
         modules: ${{matrix.qt_modules}}
         cache: true
-        add-tools-to-path: false  # WIP migration v3 to v4
+        add-tools-to-path: true
 
     # Rem: this step was commented because it's too expensive:
     # - name: List files in Qt (if Debug Logging is enabled)
@@ -222,6 +222,58 @@ jobs:
     #   #   "/home/runner/work/ArrowDL/qt/Qt/6.3.1/gcc_64"
     #   #   "D:\a\ArrowDL\qt\Qt\6.3.1\mingw_64"
     #
+    - name: Diagnose MinGW toolchain
+      if: matrix.os == 'windows-latest'
+      # Rem: there are 2 g++.exe installed on the machine
+      # - one by Qt toolchain : D:\a\ArrowDL\qt\Qt\Tools\mingw1120_64\bin\g++.exe
+      # - one by default      : C:\mingw64\bin\g++.exe
+      shell: python
+      run: |
+           import os
+           import shutil
+           import subprocess
+           import sys
+           
+           print("========== PATH ==========")
+           for i, path in enumerate(os.environ["PATH"].split(os.pathsep)):
+               print(f"{i:02}: {path}")
+           
+           print("")
+           print("========== COMPILERS ==========")
+           for compiler in ("gcc", "g++", "ld", "ar", "windres"):
+               path = shutil.which(compiler)
+               print(f"\n{compiler}: {path}")
+               if not path:
+                   raise RuntimeError(f"{compiler} not found in PATH")
+               subprocess.run(
+                   [path, "--version"],
+                   check=True
+               )
+           
+           print("")
+           print("========== Qt Tools ==========")
+           tools = os.environ["IQTA_TOOLS"]
+           print("Tools directory:", tools)
+           for name in os.listdir(tools):
+               print(" -", name)
+           
+           print("")
+           print("=== Selected GCC ===")
+           gcc = shutil.which("gcc")
+           gxx = shutil.which("g++")
+           print("gcc:", gcc)
+           print("g++:", gxx)
+           if not gcc or not gxx:
+               raise RuntimeError("MinGW compiler not found")
+           
+           subprocess.run([gcc, "--version"], check=True)
+           subprocess.run([gxx, "-v"], check=True)
+           
+           if "mingw1120_64" not in gcc.lower():
+               raise RuntimeError(
+                   f"Wrong MinGW compiler selected: {gcc}"
+               )
+
     - name: Find OpenSSL in Qt6
       # The thing is that "env.QT_ROOT_DIR" is defined only at runtime, *after* install-qt-action has run.
       id: qt6openssl
@@ -274,6 +326,45 @@ jobs:
         OpenSSL_ROOT_DIR: ${{ steps.qt6openssl.outputs.OpenSSL_ROOT_DIR }}
       run: cd "${{env.OpenSSL_ROOT_DIR}}" && ls -alR
 
+    - name: Setup Qt MinGW compiler
+      if: matrix.os == 'windows-latest'
+      shell: python
+      run: |
+           import os
+           import shutil
+           
+           qt_root = os.environ["QT_ROOT_DIR"]
+           
+           mingw = os.path.normpath(
+               os.path.join(qt_root, "..", "..", "Tools", "mingw1120_64", "bin")
+           )
+           
+           gcc = os.path.join(mingw, "gcc.exe")
+           gxx = os.path.join(mingw, "g++.exe")
+           
+           if not os.path.isfile(gcc) or not os.path.isfile(gxx):
+               raise RuntimeError(f"Qt MinGW not found: {mingw}")
+           
+           with open(os.environ["GITHUB_PATH"], "a") as f:
+               f.write(mingw + "\n")
+           
+           print("Using Qt MinGW:", mingw)
+           shutil.which("gcc")
+
+    - name: Clean CMake cache
+      shell: python
+      run: |
+           import os
+           import shutil
+           build_dir = r"${{env.Project_BUILD_DIR}}"
+           if os.path.isdir(build_dir):
+               print(f"Removing CMake build directory: {build_dir}")
+               shutil.rmtree(build_dir)
+           else:
+               print(f"Build directory does not exist: {build_dir}")
+           os.makedirs(build_dir, exist_ok=True)
+           print("CMake build directory ready.")
+
     - name: Configure Project
       env:
         Qt6_Dir2: ${{env.QT_ROOT_DIR}}
@@ -299,9 +390,14 @@ jobs:
     - name: Test Project
       continue-on-error: true
       working-directory: "${{env.Project_BUILD_DIR}}"
+      timeout-minutes: 15
+      env:
+        # GitHub Actions executes Linux tests on a runner without X11 graphic server.
+        # To solve it, Qt provides a dedicated 'offscreen' plugin that fakes the missing server.
+        QT_QPA_PLATFORM: ${{ matrix.os == 'ubuntu-latest' && 'offscreen' || '' }}
       run: |
            ctest -N  # -N gets the list of all the tests in CTest
-           ctest . --verbose
+           ctest . --verbose --timeout 120
 
     - name: Install Project
       working-directory: "${{env.Project_BUILD_DIR}}"
@@ -442,35 +538,35 @@ jobs:
 
     - name: Download Chromium Addon
       continue-on-error: true
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: artifact_chromium
         path: "${{env.Project_RELEASE_DIR}}"
 
     - name: Download Firefox Addon
       continue-on-error: true
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: artifact_firefox
         path: "${{env.Project_RELEASE_DIR}}"
 
     - name: Download Linux Portable
       continue-on-error: true
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: artifact_linux_portable
         path: "${{env.Project_RELEASE_DIR}}"
 
     - name: Download Windows MinGW 64 Portable
       continue-on-error: true
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: artifact_windows_mingw_64_portable
         path: "${{env.Project_RELEASE_DIR}}"
 
     - name: Download Windows 64 Installer
       continue-on-error: true
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: artifact_windows_64_installer
         path: "${{env.Project_RELEASE_DIR}}"

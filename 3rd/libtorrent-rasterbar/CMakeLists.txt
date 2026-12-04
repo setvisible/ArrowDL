@@ -240,6 +240,8 @@ target_link_libraries(LibTorrent
     LibBoost
 
     Threads::Threads
+    ${OPENSSL_CRYPTO_LIBRARY}
+    ${OPENSSL_SSL_LIBRARY}
 )
 
 target_compile_definitions(LibTorrent
@@ -353,12 +355,82 @@ if (NOT WIN32)
 endif()
 
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(LibTorrent
+        PRIVATE
+        -Weverything
+        -Wno-c++98-compat-pedantic
+        -Wno-c++11-compat-pedantic
+        -Wno-padded
+        -Wno-alloca
+        -Wno-global-constructors
+        -Wno-exit-time-destructors
+        -Wno-weak-vtables
+        -Wno-return-std-move-in-c++11
+        -Wno-unsafe-buffer-usage
+        -Wno-unknown-warning-option
+    )
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+    target_compile_options(LibTorrent
+        PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Wvla
+        -Wno-noexcept-type
+        -Wno-format-zero-length
+        -ftemplate-depth=512
+    )
+elseif(MSVC)
+    target_compile_options(LibTorrent
+        PRIVATE
+        /W4
+
+        /wd4251 # C4251: Member needs DLL interface
+        /wd4268 # C4268: Const static data zero-initialized
+        /wd4275 # C4275: Non-DLL base class used
+        /wd4373 # C4373: Virtual override const/volatile diff
+        /wd4503 # C4503: Decorated name length exceeded
+    )
+endif()
+
+# -----------------------------------------------------------------------------
+# Debug configuration
+# LibTorrent does not need debug symbols.
+# The application using LibTorrent keeps its debug symbols.
+# -----------------------------------------------------------------------------
+if(MINGW)
+    target_compile_options(LibTorrent
+        PRIVATE
+        # no debug information
+        $<$<CONFIG:Debug>:-g0>
+
+        # BUGFIX for GNU Binutils COFF string table limit
+        # we don't debug LibTorrent, so -O2 is fine
+        # without -O, there is  bigfile error in debug with :
+        # "${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/http_connection.cpp"
+        $<$<CONFIG:Debug>:-O2>
+
+        # Large COFF object support (MinGW)
+        -Wa,-mbig-obj
+    )
+elseif(MSVC)
+    target_compile_options(LibTorrent
+        PRIVATE
+        $<$<CONFIG:Debug>:/O2>
+        $<$<CONFIG:Debug>:/Z7->
+    )
+endif()
+
+
+# -----------------------------------------------------------------------------
 # Unconditional platform-specific settings
+# -----------------------------------------------------------------------------
 if (WIN32)
     target_link_libraries(LibTorrent
         PUBLIC
-            # wsock32  # Winsock 1.1 (from Windows 95 / NT 3.5)
-            # mswsock  # Winsock extensions (specific to Microsoft)
+            wsock32    # Winsock 1.1 (from Windows 95 / NT 3.5)
+            mswsock    # Winsock extensions (specific to Microsoft)
             ws2_32     # Winsock 2.x
             Iphlpapi   # IP Helper API
             # debug
@@ -367,8 +439,6 @@ if (WIN32)
             bcrypt     # required by the DHT, libtorrent-rasterbar >= 2.0.9
 
             crypt32    # required by openssl
-            ${OPENSSL_CRYPTO_LIBRARY}
-            ${OPENSSL_SSL_LIBRARY}
     )
 
     target_compile_definitions(LibTorrent
@@ -395,13 +465,6 @@ if (WIN32)
                 LINK_FLAGS_RELEASE "/OPT:ICF=5 /OPT:REF"
         )
     endif()
-endif()
-
-if(MINGW)
-    target_compile_options(LibTorrent
-        PRIVATE
-            -Wa,-mbig-obj # Large COFF object support (MinGW)
-    )
 endif()
 
 if (APPLE)

@@ -248,46 +248,58 @@ void WorkerThread::signalizeAlert(lt::alert* a)
 {
     /* status_notification */
     if (auto s = lt::alert_cast<lt::torrent_removed_alert>(a)) {
+         Q_UNUSED(s)
         //QString hash = toString(s->info_hashes.get_best());
         //  emit torrentRemoved(hash);
     }
     else if (auto s = lt::alert_cast<lt::state_changed_alert>(a)) {
+        Q_UNUSED(s)
         //        lt::torrent_status::state_t oldStatus = s->prev_state;
         //        lt::torrent_status::state_t newStatus = s->state;
         //  emit torrentStateChanged(oldState, newState); // rem quel torrent ?
     }
     else if (auto s = lt::alert_cast<lt::hash_failed_alert>(a)) {
+        Q_UNUSED(s)
         //        int piece_index = (int)s->piece_index;
         //  emit pieceHashCheckFailed(piece_index);
     }
     else if (auto s = lt::alert_cast<lt::torrent_finished_alert>(a)) {
+        Q_UNUSED(s)
         //        emit torrentFinished();
     }
     else if (auto s = lt::alert_cast<lt::torrent_paused_alert>(a)) {
+        Q_UNUSED(s)
         //        emit torrentPaused();
     }
     else if (auto s = lt::alert_cast<lt::torrent_resumed_alert>(a)) {
+        Q_UNUSED(s)
         //        emit torrentResumed();
     }
     else if (auto s = lt::alert_cast<lt::torrent_checked_alert>(a)) {
+        Q_UNUSED(s)
         //        emit torrentChecked();
     }
     else if (auto s = lt::alert_cast<lt::fastresume_rejected_alert>(a)) {
+        Q_UNUSED(s)
         //        emit torrentFastResumeFailed();
     }
     else if (auto s = lt::alert_cast<lt::trackerid_alert>(a)) {
+        Q_UNUSED(s)
         //        emit trackeridReceived();
     }
     else if (auto s = lt::alert_cast<lt::torrent_error_alert>(a)) {
+        Q_UNUSED(s)
         //        emit torrentError();
     }
     else if (auto s = lt::alert_cast<lt::torrent_need_cert_alert>(a)) {
+        Q_UNUSED(s)
         //        emit torrentSSLError();
     }
     else if (auto s = lt::alert_cast<lt::add_torrent_alert>(a)) {
         onTorrentAdded(s->handle, s->params, s->error);
     }
     else if (auto s = lt::alert_cast<lt::state_update_alert>(a)) {
+        Q_UNUSED(s)
         /* Note: This alert is emitted very often (each loop) */
         // log(s);
         onStateUpdated(s->status);
@@ -295,13 +307,13 @@ void WorkerThread::signalizeAlert(lt::alert* a)
 
     // magnet extension
     else if (auto s = lt::alert_cast<lt::metadata_failed_alert>(a)) {
+        Q_UNUSED(s)
         //        emit metadataFailed();
         qWarning() << "metadata that was received was corrupt";
     }
     else if (auto s = lt::alert_cast<lt::metadata_received_alert>(a)) {
         onMetadataReceived(s->handle);
     }
-
 
     // IP
     else if (auto s = lt::alert_cast<lt::external_ip_alert>(a)) {
@@ -338,8 +350,6 @@ void WorkerThread::signalizeAlert(lt::alert* a)
     else if (auto s = lt::alert_cast<lt::dht_outgoing_get_peers_alert>(a)) {
         Q_UNUSED(s) //  emit dht_get_peers_Sent();
     }
-
-
 
     // Firewall error ?
     else if (auto s = lt::alert_cast<lt::udp_error_alert>(a)) {
@@ -396,7 +406,6 @@ void WorkerThread::signalizeAlert(lt::alert* a)
     else if (auto s = lt::alert_cast<lt::dht_sample_infohashes_alert>(a)) {
         Q_UNUSED(s) //  emit dht_sample_infohashes_alert();
     }
-
 
     /* stats_notification */
     else if (auto s = lt::alert_cast<lt::session_stats_alert>(a)) {
@@ -477,8 +486,6 @@ void WorkerThread::signalizeAlert(lt::alert* a)
     else if (auto s = lt::alert_cast<lt::cache_flushed_alert>(a)) {
         Q_UNUSED(s) //  emit cache_flushed();
     }
-
-
 
 
     /* file_progress_notification */

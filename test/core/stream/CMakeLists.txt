@@ -14,7 +14,7 @@ set(MY_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/test/utils/dummystreamfactory.cpp
 )
 
-add_executable(${MY_TEST_TARGET} WIN32
+add_executable(${MY_TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/tst_stream.cpp
     ${MY_TEST_SOURCES}
 )

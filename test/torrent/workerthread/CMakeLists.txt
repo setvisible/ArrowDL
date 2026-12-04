@@ -34,7 +34,7 @@ set(MY_TEST_HEADERS
     ${CMAKE_SOURCE_DIR}/src/torrent/workerthread.h
 )
 
-add_executable(${MY_TEST_TARGET} WIN32
+add_executable(${MY_TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/tst_workerthread.cpp
     ${MY_TEST_SOURCES}
     ${MY_TEST_HEADERS} # only to see headers in IDE-generated project.
