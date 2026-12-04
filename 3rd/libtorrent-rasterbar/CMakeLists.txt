@@ -355,7 +355,7 @@ if (NOT WIN32)
 endif()
 
 
-if(CMAKE_CXX_COMPILER_ID MATCHES Clang)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_compile_options(LibTorrent
         PRIVATE
         -Weverything
@@ -370,7 +370,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES Clang)
         -Wno-unsafe-buffer-usage
         -Wno-unknown-warning-option
     )
-elseif(CMAKE_CXX_COMPILER_ID MATCHES GNU)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
     target_compile_options(LibTorrent
         PRIVATE
         -Wall
@@ -394,7 +394,38 @@ elseif(MSVC)
     )
 endif()
 
+# -----------------------------------------------------------------------------
+# Debug configuration
+# LibTorrent does not need debug symbols.
+# The application using LibTorrent keeps its debug symbols.
+# -----------------------------------------------------------------------------
+if(MINGW)
+    target_compile_options(LibTorrent
+        PRIVATE
+        # no debug information
+        $<$<CONFIG:Debug>:-g0>
+
+        # BUGFIX for GNU Binutils COFF string table limit
+        # we don't debug LibTorrent, so -O2 is fine
+        # without -O, there is  bigfile error in debug with :
+        # "${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/http_connection.cpp"
+        $<$<CONFIG:Debug>:-O2>
+
+        # Large COFF object support (MinGW)
+        -Wa,-mbig-obj
+    )
+elseif(MSVC)
+    target_compile_options(LibTorrent
+        PRIVATE
+        $<$<CONFIG:Debug>:/O2>
+        $<$<CONFIG:Debug>:/Z7->
+    )
+endif()
+
+
+# -----------------------------------------------------------------------------
 # Unconditional platform-specific settings
+# -----------------------------------------------------------------------------
 if (WIN32)
     target_link_libraries(LibTorrent
         PUBLIC
@@ -434,20 +465,6 @@ if (WIN32)
                 LINK_FLAGS_RELEASE "/OPT:ICF=5 /OPT:REF"
         )
     endif()
-endif()
-
-if(MINGW)
-    target_compile_options(LibTorrent
-        PRIVATE
-            # BUGFIX for GNU Binutils COFF string table limit
-            # we don't debug LibTorrent, so -O2 is fine
-            # without -O, there is  bigfile error in debug with :
-            # "${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/http_connection.cpp"
-            $<$<CONFIG:Debug>:-O2>
-
-            # Large COFF object support (MinGW)
-            -Wa,-mbig-obj
-    )
 endif()
 
 if (APPLE)
