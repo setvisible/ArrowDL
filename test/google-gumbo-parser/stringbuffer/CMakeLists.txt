@@ -1,7 +1,5 @@
 set(MY_TEST_TARGET tst_stringbuffer)
 
-find_package(GoogleGumboParser REQUIRED)
-
 find_package(Qt6 REQUIRED COMPONENTS
     Core
     Test
@@ -14,15 +12,16 @@ set(MY_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/test/google-gumbo-parser/test_utils.cpp
 )
 
-add_executable(${MY_TEST_TARGET} WIN32
+add_executable(${MY_TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/tst_stringbuffer.cpp
     ${MY_TEST_SOURCES}
 )
 
 target_link_libraries(${MY_TEST_TARGET}
-    ${GoogleGumboParser_LIBRARIES}
-    Qt::Core
-    Qt::Test
+    PRIVATE
+        LibGoogleGumboParser
+        Qt::Core
+        Qt::Test
 )
 
 add_test(NAME ${MY_TEST_TARGET} COMMAND ${MY_TEST_TARGET})

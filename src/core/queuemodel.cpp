@@ -32,11 +32,13 @@ QueueModel::QueueModel(QObject *parent) : QAbstractTableModel(parent)
  ******************************************************************************/
 int QueueModel::rowCount(const QModelIndex &parent) const
 {
+    Q_UNUSED(parent)
     return m_jobs.count();
 }
 
 int QueueModel::columnCount(const QModelIndex &parent) const
 {
+    Q_UNUSED(parent)
     return COL_COUNT;
 }
 

@@ -65,7 +65,7 @@ set(MY_TEST_HEADERS
     ${CMAKE_SOURCE_DIR}/src/torrent/workerthread.h
 )
 
-add_executable(${MY_TEST_TARGET} WIN32
+add_executable(${MY_TEST_TARGET}
     ${CMAKE_CURRENT_SOURCE_DIR}/tst_scheduler.cpp
     ${MY_TEST_SOURCES}
     ${MY_TEST_HEADERS} # only to see headers in IDE-generated project.
@@ -73,54 +73,21 @@ add_executable(${MY_TEST_TARGET} WIN32
 
 target_include_directories(${MY_TEST_TARGET}
     PRIVATE
-        ${Boost_INCLUDE_DIR}
-        ${OPENSSL_INCLUDE_DIRS}
-        ${LibtorrentRasterbar_INCLUDE_DIRS}
-        ${Project_INCLUDE_DIRS}
-    )
+    ${Project_INCLUDE_DIRS}
+)
 
 target_compile_definitions(${MY_TEST_TARGET}
     PRIVATE
         WIN32_LEAN_AND_MEAN # prevent winsock1 to be included
-    )
+)
 
-if(MSVC OR MSYS OR MINGW) # for detecting Windows compilers
-
-    target_link_libraries(${MY_TEST_TARGET}
-        PRIVATE
-            ${LibtorrentRasterbar_LIBRARIES}
-            wsock32
-            ws2_32
-            Iphlpapi
-            # debug
-            # dbghelp
-
-            crypt32  # required by openssl
-            ${OPENSSL_CRYPTO_LIBRARY}
-            ${OPENSSL_SSL_LIBRARY}
-
-            Qt::Core
-            Qt::Widgets
-            Qt::Network
-            Qt::Test
-    )
-
-else() # MacOS or Unix Compilers
-
-    target_link_libraries(${MY_TEST_TARGET}
-        PRIVATE
-            ${LibtorrentRasterbar_LIBRARIES}
-            Threads::Threads
-
-            ${OPENSSL_CRYPTO_LIBRARY}
-            ${OPENSSL_SSL_LIBRARY}
-
-            Qt::Core
-            Qt::Widgets
-            Qt::Network
-            Qt::Test
-    )
-
-endif()
+target_link_libraries(${MY_TEST_TARGET}
+    PRIVATE
+        LibTorrent
+        Qt::Core
+        Qt::Widgets
+        Qt::Network
+        Qt::Test
+)
 
 add_test(NAME ${MY_TEST_TARGET} COMMAND ${MY_TEST_TARGET})

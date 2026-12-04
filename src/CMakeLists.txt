@@ -5,8 +5,6 @@ else()
     set(TARGET_NAME "ArrowDL")
 endif()
 
-find_package(GoogleGumboParser REQUIRED)
-
 find_package(Qt6 REQUIRED COMPONENTS
     Core
     Gui
@@ -47,7 +45,9 @@ set(MY_RC_FILE
     ${CMAKE_SOURCE_DIR}/src/resources_win.rc
 )
 
-add_executable(${TARGET_NAME} WIN32 # build a Win32 application, not a console application
+add_executable(${TARGET_NAME}
+    WIN32 # build a Win32 application, not a console application
+
     ${QTSINGLEAPPLICATION_SOURCES}
     ${MY_SOURCES}
     ${MY_FORMS}
@@ -56,11 +56,23 @@ add_executable(${TARGET_NAME} WIN32 # build a Win32 application, not a console a
     ${MY_RC_FILE}
 )
 
+
+set_target_properties(${TARGET_NAME}
+    PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+)
+target_compile_features(${TARGET_NAME} PRIVATE c_std_11) # C
+target_compile_features(${TARGET_NAME} PRIVATE cxx_std_20) # C++
+
+
 target_include_directories(${TARGET_NAME}
     PRIVATE
-        ${Boost_INCLUDE_DIR}
-        ${OPENSSL_INCLUDE_DIRS}
-        ${LibtorrentRasterbar_INCLUDE_DIRS}
         ${Project_INCLUDE_DIRS}
 )
 
@@ -96,51 +108,27 @@ qt_add_translations(${TARGET_NAME}
         ${CMAKE_SOURCE_DIR}/src/locale/arrowdl_zh_TW.ts  # Chinese (Taiwan)
     QM_FILES_OUTPUT_VARIABLE
         qm_files
+    )
+
+target_link_libraries(${TARGET_NAME}
+    PRIVATE
+        LibTorrent
+        LibGoogleGumboParser
+
+        Qt::Core
+        Qt::Gui
+        Qt::Network
+        Qt::Widgets
 )
 
 if(MSVC OR MSYS OR MINGW) # for detecting Windows compilers
 
     target_link_libraries(${TARGET_NAME}
         PRIVATE
-            ${GoogleGumboParser_LIBRARIES}
-            ${LibtorrentRasterbar_LIBRARIES}
-            wsock32
-            ws2_32
-            Iphlpapi
-            # debug
-            # dbghelp
-
-            bcrypt  # required by libtorrent-rasterbar >= 2.0.9
-
             version.dll # might be "C:/Windows/System32/version.dll" or "C:/Windows/SysWOW64/version.dll"
-
-            crypt32  # required by openssl
-            ${OPENSSL_CRYPTO_LIBRARY}
-            ${OPENSSL_SSL_LIBRARY}
-
-            Qt::Core
-            Qt::Gui
-            Qt::Network
-            Qt::Widgets
     )
 
 else() # MacOS or Unix Compilers
-
-    target_link_libraries(${TARGET_NAME}
-        PRIVATE
-            ${GoogleGumboParser_LIBRARIES}
-            ${LibtorrentRasterbar_LIBRARIES}
-
-            Threads::Threads
-
-            ${OPENSSL_CRYPTO_LIBRARY}
-            ${OPENSSL_SSL_LIBRARY}
-
-            Qt::Core
-            Qt::Gui
-            Qt::Network
-            Qt::Widgets
-    )
 
 endif()
 

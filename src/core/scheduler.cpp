@@ -46,8 +46,9 @@ using namespace Qt::Literals::StringLiterals;
  */
 Scheduler::Scheduler(QObject *parent) : QObject(parent)
     , m_queueModel(new QueueModel(this))
-    , m_networkManager(new NetworkManager(this))
     , m_snapshot(new Snapshot(this))
+    , m_networkManager(new NetworkManager(this))
+    , m_settings(nullptr)
     , m_metricsTimer(new QTimer(this))
 {
     connect(this, SIGNAL(jobFinished(AbstractJob*)), this, SLOT(startNext(AbstractJob*)));
