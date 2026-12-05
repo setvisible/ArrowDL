@@ -2,7 +2,7 @@
 // ssl/detail/io.hpp
 // ~~~~~~~~~~~~~~~~~
 //
-// Copyright (c) 2003-2021 Christopher M. Kohlhoff (chris at kohlhoff dot com)
+// Copyright (c) 2003-2026 Christopher M. Kohlhoff (chris at kohlhoff dot com)
 //
 // Distributed under the Boost Software License, Version 1.0. (See accompanying
 // file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
@@ -17,6 +17,7 @@
 
 #include <boost/asio/detail/config.hpp>
 
+#include <limits>
 #include <boost/asio/detail/base_from_cancellation_state.hpp>
 #include <boost/asio/detail/handler_tracking.hpp>
 #include <boost/asio/ssl/detail/engine.hpp>
@@ -27,8 +28,17 @@
 
 namespace boost {
 namespace asio {
+BOOST_ASIO_INLINE_NAMESPACE_BEGIN
 namespace ssl {
 namespace detail {
+
+struct transfer_unlimited
+{
+  std::size_t operator()(const boost::system::error_code& ec, std::size_t) const
+  {
+    return ec ? 0 : (std::numeric_limits<std::size_t>::max)();
+  }
+};
 
 template <typename Stream, typename Operation>
 std::size_t io(Stream& next_layer, stream_core& core,
@@ -44,8 +54,8 @@ std::size_t io(Stream& next_layer, stream_core& core,
     // the underlying transport.
     if (core.input_.size() == 0)
     {
-      core.input_ = boost::asio::buffer(core.input_buffer_,
-          next_layer.read_some(core.input_buffer_, io_ec));
+      core.input_ = boost::asio::buffer(core.input_buffer(),
+          next_layer.read_some(core.input_buffer(), io_ec));
       if (!ec)
         ec = io_ec;
     }
@@ -61,7 +71,8 @@ std::size_t io(Stream& next_layer, stream_core& core,
     // Get output data from the engine and write it to the underlying
     // transport.
     boost::asio::write(next_layer,
-        core.engine_.get_output(core.output_buffer_), io_ec);
+        core.engine_.get_output(core.output_buffer()),
+        transfer_unlimited(), io_ec);
     if (!ec)
       ec = io_ec;
 
@@ -73,24 +84,28 @@ std::size_t io(Stream& next_layer, stream_core& core,
     // Get output data from the engine and write it to the underlying
     // transport.
     boost::asio::write(next_layer,
-        core.engine_.get_output(core.output_buffer_), io_ec);
+        core.engine_.get_output(core.output_buffer()),
+        transfer_unlimited(), io_ec);
     if (!ec)
       ec = io_ec;
 
     // Operation is complete. Return result to caller.
     core.engine_.map_error_code(ec);
+    op.complete_sync(ec);
     return bytes_transferred;
 
   default:
 
     // Operation is complete. Return result to caller.
     core.engine_.map_error_code(ec);
+    op.complete_sync(ec);
     return bytes_transferred;
 
   } while (!ec);
 
   // Operation failed. Return result to caller.
   core.engine_.map_error_code(ec);
+  op.complete_sync(ec);
   return 0;
 }
 
@@ -108,11 +123,10 @@ public:
       start_(0),
       want_(engine::want_nothing),
       bytes_transferred_(0),
-      handler_(BOOST_ASIO_MOVE_CAST(Handler)(handler))
+      handler_(static_cast<Handler&&>(handler))
   {
   }
 
-#if defined(BOOST_ASIO_HAS_MOVE)
   io_op(const io_op& other)
     : boost::asio::detail::base_from_cancellation_state<Handler>(other),
       next_layer_(other.next_layer_),
@@ -128,20 +142,18 @@ public:
 
   io_op(io_op&& other)
     : boost::asio::detail::base_from_cancellation_state<Handler>(
-        BOOST_ASIO_MOVE_CAST(
-          boost::asio::detail::base_from_cancellation_state<Handler>)(
-            other)),
+        static_cast<
+          boost::asio::detail::base_from_cancellation_state<Handler>&&>(other)),
       next_layer_(other.next_layer_),
       core_(other.core_),
-      op_(BOOST_ASIO_MOVE_CAST(Operation)(other.op_)),
+      op_(static_cast<Operation&&>(other.op_)),
       start_(other.start_),
       want_(other.want_),
       ec_(other.ec_),
       bytes_transferred_(other.bytes_transferred_),
-      handler_(BOOST_ASIO_MOVE_CAST(Handler)(other.handler_))
+      handler_(static_cast<Handler&&>(other.handler_))
   {
   }
-#endif // defined(BOOST_ASIO_HAS_MOVE)
 
   void operator()(boost::system::error_code ec,
       std::size_t bytes_transferred = ~std::size_t(0), int start = 0)
@@ -177,8 +189,8 @@ public:
 
             // Start reading some data from the underlying transport.
             next_layer_.async_read_some(
-                boost::asio::buffer(core_.input_buffer_),
-                BOOST_ASIO_MOVE_CAST(io_op)(*this));
+                boost::asio::buffer(core_.input_buffer()),
+                static_cast<io_op&&>(*this));
           }
           else
           {
@@ -186,7 +198,7 @@ public:
                   __FILE__, __LINE__, Operation::tracking_name()));
 
             // Wait until the current read operation completes.
-            core_.pending_read_.async_wait(BOOST_ASIO_MOVE_CAST(io_op)(*this));
+            core_.pending_read_.async_wait(static_cast<io_op&&>(*this));
           }
 
           // Yield control until asynchronous operation completes. Control
@@ -210,8 +222,8 @@ public:
 
             // Start writing all the data to the underlying transport.
             boost::asio::async_write(next_layer_,
-                core_.engine_.get_output(core_.output_buffer_),
-                BOOST_ASIO_MOVE_CAST(io_op)(*this));
+                core_.engine_.get_output(core_.output_buffer()),
+                transfer_unlimited(), static_cast<io_op&&>(*this));
           }
           else
           {
@@ -219,7 +231,7 @@ public:
                   __FILE__, __LINE__, Operation::tracking_name()));
 
             // Wait until the current write operation completes.
-            core_.pending_write_.async_wait(BOOST_ASIO_MOVE_CAST(io_op)(*this));
+            core_.pending_write_.async_wait(static_cast<io_op&&>(*this));
           }
 
           // Yield control until asynchronous operation completes. Control
@@ -239,8 +251,8 @@ public:
                   __FILE__, __LINE__, Operation::tracking_name()));
 
             next_layer_.async_read_some(
-                boost::asio::buffer(core_.input_buffer_, 0),
-                BOOST_ASIO_MOVE_CAST(io_op)(*this));
+                boost::asio::buffer(core_.input_buffer(), 0),
+                static_cast<io_op&&>(*this));
 
             // Yield control until asynchronous operation completes. Control
             // resumes at the "default:" label below.
@@ -253,7 +265,7 @@ public:
           }
         }
 
-        default:
+        /* fall-through */ default:
         if (bytes_transferred == ~std::size_t(0))
           bytes_transferred = 0; // Timer cancellation, no data transferred.
         else if (!ec_)
@@ -265,7 +277,7 @@ public:
 
           // Add received data to the engine's input.
           core_.input_ = boost::asio::buffer(
-              core_.input_buffer_, bytes_transferred);
+              core_.input_buffer(), bytes_transferred);
           core_.input_ = core_.engine_.put_input(core_.input_);
 
           // Release any waiting read operations.
@@ -303,7 +315,7 @@ public:
 
           // Fall through to call handler.
 
-        default:
+        /* fall-through */ default:
 
           // Pass the result to the handler.
           op_.call_handler(handler_,
@@ -332,63 +344,12 @@ public:
 };
 
 template <typename Stream, typename Operation, typename Handler>
-inline asio_handler_allocate_is_deprecated
-asio_handler_allocate(std::size_t size,
-    io_op<Stream, Operation, Handler>* this_handler)
-{
-#if defined(BOOST_ASIO_NO_DEPRECATED)
-  boost_asio_handler_alloc_helpers::allocate(size, this_handler->handler_);
-  return asio_handler_allocate_is_no_longer_used();
-#else // defined(BOOST_ASIO_NO_DEPRECATED)
-  return boost_asio_handler_alloc_helpers::allocate(
-      size, this_handler->handler_);
-#endif // defined(BOOST_ASIO_NO_DEPRECATED)
-}
-
-template <typename Stream, typename Operation, typename Handler>
-inline asio_handler_deallocate_is_deprecated
-asio_handler_deallocate(void* pointer, std::size_t size,
-    io_op<Stream, Operation, Handler>* this_handler)
-{
-  boost_asio_handler_alloc_helpers::deallocate(
-      pointer, size, this_handler->handler_);
-#if defined(BOOST_ASIO_NO_DEPRECATED)
-  return asio_handler_deallocate_is_no_longer_used();
-#endif // defined(BOOST_ASIO_NO_DEPRECATED)
-}
-
-template <typename Stream, typename Operation, typename Handler>
 inline bool asio_handler_is_continuation(
     io_op<Stream, Operation, Handler>* this_handler)
 {
   return this_handler->start_ == 0 ? true
-    : boost_asio_handler_cont_helpers::is_continuation(this_handler->handler_);
-}
-
-template <typename Function, typename Stream,
-    typename Operation, typename Handler>
-inline asio_handler_invoke_is_deprecated
-asio_handler_invoke(Function& function,
-    io_op<Stream, Operation, Handler>* this_handler)
-{
-  boost_asio_handler_invoke_helpers::invoke(
-      function, this_handler->handler_);
-#if defined(BOOST_ASIO_NO_DEPRECATED)
-  return asio_handler_invoke_is_no_longer_used();
-#endif // defined(BOOST_ASIO_NO_DEPRECATED)
-}
-
-template <typename Function, typename Stream,
-    typename Operation, typename Handler>
-inline asio_handler_invoke_is_deprecated
-asio_handler_invoke(const Function& function,
-    io_op<Stream, Operation, Handler>* this_handler)
-{
-  boost_asio_handler_invoke_helpers::invoke(
-      function, this_handler->handler_);
-#if defined(BOOST_ASIO_NO_DEPRECATED)
-  return asio_handler_invoke_is_no_longer_used();
-#endif // defined(BOOST_ASIO_NO_DEPRECATED)
+    : BOOST_ASIO_VERSIONED_NAME(handler_cont_helpers)::is_continuation(
+        this_handler->handler_);
 }
 
 template <typename Stream, typename Operation, typename Handler>
@@ -412,13 +373,20 @@ struct associator<Associator,
   : Associator<Handler, DefaultCandidate>
 {
   static typename Associator<Handler, DefaultCandidate>::type get(
-      const ssl::detail::io_op<Stream, Operation, Handler>& h,
-      const DefaultCandidate& c = DefaultCandidate()) BOOST_ASIO_NOEXCEPT
+      const ssl::detail::io_op<Stream, Operation, Handler>& h) noexcept
+  {
+    return Associator<Handler, DefaultCandidate>::get(h.handler_);
+  }
+
+  static auto get(const ssl::detail::io_op<Stream, Operation, Handler>& h,
+      const DefaultCandidate& c) noexcept
+    -> decltype(Associator<Handler, DefaultCandidate>::get(h.handler_, c))
   {
     return Associator<Handler, DefaultCandidate>::get(h.handler_, c);
   }
 };
 
+BOOST_ASIO_INLINE_NAMESPACE_END
 } // namespace asio
 } // namespace boost
 

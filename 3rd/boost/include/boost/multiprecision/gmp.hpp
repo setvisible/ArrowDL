@@ -1,29 +1,51 @@
 ///////////////////////////////////////////////////////////////////////////////
-//  Copyright 2011 John Maddock. Distributed under the Boost
+//  Copyright 2011 John Maddock.
+//  Copyright 2021 Matt Borland. Distributed under the Boost
 //  Software License, Version 1.0. (See accompanying file
 //  LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
 
-#ifndef BOOST_MATH_ER_GMP_BACKEND_HPP
-#define BOOST_MATH_ER_GMP_BACKEND_HPP
+#ifndef BOOST_MP_GMP_HPP
+#define BOOST_MP_GMP_HPP
 
+#include <boost/multiprecision/detail/standalone_config.hpp>
 #include <boost/multiprecision/number.hpp>
 #include <boost/multiprecision/debug_adaptor.hpp>
 #include <boost/multiprecision/detail/integer_ops.hpp>
+#include <boost/multiprecision/detail/float128_functions.hpp>
 #include <boost/multiprecision/detail/digits.hpp>
 #include <boost/multiprecision/detail/atomic.hpp>
 #include <boost/multiprecision/detail/hash.hpp>
-#include <boost/math/special_functions/fpclassify.hpp>
+#include <boost/multiprecision/detail/no_exceptions_support.hpp>
+#include <boost/multiprecision/detail/assert.hpp>
+#include <boost/multiprecision/detail/fpclassify.hpp>
+#include <boost/multiprecision/detail/string_helpers.hpp>
+#include <algorithm>
+#include <cctype>
+#include <cfloat>
+#include <climits>
+#include <clocale>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <type_traits>
+#include <utility>
 
 //
 // Some includes we need from Boost.Math, since we rely on that library to provide these functions:
 //
+#ifdef BOOST_MP_MATH_AVAILABLE
 #include <boost/math/special_functions/asinh.hpp>
 #include <boost/math/special_functions/acosh.hpp>
 #include <boost/math/special_functions/atanh.hpp>
 #include <boost/math/special_functions/cbrt.hpp>
 #include <boost/math/special_functions/expm1.hpp>
 #include <boost/math/special_functions/gamma.hpp>
+#endif
 
 #ifdef BOOST_MSVC
 #pragma warning(push)
@@ -39,11 +61,6 @@
 #else
 #define BOOST_MP_MPIR_VERSION 0
 #endif
-
-#include <cctype>
-#include <cmath>
-#include <limits>
-#include <climits>
 
 namespace boost {
 namespace multiprecision {
@@ -84,8 +101,8 @@ template <unsigned digits10>
 struct gmp_float_imp
 {
 #ifdef BOOST_HAS_LONG_LONG
-   using signed_types = std::tuple<long, boost::long_long_type>          ;
-   using unsigned_types = std::tuple<unsigned long, boost::ulong_long_type>;
+   using signed_types = std::tuple<long, long long>          ;
+   using unsigned_types = std::tuple<unsigned long, unsigned long long>;
 #else
    using signed_types = std::tuple<long>         ;
    using unsigned_types = std::tuple<unsigned long>;
@@ -95,7 +112,7 @@ struct gmp_float_imp
 
    gmp_float_imp() noexcept
    {
-      m_data[0]._mp_d = 0; // uninitialized m_data
+      m_data[0]._mp_d = nullptr; // uninitialized m_data
       m_data[0]._mp_prec = 1;
    }
 
@@ -122,13 +139,13 @@ struct gmp_float_imp
       else
       {
          m_data[0] = o.m_data[0];
-         o.m_data[0]._mp_d = 0;
+         o.m_data[0]._mp_d = nullptr;
       }
    }
 
    gmp_float_imp& operator=(const gmp_float_imp& o)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
       {
          mpf_init2(m_data, preserve_source_precision() ? mpf_get_prec(o.data()) : boost::multiprecision::detail::digits10_2_2(get_default_precision()));
          mpf_set(m_data, o.m_data);
@@ -161,19 +178,19 @@ struct gmp_float_imp
 
 #ifdef BOOST_HAS_LONG_LONG
 #if defined(ULLONG_MAX) && (ULLONG_MAX == ULONG_MAX)
-   gmp_float_imp& operator=(boost::ulong_long_type i)
+   gmp_float_imp& operator=(unsigned long long i)
    {
       *this = static_cast<unsigned long>(i);
       return *this;
    }
 #else
-   gmp_float_imp& operator=(boost::ulong_long_type i)
+   gmp_float_imp& operator=(unsigned long long i)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
       {
          mpf_init2(m_data, multiprecision::detail::digits10_2_2(digits10 ? digits10 : (unsigned)get_default_precision()));
       }
-      boost::ulong_long_type mask  = ((((1uLL << (std::numeric_limits<unsigned long>::digits - 1)) - 1) << 1) | 1uLL);
+      unsigned long long mask  = ((((1uLL << (std::numeric_limits<unsigned long>::digits - 1)) - 1) << 1) | 1uLL);
       unsigned               shift = 0;
       mpf_t                  t;
       mpf_init2(t, multiprecision::detail::digits10_2_2(digits10 ? digits10 : (unsigned)get_default_precision()));
@@ -191,14 +208,14 @@ struct gmp_float_imp
       return *this;
    }
 #endif
-   gmp_float_imp& operator=(boost::long_long_type i)
+   gmp_float_imp& operator=(long long i)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
       {
          mpf_init2(m_data, multiprecision::detail::digits10_2_2(digits10 ? digits10 : (unsigned)get_default_precision()));
       }
       bool neg = i < 0;
-      *this    = static_cast<boost::ulong_long_type>(boost::multiprecision::detail::unsigned_abs(i));
+      *this    = static_cast<unsigned long long>(boost::multiprecision::detail::unsigned_abs(i));
       if (neg)
          mpf_neg(m_data, m_data);
       return *this;
@@ -206,7 +223,7 @@ struct gmp_float_imp
 #endif
    gmp_float_imp& operator=(unsigned long i)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
       {
          mpf_init2(m_data, multiprecision::detail::digits10_2_2(digits10 ? digits10 : (unsigned)get_default_precision()));
       }
@@ -215,29 +232,65 @@ struct gmp_float_imp
    }
    gmp_float_imp& operator=(long i)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
       {
          mpf_init2(m_data, multiprecision::detail::digits10_2_2(digits10 ? digits10 : (unsigned)get_default_precision()));
       }
       mpf_set_si(m_data, i);
       return *this;
    }
+#ifdef BOOST_HAS_INT128
+   gmp_float_imp& operator=(uint128_type i)
+   {
+      if (m_data[0]._mp_d == nullptr)
+      {
+         mpf_init2(m_data, multiprecision::detail::digits10_2_2(digits10 ? digits10 : (unsigned)get_default_precision()));
+      }
+      unsigned long      mask  = ((((1uLL << (std::numeric_limits<unsigned long>::digits - 1)) - 1) << 1) | 1uLL);
+      unsigned           shift = 0;
+      mpf_t              t;
+      mpf_init2(t, multiprecision::detail::digits10_2_2(digits10 ? digits10 : (unsigned)get_default_precision()));
+      mpf_set_ui(m_data, 0);
+      while (i)
+      {
+         mpf_set_ui(t, static_cast<unsigned long>(i & mask));
+         if (shift)
+            mpf_mul_2exp(t, t, shift);
+         mpf_add(m_data, m_data, t);
+         shift += std::numeric_limits<unsigned long>::digits;
+         i >>= std::numeric_limits<unsigned long>::digits;
+      }
+      mpf_clear(t);
+      return *this;
+   }
+   gmp_float_imp& operator=(int128_type i)
+   {
+      if (m_data[0]._mp_d == nullptr)
+      {
+         mpf_init2(m_data, multiprecision::detail::digits10_2_2(digits10 ? digits10 : (unsigned)get_default_precision()));
+      }
+      bool neg = i < 0;
+      *this    = static_cast<uint128_type>(boost::multiprecision::detail::unsigned_abs(i));
+      if (neg)
+         mpf_neg(m_data, m_data);
+      return *this;
+   }
+#endif
    gmp_float_imp& operator=(double d)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
       {
          mpf_init2(m_data, multiprecision::detail::digits10_2_2(digits10 ? digits10 : (unsigned)get_default_precision()));
       }
       mpf_set_d(m_data, d);
       return *this;
    }
-   gmp_float_imp& operator=(long double a)
+   template <class F>
+   gmp_float_imp& assign_float(F a)
    {
-      using std::floor;
-      using std::frexp;
-      using std::ldexp;
+      BOOST_MP_FLOAT128_USING using std::floor; using std::frexp; using std::ldexp;
 
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
       {
          mpf_init2(m_data, multiprecision::detail::digits10_2_2(digits10 ? digits10 : (unsigned)get_default_precision()));
       }
@@ -254,16 +307,16 @@ struct gmp_float_imp
          return *this;
       }
 
-      BOOST_ASSERT(!(boost::math::isinf)(a));
-      BOOST_ASSERT(!(boost::math::isnan)(a));
+      BOOST_MP_ASSERT(!BOOST_MP_ISINF(a));
+      BOOST_MP_ASSERT(!BOOST_MP_ISNAN(a));
 
       int         e;
-      long double f, term;
+      F f, term;
       mpf_set_ui(m_data, 0u);
 
       f = frexp(a, &e);
 
-      constexpr const int shift = std::numeric_limits<int>::digits - 1;
+      constexpr int shift = std::numeric_limits<int>::digits - 1;
 
       while (f)
       {
@@ -284,16 +337,53 @@ struct gmp_float_imp
          mpf_div_2exp(m_data, m_data, -e);
       return *this;
    }
+   gmp_float_imp& operator=(long double a)
+   {
+      return assign_float(a);
+   }
+#ifdef BOOST_HAS_FLOAT128
+   gmp_float_imp& operator= (float128_type a)
+   {
+      return assign_float(a);
+   }
+#endif
    gmp_float_imp& operator=(const char* s)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
       {
          mpf_init2(m_data, multiprecision::detail::digits10_2_2(digits10 ? digits10 : (unsigned)get_default_precision()));
       }
       if (s && (*s == '+'))
          ++s;  // Leading "+" sign not supported by mpf_set_str:
+      //
+      // Validate the string as mpf_set_str does a poor job of this:
+      //
+      static const char* digits = "0123456789";
+      const char* p = s;
+      if (*s == '-')
+         ++s;
+      s += boost::multiprecision::detail::find_first_not_of(s, s + std::strlen(s), digits);
+      std::lconv const* l = std::localeconv();
+      std::size_t len = strlen(l->decimal_point);
+      if (std::find(l->decimal_point, l->decimal_point + len, *s) != l->decimal_point + len)
+      {
+         ++s;
+         s += boost::multiprecision::detail::find_first_not_of(s, s + std::strlen(s), digits);
+      }
+      if ((*s == 'e') || (*s == 'E'))
+      {
+         ++s;
+         if ((*s == '+') || (*s == '-'))
+            ++s;
+         s += boost::multiprecision::detail::find_first_not_of(s, s + std::strlen(s), digits);
+      }
+      if(*s)
+         BOOST_MP_THROW_EXCEPTION(std::runtime_error(std::string("The string \"") + s + std::string("\"could not be interpreted as a valid floating point number.")));
+
+      s = p;
+
       if (0 != mpf_set_str(m_data, s, 10))
-         BOOST_THROW_EXCEPTION(std::runtime_error(std::string("The string \"") + s + std::string("\"could not be interpreted as a valid floating point number.")));
+         BOOST_MP_THROW_EXCEPTION(std::runtime_error(std::string("The string \"") + s + std::string("\"could not be interpreted as a valid floating point number.")));
       return *this;
    }
    void swap(gmp_float_imp& o) noexcept
@@ -302,7 +392,7 @@ struct gmp_float_imp
    }
    std::string str(std::streamsize digits, std::ios_base::fmtflags f) const
    {
-      BOOST_ASSERT(m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d);
 
       bool            scientific = (f & std::ios_base::scientific) == std::ios_base::scientific;
       bool            fixed      = (f & std::ios_base::fixed) == std::ios_base::fixed;
@@ -327,9 +417,9 @@ struct gmp_float_imp
       }
       else
       {
-         char* ps = mpf_get_str(0, &e, 10, static_cast<std::size_t>(digits), m_data);
+         char* ps = mpf_get_str(nullptr, &e, 10, static_cast<std::size_t>(digits), m_data);
          --e; // To match with what our formatter expects.
-         if (fixed && e != -1)
+         if (fixed)
          {
             // Oops we actually need a different number of digits to what we asked for:
             (*free_func_ptr)((void*)ps, std::strlen(ps) + 1);
@@ -338,7 +428,7 @@ struct gmp_float_imp
             {
                // We need to get *all* the digits and then possibly round up,
                // we end up with either "0" or "1" as the result.
-               ps = mpf_get_str(0, &e, 10, 0, m_data);
+               ps = mpf_get_str(nullptr, &e, 10, 0, m_data);
                --e;
                unsigned offset = *ps == '-' ? 1 : 0;
                if (ps[offset] > '5')
@@ -381,7 +471,7 @@ struct gmp_float_imp
             else if (digits > 0)
             {
                mp_exp_t old_e = e;
-               ps             = mpf_get_str(0, &e, 10, static_cast<std::size_t>(digits), m_data);
+               ps             = mpf_get_str(nullptr, &e, 10, static_cast<std::size_t>(digits), m_data);
                --e; // To match with what our formatter expects.
                if (old_e > e)
                {
@@ -391,13 +481,13 @@ struct gmp_float_imp
                   // example: cout << fixed << setprecision(3) << mpf_float_50("99.9809")
                   digits -= old_e - e;
                   (*free_func_ptr)((void*)ps, std::strlen(ps) + 1);
-                  ps = mpf_get_str(0, &e, 10, static_cast<std::size_t>(digits), m_data);
+                  ps = mpf_get_str(nullptr, &e, 10, static_cast<std::size_t>(digits), m_data);
                   --e; // To match with what our formatter expects.
                }
             }
             else
             {
-               ps = mpf_get_str(0, &e, 10, 1, m_data);
+               ps = mpf_get_str(nullptr, &e, 10, 1, m_data);
                --e;
                unsigned offset = *ps == '-' ? 1 : 0;
                ps[offset]      = '0';
@@ -419,22 +509,22 @@ struct gmp_float_imp
    }
    void negate() noexcept
    {
-      BOOST_ASSERT(m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d);
       mpf_neg(m_data, m_data);
    }
    int compare(const gmp_float<digits10>& o) const noexcept
    {
-      BOOST_ASSERT(m_data[0]._mp_d && o.m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d && o.m_data[0]._mp_d);
       return mpf_cmp(m_data, o.m_data);
    }
    int compare(long i) const noexcept
    {
-      BOOST_ASSERT(m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d);
       return mpf_cmp_si(m_data, i);
    }
    int compare(unsigned long i) const noexcept
    {
-      BOOST_ASSERT(m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d);
       return mpf_cmp_ui(m_data, i);
    }
    template <class V>
@@ -446,12 +536,12 @@ struct gmp_float_imp
    }
    mpf_t& data() noexcept
    {
-      BOOST_ASSERT(m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d);
       return m_data;
    }
    const mpf_t& data() const noexcept
    {
-      BOOST_ASSERT(m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d);
       return m_data;
    }
 
@@ -491,10 +581,29 @@ struct gmp_float_imp
    }
 };
 
-} // namespace detail
+class gmp_char_ptr
+{
+private:
+   char* ptr_val;
+   void* (*alloc_func_ptr)(size_t);
+   void* (*realloc_func_ptr)(void*, size_t, size_t);
+   void  (*free_func_ptr)(void*, size_t);
 
-struct gmp_int;
-struct gmp_rational;
+public:
+   gmp_char_ptr() = delete;
+   explicit gmp_char_ptr(char* val_) : ptr_val {val_}
+   {
+      mp_get_memory_functions(&alloc_func_ptr, &realloc_func_ptr, &free_func_ptr);
+   }
+   ~gmp_char_ptr() noexcept
+   {
+      (*free_func_ptr)((void*)ptr_val, sizeof(*ptr_val));
+      ptr_val = nullptr;
+   }
+   inline char* get() noexcept { return ptr_val; }
+};
+
+} // namespace detail
 
 template <unsigned digits10>
 struct gmp_float : public detail::gmp_float_imp<digits10>
@@ -505,9 +614,9 @@ struct gmp_float : public detail::gmp_float_imp<digits10>
    }
    gmp_float(const gmp_float& o) : detail::gmp_float_imp<digits10>(o) {}
    template <unsigned D>
-   gmp_float(const gmp_float<D>& o, typename std::enable_if<D <= digits10>::type* = 0);
+   gmp_float(const gmp_float<D>& o, typename std::enable_if<D <= digits10>::type* = nullptr);
    template <unsigned D>
-   explicit gmp_float(const gmp_float<D>& o, typename std::enable_if<!(D <= digits10)>::type* = 0);
+   explicit gmp_float(const gmp_float<D>& o, typename std::enable_if<!(D <= digits10)>::type* = nullptr);
    gmp_float(const gmp_int& o);
    gmp_float(const gmp_rational& o);
    gmp_float(const mpf_t val)
@@ -544,27 +653,27 @@ struct gmp_float : public detail::gmp_float_imp<digits10>
    gmp_float& operator=(const gmp_rational& o);
    gmp_float& operator=(const mpf_t val)
    {
-      if (this->m_data[0]._mp_d == 0)
+      if (this->m_data[0]._mp_d == nullptr)
          mpf_init2(this->m_data, multiprecision::detail::digits10_2_2(digits10));
       mpf_set(this->m_data, val);
       return *this;
    }
    gmp_float& operator=(const mpz_t val)
    {
-      if (this->m_data[0]._mp_d == 0)
+      if (this->m_data[0]._mp_d == nullptr)
          mpf_init2(this->m_data, multiprecision::detail::digits10_2_2(digits10));
       mpf_set_z(this->m_data, val);
       return *this;
    }
    gmp_float& operator=(const mpq_t val)
    {
-      if (this->m_data[0]._mp_d == 0)
+      if (this->m_data[0]._mp_d == nullptr)
          mpf_init2(this->m_data, multiprecision::detail::digits10_2_2(digits10));
       mpf_set_q(this->m_data, val);
       return *this;
    }
    template <class V>
-   gmp_float& operator=(const V& v)
+   typename std::enable_if<std::is_assignable<detail::gmp_float_imp<digits10>, V>::value, gmp_float&>::type operator=(const V& v)
    {
       *static_cast<detail::gmp_float_imp<digits10>*>(this) = v;
       return *this;
@@ -662,7 +771,7 @@ struct gmp_float<0> : public detail::gmp_float_imp<0>
    template <unsigned D>
    gmp_float& operator=(const gmp_float<D>& o)
    {
-      if (this->m_data[0]._mp_d == 0)
+      if (this->m_data[0]._mp_d == nullptr)
       {
          mpf_init2(this->m_data, preserve_related_precision() ? mpf_get_prec(o.data()) : multiprecision::detail::digits10_2_2(get_default_precision()));
       }
@@ -679,7 +788,7 @@ struct gmp_float<0> : public detail::gmp_float_imp<0>
    gmp_float& operator=(const gmp_rational& o);
    gmp_float& operator=(const mpf_t val)
    {
-      if (this->m_data[0]._mp_d == 0)
+      if (this->m_data[0]._mp_d == nullptr)
       {
          requested_precision = get_default_precision();
          mpf_init2(this->m_data, multiprecision::detail::digits10_2_2(requested_precision));
@@ -689,7 +798,7 @@ struct gmp_float<0> : public detail::gmp_float_imp<0>
    }
    gmp_float& operator=(const mpz_t val)
    {
-      if (this->m_data[0]._mp_d == 0)
+      if (this->m_data[0]._mp_d == nullptr)
       {
          requested_precision = get_default_precision();
          mpf_init2(this->m_data, multiprecision::detail::digits10_2_2(requested_precision));
@@ -699,7 +808,7 @@ struct gmp_float<0> : public detail::gmp_float_imp<0>
    }
    gmp_float& operator=(const mpq_t val)
    {
-      if (this->m_data[0]._mp_d == 0)
+      if (this->m_data[0]._mp_d == nullptr)
       {
          requested_precision = get_default_precision();
          mpf_init2(this->m_data, multiprecision::detail::digits10_2_2(requested_precision));
@@ -708,7 +817,7 @@ struct gmp_float<0> : public detail::gmp_float_imp<0>
       return *this;
    }
    template <class V>
-   gmp_float& operator=(const V& v)
+   typename std::enable_if<std::is_assignable<detail::gmp_float_imp<0>, V>::value, gmp_float&>::type operator=(const V& v)
    {
       constexpr unsigned d10 = std::is_floating_point<V>::value ?
          std::numeric_limits<V>::digits10 :
@@ -746,7 +855,7 @@ struct gmp_float<0> : public detail::gmp_float_imp<0>
    }
    //
    // Variable precision options:
-   // 
+   //
    static variable_precision_options default_variable_precision_options()noexcept
    {
       return get_global_default_options();
@@ -825,7 +934,7 @@ template <unsigned D1, unsigned D2>
 inline void eval_divide(gmp_float<D1>& result, const gmp_float<D2>& o)
 {
    if (eval_is_zero(o))
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
    mpf_div(result.data(), result.data(), o.data());
 }
 template <unsigned digits10>
@@ -847,29 +956,36 @@ template <unsigned digits10>
 inline void eval_divide(gmp_float<digits10>& result, unsigned long i)
 {
    if (i == 0)
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
    mpf_div_ui(result.data(), result.data(), i);
 }
 template <unsigned digits10>
 inline void eval_add(gmp_float<digits10>& result, long i)
 {
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (i > 0)
-      mpf_add_ui(result.data(), result.data(), i);
-   else
-      mpf_sub_ui(result.data(), result.data(), boost::multiprecision::detail::unsigned_abs(i));
+      mpf_add_ui(result.data(), result.data(), static_cast<local_uint_type>(i));
+   else if (i < 0)
+      mpf_sub_ui(result.data(), result.data(), static_cast<local_uint_type>(-i));
 }
 template <unsigned digits10>
 inline void eval_subtract(gmp_float<digits10>& result, long i)
 {
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (i > 0)
-      mpf_sub_ui(result.data(), result.data(), i);
-   else
-      mpf_add_ui(result.data(), result.data(), boost::multiprecision::detail::unsigned_abs(i));
+      mpf_sub_ui(result.data(), result.data(), static_cast<local_uint_type>(i));
+   else if (i < 0)
+      mpf_add_ui(result.data(), result.data(), static_cast<local_uint_type>(-i));
 }
 template <unsigned digits10>
 inline void eval_multiply(gmp_float<digits10>& result, long i)
 {
-   mpf_mul_ui(result.data(), result.data(), boost::multiprecision::detail::unsigned_abs(i));
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
+   mpf_mul_ui(result.data(), result.data(), static_cast<local_uint_type>(boost::multiprecision::detail::unsigned_abs(i)));
+
    if (i < 0)
       mpf_neg(result.data(), result.data());
 }
@@ -877,8 +993,12 @@ template <unsigned digits10>
 inline void eval_divide(gmp_float<digits10>& result, long i)
 {
    if (i == 0)
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
-   mpf_div_ui(result.data(), result.data(), boost::multiprecision::detail::unsigned_abs(i));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
+   mpf_div_ui(result.data(), result.data(), static_cast<local_uint_type>(boost::multiprecision::detail::unsigned_abs(i)));
+
    if (i < 0)
       mpf_neg(result.data(), result.data());
 }
@@ -911,13 +1031,15 @@ inline void eval_add(gmp_float<D1>& a, unsigned long x, const gmp_float<D2>& y)
 template <unsigned D1, unsigned D2>
 inline void eval_add(gmp_float<D1>& a, long x, const gmp_float<D2>& y)
 {
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (x < 0)
    {
-      mpf_ui_sub(a.data(), boost::multiprecision::detail::unsigned_abs(x), y.data());
+      mpf_ui_sub(a.data(), static_cast<local_uint_type>(-x), y.data());
       mpf_neg(a.data(), a.data());
    }
    else
-      mpf_add_ui(a.data(), y.data(), x);
+      mpf_add_ui(a.data(), y.data(), static_cast<local_uint_type>(x));
 }
 template <unsigned D1, unsigned D2, unsigned D3>
 inline void eval_subtract(gmp_float<D1>& a, const gmp_float<D2>& x, const gmp_float<D3>& y)
@@ -932,10 +1054,12 @@ inline void eval_subtract(gmp_float<D1>& a, const gmp_float<D2>& x, unsigned lon
 template <unsigned D1, unsigned D2>
 inline void eval_subtract(gmp_float<D1>& a, const gmp_float<D2>& x, long y)
 {
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (y < 0)
-      mpf_add_ui(a.data(), x.data(), boost::multiprecision::detail::unsigned_abs(y));
+      mpf_add_ui(a.data(), x.data(), static_cast<local_uint_type>(-y));
    else
-      mpf_sub_ui(a.data(), x.data(), y);
+      mpf_sub_ui(a.data(), x.data(), static_cast<local_uint_type>(y));
 }
 template <unsigned D1, unsigned D2>
 inline void eval_subtract(gmp_float<D1>& a, unsigned long x, const gmp_float<D2>& y)
@@ -945,13 +1069,15 @@ inline void eval_subtract(gmp_float<D1>& a, unsigned long x, const gmp_float<D2>
 template <unsigned D1, unsigned D2>
 inline void eval_subtract(gmp_float<D1>& a, long x, const gmp_float<D2>& y)
 {
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (x < 0)
    {
-      mpf_add_ui(a.data(), y.data(), boost::multiprecision::detail::unsigned_abs(x));
+      mpf_add_ui(a.data(), y.data(), static_cast<local_uint_type>(-x));
       mpf_neg(a.data(), a.data());
    }
    else
-      mpf_ui_sub(a.data(), x, y.data());
+      mpf_ui_sub(a.data(), static_cast<local_uint_type>(x), y.data());
 }
 
 template <unsigned D1, unsigned D2, unsigned D3>
@@ -967,13 +1093,15 @@ inline void eval_multiply(gmp_float<D1>& a, const gmp_float<D2>& x, unsigned lon
 template <unsigned D1, unsigned D2>
 inline void eval_multiply(gmp_float<D1>& a, const gmp_float<D2>& x, long y)
 {
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (y < 0)
    {
-      mpf_mul_ui(a.data(), x.data(), boost::multiprecision::detail::unsigned_abs(y));
+      mpf_mul_ui(a.data(), x.data(), static_cast<local_uint_type>(-y));
       a.negate();
    }
    else
-      mpf_mul_ui(a.data(), x.data(), y);
+      mpf_mul_ui(a.data(), x.data(), static_cast<local_uint_type>(y));
 }
 template <unsigned D1, unsigned D2>
 inline void eval_multiply(gmp_float<D1>& a, unsigned long x, const gmp_float<D2>& y)
@@ -983,61 +1111,70 @@ inline void eval_multiply(gmp_float<D1>& a, unsigned long x, const gmp_float<D2>
 template <unsigned D1, unsigned D2>
 inline void eval_multiply(gmp_float<D1>& a, long x, const gmp_float<D2>& y)
 {
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (x < 0)
    {
-      mpf_mul_ui(a.data(), y.data(), boost::multiprecision::detail::unsigned_abs(x));
+      mpf_mul_ui(a.data(), y.data(), static_cast<local_uint_type>(-x));
       mpf_neg(a.data(), a.data());
    }
    else
-      mpf_mul_ui(a.data(), y.data(), x);
+      mpf_mul_ui(a.data(), y.data(), static_cast<local_uint_type>(x));
 }
 
 template <unsigned D1, unsigned D2, unsigned D3>
 inline void eval_divide(gmp_float<D1>& a, const gmp_float<D2>& x, const gmp_float<D3>& y)
 {
    if (eval_is_zero(y))
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
    mpf_div(a.data(), x.data(), y.data());
 }
 template <unsigned D1, unsigned D2>
 inline void eval_divide(gmp_float<D1>& a, const gmp_float<D2>& x, unsigned long y)
 {
    if (y == 0)
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
    mpf_div_ui(a.data(), x.data(), y);
 }
 template <unsigned D1, unsigned D2>
 inline void eval_divide(gmp_float<D1>& a, const gmp_float<D2>& x, long y)
 {
    if (y == 0)
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (y < 0)
    {
-      mpf_div_ui(a.data(), x.data(), boost::multiprecision::detail::unsigned_abs(y));
+      mpf_div_ui(a.data(), x.data(), static_cast<local_uint_type>(-y));
       a.negate();
    }
    else
-      mpf_div_ui(a.data(), x.data(), y);
+      mpf_div_ui(a.data(), x.data(), static_cast<local_uint_type>(y));
 }
 template <unsigned D1, unsigned D2>
 inline void eval_divide(gmp_float<D1>& a, unsigned long x, const gmp_float<D2>& y)
 {
    if (eval_is_zero(y))
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
    mpf_ui_div(a.data(), x, y.data());
 }
 template <unsigned D1, unsigned D2>
 inline void eval_divide(gmp_float<D1>& a, long x, const gmp_float<D2>& y)
 {
    if (eval_is_zero(y))
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
    if (x < 0)
    {
       mpf_ui_div(a.data(), boost::multiprecision::detail::unsigned_abs(x), y.data());
       mpf_neg(a.data(), a.data());
    }
    else
-      mpf_ui_div(a.data(), x, y.data());
+   {
+      using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
+      mpf_ui_div(a.data(), static_cast<local_uint_type>(x), y.data());
+   }
 }
 
 template <unsigned digits10>
@@ -1052,7 +1189,7 @@ inline void eval_convert_to(unsigned long* result, const gmp_float<digits10>& va
    if (0 == mpf_fits_ulong_p(val.data()))
       *result = (std::numeric_limits<unsigned long>::max)();
    else
-      *result = (unsigned long)mpf_get_ui(val.data());
+      *result = static_cast<unsigned long>(mpf_get_ui(val.data()));
 }
 template <unsigned digits10>
 inline void eval_convert_to(long* result, const gmp_float<digits10>& val) noexcept
@@ -1063,8 +1200,36 @@ inline void eval_convert_to(long* result, const gmp_float<digits10>& val) noexce
       *result *= mpf_sgn(val.data());
    }
    else
-      *result = (long)mpf_get_si(val.data());
+      *result = static_cast<long>(mpf_get_si(val.data()));
 }
+#ifdef BOOST_MP_STANDALONE
+template <unsigned digits10>
+inline void eval_convert_to(long double* result, const gmp_float<digits10>& val) noexcept
+{
+   mp_exp_t exp = 0;
+
+   detail::gmp_char_ptr val_char_ptr {mpf_get_str(nullptr, &exp, 10, LDBL_DIG, val.data())};
+
+   auto temp_string = std::string(val_char_ptr.get());
+   if(exp > 0 && static_cast<std::size_t>(exp) < temp_string.size())
+   {
+      if(temp_string.front() == '-')
+      {
+         ++exp;
+      }
+
+      temp_string.insert(static_cast<std::size_t>(exp), static_cast<std::size_t>(1u), '.');
+   }
+
+   *result = std::strtold(temp_string.c_str(), nullptr);
+
+   if((temp_string.size() == 2ul && *result < 0.0l) ||
+      (static_cast<std::size_t>(exp) > temp_string.size()))
+   {
+      *result *= std::pow(10l, exp-1);
+   }
+}
+#endif // BOOST_MP_STANDALONE
 template <unsigned digits10>
 inline void eval_convert_to(double* result, const gmp_float<digits10>& val) noexcept
 {
@@ -1072,13 +1237,13 @@ inline void eval_convert_to(double* result, const gmp_float<digits10>& val) noex
 }
 #ifdef BOOST_HAS_LONG_LONG
 template <unsigned digits10>
-inline void eval_convert_to(boost::long_long_type* result, const gmp_float<digits10>& val)
+inline void eval_convert_to(long long* result, const gmp_float<digits10>& val)
 {
    gmp_float<digits10> t(val);
    if (eval_get_sign(t) < 0)
       t.negate();
 
-   long digits = std::numeric_limits<boost::long_long_type>::digits - std::numeric_limits<long>::digits;
+   long digits = std::numeric_limits<long long>::digits - std::numeric_limits<long>::digits;
 
    if (digits > 0)
       mpf_div_2exp(t.data(), t.data(), digits);
@@ -1086,9 +1251,9 @@ inline void eval_convert_to(boost::long_long_type* result, const gmp_float<digit
    if (!mpf_fits_slong_p(t.data()))
    {
       if (eval_get_sign(val) < 0)
-         *result = (std::numeric_limits<boost::long_long_type>::min)();
+         *result = (std::numeric_limits<long long>::min)();
       else
-         *result = (std::numeric_limits<boost::long_long_type>::max)();
+         *result = (std::numeric_limits<long long>::max)();
       return;
    };
 
@@ -1098,7 +1263,7 @@ inline void eval_convert_to(boost::long_long_type* result, const gmp_float<digit
       *result <<= digits;
       digits -= std::numeric_limits<unsigned long>::digits;
       mpf_mul_2exp(t.data(), t.data(), digits >= 0 ? std::numeric_limits<unsigned long>::digits : std::numeric_limits<unsigned long>::digits + digits);
-      unsigned long l = (unsigned long)mpf_get_ui(t.data());
+      unsigned long l = static_cast<unsigned long>(mpf_get_ui(t.data()));
       if (digits < 0)
          l >>= -digits;
       *result |= l;
@@ -1107,18 +1272,18 @@ inline void eval_convert_to(boost::long_long_type* result, const gmp_float<digit
       *result = -*result;
 }
 template <unsigned digits10>
-inline void eval_convert_to(boost::ulong_long_type* result, const gmp_float<digits10>& val)
+inline void eval_convert_to(unsigned long long* result, const gmp_float<digits10>& val)
 {
    gmp_float<digits10> t(val);
 
-   long digits = std::numeric_limits<boost::long_long_type>::digits - std::numeric_limits<long>::digits;
+   long digits = std::numeric_limits<long long>::digits - std::numeric_limits<long>::digits;
 
    if (digits > 0)
       mpf_div_2exp(t.data(), t.data(), digits);
 
    if (!mpf_fits_ulong_p(t.data()))
    {
-      *result = (std::numeric_limits<boost::long_long_type>::max)();
+      *result = (std::numeric_limits<long long>::max)();
       return;
    }
 
@@ -1128,13 +1293,23 @@ inline void eval_convert_to(boost::ulong_long_type* result, const gmp_float<digi
       *result <<= digits;
       digits -= std::numeric_limits<unsigned long>::digits;
       mpf_mul_2exp(t.data(), t.data(), digits >= 0 ? std::numeric_limits<unsigned long>::digits : std::numeric_limits<unsigned long>::digits + digits);
-      unsigned long l = (unsigned long)mpf_get_ui(t.data());
+      unsigned long l = static_cast<unsigned long>(mpf_get_ui(t.data()));
       if (digits < 0)
          l >>= -digits;
       *result |= l;
    }
 }
 #endif
+
+
+#ifdef BOOST_HAS_FLOAT128
+template <unsigned digits10>
+inline void eval_convert_to(float128_type* result, const gmp_float<digits10>& val)
+{
+   *result = float128_procs::strtoflt128(val.str(0, std::ios_base::scientific).c_str(), nullptr);
+}
+#endif
+
 
 //
 // Native non-member operations:
@@ -1175,9 +1350,9 @@ template <unsigned Digits10>
 inline void eval_ldexp(gmp_float<Digits10>& result, const gmp_float<Digits10>& val, long e)
 {
    if (e > 0)
-      mpf_mul_2exp(result.data(), val.data(), e);
+      mpf_mul_2exp(result.data(), val.data(), static_cast<mp_bitcnt_t>(e));
    else if (e < 0)
-      mpf_div_2exp(result.data(), val.data(), -e);
+      mpf_div_2exp(result.data(), val.data(), static_cast<mp_bitcnt_t>(-e));
    else
       result = val;
 }
@@ -1188,10 +1363,10 @@ inline void eval_frexp(gmp_float<Digits10>& result, const gmp_float<Digits10>& v
    mpir_si v;
    mpf_get_d_2exp(&v, val.data());
 #else
-   long                             v;
+   long v;
    mpf_get_d_2exp(&v, val.data());
 #endif
-   *e = v;
+   *e = static_cast<int>(v);
    eval_ldexp(result, val, -v);
 }
 template <unsigned Digits10>
@@ -1221,8 +1396,8 @@ inline std::size_t hash_value(const gmp_float<Digits10>& val)
 struct gmp_int
 {
 #ifdef BOOST_HAS_LONG_LONG
-   using signed_types = std::tuple<long, boost::long_long_type>          ;
-   using unsigned_types = std::tuple<unsigned long, boost::ulong_long_type>;
+   using signed_types = std::tuple<long, long long>          ;
+   using unsigned_types = std::tuple<unsigned long, unsigned long long>;
 #else
    using signed_types = std::tuple<long>         ;
    using unsigned_types = std::tuple<unsigned long>;
@@ -1244,7 +1419,7 @@ struct gmp_int
    gmp_int(gmp_int&& o) noexcept
    {
       m_data[0]         = o.m_data[0];
-      o.m_data[0]._mp_d = 0;
+      o.m_data[0]._mp_d = nullptr;
    }
    explicit gmp_int(const mpf_t val)
    {
@@ -1254,6 +1429,14 @@ struct gmp_int
    gmp_int(const mpz_t val)
    {
       mpz_init_set(this->m_data, val);
+   }
+   gmp_int(long i)
+   {
+      mpz_init_set_si(this->m_data, i);
+   }
+   gmp_int(unsigned long i)
+   {
+      mpz_init_set_ui(this->m_data, i);
    }
    explicit gmp_int(const mpq_t val)
    {
@@ -1269,7 +1452,7 @@ struct gmp_int
    explicit gmp_int(const gmp_rational& o);
    gmp_int& operator=(const gmp_int& o)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
       mpz_set(m_data, o.m_data);
       return *this;
@@ -1282,17 +1465,17 @@ struct gmp_int
    }
 #ifdef BOOST_HAS_LONG_LONG
 #if defined(ULLONG_MAX) && (ULLONG_MAX == ULONG_MAX)
-   gmp_int& operator=(boost::ulong_long_type i)
+   gmp_int& operator=(unsigned long long i)
    {
       *this = static_cast<unsigned long>(i);
       return *this;
    }
 #else
-   gmp_int& operator=(boost::ulong_long_type i)
+   gmp_int& operator=(unsigned long long i)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
-      boost::ulong_long_type mask  = ((((1uLL << (std::numeric_limits<unsigned long>::digits - 1)) - 1) << 1) | 1uLL);
+      unsigned long long mask  = ((((1uLL << (std::numeric_limits<unsigned long>::digits - 1)) - 1) << 1) | 1uLL);
       unsigned               shift = 0;
       mpz_t                  t;
       mpz_set_ui(m_data, 0);
@@ -1310,9 +1493,9 @@ struct gmp_int
       return *this;
    }
 #endif
-   gmp_int& operator=(boost::long_long_type i)
+   gmp_int& operator=(long long i)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
       bool neg = i < 0;
       *this    = boost::multiprecision::detail::unsigned_abs(i);
@@ -1322,11 +1505,11 @@ struct gmp_int
    }
 #endif
 #ifdef BOOST_HAS_INT128
-   gmp_int& operator=(unsigned __int128 i)
+   gmp_int& operator=(uint128_type i)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
-      unsigned __int128 mask  = ((((1uLL << (std::numeric_limits<unsigned long>::digits - 1)) - 1) << 1) | 1uLL);
+      uint128_type mask  = ((((1uLL << (std::numeric_limits<unsigned long>::digits - 1)) - 1) << 1) | 1uLL);
       unsigned               shift = 0;
       mpz_t                  t;
       mpz_set_ui(m_data, 0);
@@ -1343,9 +1526,9 @@ struct gmp_int
       mpz_clear(t);
       return *this;
    }
-   gmp_int& operator=(__int128 i)
+   gmp_int& operator=(int128_type i)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
       bool neg = i < 0;
       *this    = boost::multiprecision::detail::unsigned_abs(i);
@@ -1356,32 +1539,31 @@ struct gmp_int
 #endif
    gmp_int& operator=(unsigned long i)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
       mpz_set_ui(m_data, i);
       return *this;
    }
    gmp_int& operator=(long i)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
       mpz_set_si(m_data, i);
       return *this;
    }
    gmp_int& operator=(double d)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
       mpz_set_d(m_data, d);
       return *this;
    }
-   gmp_int& operator=(long double a)
+   template <class F>
+   gmp_int& assign_float(F a)
    {
-      using std::floor;
-      using std::frexp;
-      using std::ldexp;
+      BOOST_MP_FLOAT128_USING using std::floor; using std::frexp; using std::ldexp;
 
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
 
       if (a == 0)
@@ -1396,18 +1578,18 @@ struct gmp_int
          return *this;
       }
 
-      BOOST_ASSERT(!(boost::math::isinf)(a));
-      BOOST_ASSERT(!(boost::math::isnan)(a));
+      BOOST_MP_ASSERT(!BOOST_MP_ISINF(a));
+      BOOST_MP_ASSERT(!BOOST_MP_ISNAN(a));
 
       int         e;
-      long double f, term;
+      F f, term;
       mpz_set_ui(m_data, 0u);
 
       f = frexp(a, &e);
 
-      constexpr const int shift = std::numeric_limits<int>::digits - 1;
+      constexpr int shift = std::numeric_limits<int>::digits - 1;
 
-      while (f)
+      while (f != static_cast<F>(0.0f))
       {
          // extract int sized bits from f:
          f    = ldexp(f, shift);
@@ -1421,14 +1603,18 @@ struct gmp_int
          f -= term;
       }
       if (e > 0)
-         mpz_mul_2exp(m_data, m_data, e);
+         mpz_mul_2exp(m_data, m_data, static_cast<mp_bitcnt_t>(e));
       else if (e < 0)
-         mpz_div_2exp(m_data, m_data, -e);
+         mpz_div_2exp(m_data, m_data, static_cast<mp_bitcnt_t>(-e));
       return *this;
+   }
+   gmp_int& operator=(long double a)
+   {
+      return assign_float(a);
    }
    gmp_int& operator=(const char* s)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
       std::size_t n     = s ? std::strlen(s) : 0;
       int         radix = 10;
@@ -1449,29 +1635,35 @@ struct gmp_int
       if (n)
       {
          if (0 != mpz_set_str(m_data, s, radix))
-            BOOST_THROW_EXCEPTION(std::runtime_error(std::string("The string \"") + s + std::string("\"could not be interpreted as a valid integer.")));
+            BOOST_MP_THROW_EXCEPTION(std::runtime_error(std::string("The string \"") + s + std::string("\"could not be interpreted as a valid integer.")));
       }
       else
          mpz_set_ui(m_data, 0);
       return *this;
    }
+#ifdef BOOST_HAS_FLOAT128
+   gmp_int& operator=(float128_type a)
+   {
+      return assign_float(a);
+   }
+#endif
    gmp_int& operator=(const mpf_t val)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
       mpz_set_f(this->m_data, val);
       return *this;
    }
    gmp_int& operator=(const mpz_t val)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
       mpz_set(this->m_data, val);
       return *this;
    }
    gmp_int& operator=(const mpq_t val)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
       mpz_set_q(this->m_data, val);
       return *this;
@@ -1479,7 +1671,7 @@ struct gmp_int
    template <unsigned Digits10>
    gmp_int& operator=(const gmp_float<Digits10>& o)
    {
-      if (m_data[0]._mp_d == 0)
+      if (m_data[0]._mp_d == nullptr)
          mpz_init(this->m_data);
       mpz_set_f(this->m_data, o.data());
       return *this;
@@ -1491,7 +1683,7 @@ struct gmp_int
    }
    std::string str(std::streamsize /*digits*/, std::ios_base::fmtflags f) const
    {
-      BOOST_ASSERT(m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d);
 
       int base = 10;
       if ((f & std::ios_base::oct) == std::ios_base::oct)
@@ -1502,11 +1694,11 @@ struct gmp_int
       // sanity check, bases 8 and 16 are only available for positive numbers:
       //
       if ((base != 10) && (mpz_sgn(m_data) < 0))
-         BOOST_THROW_EXCEPTION(std::runtime_error("Formatted output in bases 8 or 16 is only available for positive numbers"));
+         BOOST_MP_THROW_EXCEPTION(std::runtime_error("Formatted output in bases 8 or 16 is only available for positive numbers"));
       void* (*alloc_func_ptr)(size_t);
       void* (*realloc_func_ptr)(void*, size_t, size_t);
       void (*free_func_ptr)(void*, size_t);
-      const char* ps = mpz_get_str(0, base, m_data);
+      const char* ps = mpz_get_str(nullptr, base, m_data);
       std::string s  = ps;
       mp_get_memory_functions(&alloc_func_ptr, &realloc_func_ptr, &free_func_ptr);
       (*free_func_ptr)((void*)ps, std::strlen(ps) + 1);
@@ -1531,22 +1723,22 @@ struct gmp_int
    }
    void negate() noexcept
    {
-      BOOST_ASSERT(m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d);
       mpz_neg(m_data, m_data);
    }
    int compare(const gmp_int& o) const noexcept
    {
-      BOOST_ASSERT(m_data[0]._mp_d && o.m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d && o.m_data[0]._mp_d);
       return mpz_cmp(m_data, o.m_data);
    }
    int compare(long i) const noexcept
    {
-      BOOST_ASSERT(m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d);
       return mpz_cmp_si(m_data, i);
    }
    int compare(unsigned long i) const noexcept
    {
-      BOOST_ASSERT(m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d);
       return mpz_cmp_ui(m_data, i);
    }
    template <class V>
@@ -1558,12 +1750,12 @@ struct gmp_int
    }
    mpz_t& data() noexcept
    {
-      BOOST_ASSERT(m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d);
       return m_data;
    }
    const mpz_t& data() const noexcept
    {
-      BOOST_ASSERT(m_data[0]._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_d);
       return m_data;
    }
 
@@ -1614,7 +1806,7 @@ inline void eval_multiply(gmp_int& t, const gmp_int& o)
 inline void eval_divide(gmp_int& t, const gmp_int& o)
 {
    if (eval_is_zero(o))
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
    mpz_tdiv_q(t.data(), t.data(), o.data());
 }
 inline void eval_modulus(gmp_int& t, const gmp_int& o)
@@ -1648,52 +1840,69 @@ inline void eval_modulus(gmp_int& t, unsigned long i)
 inline void eval_divide(gmp_int& t, unsigned long i)
 {
    if (i == 0)
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
    mpz_tdiv_q_ui(t.data(), t.data(), i);
 }
 inline void eval_add(gmp_int& t, long i)
 {
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (i > 0)
-      mpz_add_ui(t.data(), t.data(), i);
-   else
-      mpz_sub_ui(t.data(), t.data(), boost::multiprecision::detail::unsigned_abs(i));
+      mpz_add_ui(t.data(), t.data(), static_cast<local_uint_type>(i));
+   else if (i < 0)
+      mpz_sub_ui(t.data(), t.data(), static_cast<local_uint_type>(-i));
 }
 inline void eval_multiply_add(gmp_int& t, const gmp_int& a, long i)
 {
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (i > 0)
-      mpz_addmul_ui(t.data(), a.data(), i);
+      mpz_addmul_ui(t.data(), a.data(), static_cast<local_uint_type>(i));
    else
-      mpz_submul_ui(t.data(), a.data(), boost::multiprecision::detail::unsigned_abs(i));
+      mpz_submul_ui(t.data(), a.data(), static_cast<local_uint_type>(-i));
 }
 inline void eval_multiply_subtract(gmp_int& t, const gmp_int& a, long i)
 {
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (i > 0)
-      mpz_submul_ui(t.data(), a.data(), i);
+      mpz_submul_ui(t.data(), a.data(), static_cast<local_uint_type>(i));
    else
-      mpz_addmul_ui(t.data(), a.data(), boost::multiprecision::detail::unsigned_abs(i));
+      mpz_addmul_ui(t.data(), a.data(), static_cast<local_uint_type>(-i));
 }
 inline void eval_subtract(gmp_int& t, long i)
 {
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (i > 0)
-      mpz_sub_ui(t.data(), t.data(), i);
-   else
-      mpz_add_ui(t.data(), t.data(), boost::multiprecision::detail::unsigned_abs(i));
+      mpz_sub_ui(t.data(), t.data(), static_cast<local_uint_type>(i));
+   else if (i < 0)
+      mpz_add_ui(t.data(), t.data(), static_cast<local_uint_type>(-i));
 }
 inline void eval_multiply(gmp_int& t, long i)
 {
-   mpz_mul_ui(t.data(), t.data(), boost::multiprecision::detail::unsigned_abs(i));
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
+   mpz_mul_ui(t.data(), t.data(), static_cast<local_uint_type>(boost::multiprecision::detail::unsigned_abs(i)));
+
    if (i < 0)
       mpz_neg(t.data(), t.data());
 }
 inline void eval_modulus(gmp_int& t, long i)
 {
-   mpz_tdiv_r_ui(t.data(), t.data(), boost::multiprecision::detail::unsigned_abs(i));
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
+   mpz_tdiv_r_ui(t.data(), t.data(), static_cast<local_uint_type>(boost::multiprecision::detail::unsigned_abs(i)));
 }
 inline void eval_divide(gmp_int& t, long i)
 {
    if (i == 0)
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
-   mpz_tdiv_q_ui(t.data(), t.data(), boost::multiprecision::detail::unsigned_abs(i));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
+   mpz_tdiv_q_ui(t.data(), t.data(), static_cast<local_uint_type>(boost::multiprecision::detail::unsigned_abs(i)));
+
    if (i < 0)
       mpz_neg(t.data(), t.data());
 }
@@ -1748,7 +1957,7 @@ inline void eval_multiply(gmp_int& t, const gmp_int& p, const gmp_int& o)
 inline void eval_divide(gmp_int& t, const gmp_int& p, const gmp_int& o)
 {
    if (eval_is_zero(o))
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
    mpz_tdiv_q(t.data(), p.data(), o.data());
 }
 inline void eval_modulus(gmp_int& t, const gmp_int& p, const gmp_int& o)
@@ -1774,22 +1983,26 @@ inline void eval_modulus(gmp_int& t, const gmp_int& p, unsigned long i)
 inline void eval_divide(gmp_int& t, const gmp_int& p, unsigned long i)
 {
    if (i == 0)
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
    mpz_tdiv_q_ui(t.data(), p.data(), i);
 }
 inline void eval_add(gmp_int& t, const gmp_int& p, long i)
 {
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (i > 0)
-      mpz_add_ui(t.data(), p.data(), i);
+      mpz_add_ui(t.data(), p.data(), static_cast<local_uint_type>(i));
    else
-      mpz_sub_ui(t.data(), p.data(), boost::multiprecision::detail::unsigned_abs(i));
+      mpz_sub_ui(t.data(), p.data(), static_cast<local_uint_type>(-i));
 }
 inline void eval_subtract(gmp_int& t, const gmp_int& p, long i)
 {
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
    if (i > 0)
-      mpz_sub_ui(t.data(), p.data(), i);
+      mpz_sub_ui(t.data(), p.data(), static_cast<local_uint_type>(i));
    else
-      mpz_add_ui(t.data(), p.data(), boost::multiprecision::detail::unsigned_abs(i));
+      mpz_add_ui(t.data(), p.data(), static_cast<local_uint_type>(-i));
 }
 inline void eval_multiply(gmp_int& t, const gmp_int& p, long i)
 {
@@ -1804,7 +2017,7 @@ inline void eval_modulus(gmp_int& t, const gmp_int& p, long i)
 inline void eval_divide(gmp_int& t, const gmp_int& p, long i)
 {
    if (i == 0)
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
    mpz_tdiv_q_ui(t.data(), p.data(), boost::multiprecision::detail::unsigned_abs(i));
    if (i < 0)
       mpz_neg(t.data(), t.data());
@@ -1838,10 +2051,10 @@ inline void eval_convert_to(unsigned long* result, const gmp_int& val)
 {
    if (mpz_sgn(val.data()) < 0)
    {
-      BOOST_THROW_EXCEPTION(std::range_error("Conversion from negative integer to an unsigned type results in undefined behaviour"));
+      BOOST_MP_THROW_EXCEPTION(std::range_error("Conversion from negative integer to an unsigned type results in undefined behaviour"));
    }
    else
-      *result = (unsigned long)mpz_get_ui(val.data());
+      *result = static_cast<unsigned long>(mpz_get_ui(val.data()));
 }
 inline void eval_convert_to(long* result, const gmp_int& val)
 {
@@ -1850,26 +2063,31 @@ inline void eval_convert_to(long* result, const gmp_int& val)
       *result = mpz_sgn(val.data()) < 0 ? (std::numeric_limits<long>::min)() : (std::numeric_limits<long>::max)();
    }
    else
-      *result = (signed long)mpz_get_si(val.data());
+      *result = static_cast<long>(mpz_get_si(val.data()));
+}
+inline void eval_convert_to(long double* result, const gmp_int& val)
+{
+   detail::gmp_char_ptr val_char_ptr {mpz_get_str(nullptr, 10, val.data())};
+   *result = std::strtold(val_char_ptr.get(), nullptr);
 }
 inline void eval_convert_to(double* result, const gmp_int& val)
 {
    *result = mpz_get_d(val.data());
 }
 #ifdef BOOST_HAS_LONG_LONG
-inline void eval_convert_to(boost::ulong_long_type* result, const gmp_int& val)
+inline void eval_convert_to(unsigned long long* result, const gmp_int& val)
 {
    if (mpz_sgn(val.data()) < 0)
    {
-      BOOST_THROW_EXCEPTION(std::range_error("Conversion from negative integer to an unsigned type results in undefined behaviour"));
+      BOOST_MP_THROW_EXCEPTION(std::range_error("Conversion from negative integer to an unsigned type results in undefined behaviour"));
    }
    *result = 0;
    gmp_int t(val);
-   unsigned parts = sizeof(boost::ulong_long_type) / sizeof(unsigned long);
+   unsigned parts = sizeof(unsigned long long) / sizeof(unsigned long);
 
    for (unsigned i = 0; i < parts; ++i)
    {
-      boost::ulong_long_type part = mpz_get_ui(t.data());
+      unsigned long long part = mpz_get_ui(t.data());
       if (i)
          *result |= part << (i * sizeof(unsigned long) * CHAR_BIT);
       else
@@ -1877,17 +2095,17 @@ inline void eval_convert_to(boost::ulong_long_type* result, const gmp_int& val)
       mpz_tdiv_q_2exp(t.data(), t.data(), sizeof(unsigned long) * CHAR_BIT);
    }
 }
-inline void eval_convert_to(boost::long_long_type* result, const gmp_int& val)
+inline void eval_convert_to(long long* result, const gmp_int& val)
 {
    int s = mpz_sgn(val.data());
    *result = 0;
    gmp_int t(val);
-   unsigned parts = sizeof(boost::ulong_long_type) / sizeof(unsigned long);
-   boost::ulong_long_type unsigned_result = 0;
+   unsigned parts = sizeof(unsigned long long) / sizeof(unsigned long);
+   unsigned long long unsigned_result = 0;
 
    for (unsigned i = 0; i < parts; ++i)
    {
-      boost::ulong_long_type part = mpz_get_ui(t.data());
+      unsigned long long part = mpz_get_ui(t.data());
       if (i)
          unsigned_result |= part << (i * sizeof(unsigned long) * CHAR_BIT);
       else
@@ -1902,30 +2120,30 @@ inline void eval_convert_to(boost::long_long_type* result, const gmp_int& val)
    {
       overflow = true;
    }
-   if ((s > 0) && (unsigned_result > static_cast<boost::ulong_long_type>((std::numeric_limits<boost::long_long_type>::max)())))
+   if ((s > 0) && (unsigned_result > static_cast<unsigned long long>((std::numeric_limits<long long>::max)())))
       overflow = true;
-   if((s < 0) && (unsigned_result > 1u - static_cast<boost::ulong_long_type>((std::numeric_limits<boost::long_long_type>::min)() + 1)))
+   if((s < 0) && (unsigned_result > 1u - static_cast<unsigned long long>((std::numeric_limits<long long>::min)() + 1)))
       overflow = true;
    if(overflow)
-      *result = s < 0 ? (std::numeric_limits<boost::long_long_type>::min)() : (std::numeric_limits<boost::long_long_type>::max)();
+      *result = s < 0 ? (std::numeric_limits<long long>::min)() : (std::numeric_limits<long long>::max)();
    else
-      *result = s < 0 ? -boost::long_long_type(unsigned_result - 1) - 1 : unsigned_result;
+      *result = s < 0 ? -static_cast<long long>(unsigned_result - 1u) - 1 : static_cast<long long>(unsigned_result);
 }
 #endif
 #ifdef BOOST_HAS_INT128
-inline void eval_convert_to(unsigned __int128* result, const gmp_int& val)
+inline void eval_convert_to(uint128_type* result, const gmp_int& val)
 {
    if (mpz_sgn(val.data()) < 0)
    {
-      BOOST_THROW_EXCEPTION(std::range_error("Conversion from negative integer to an unsigned type results in undefined behaviour"));
+      BOOST_MP_THROW_EXCEPTION(std::range_error("Conversion from negative integer to an unsigned type results in undefined behaviour"));
    }
    *result = 0;
    gmp_int t(val);
-   unsigned parts = sizeof(unsigned __int128) / sizeof(unsigned long);
+   unsigned parts = sizeof(uint128_type) / sizeof(unsigned long);
 
    for (unsigned i = 0; i < parts; ++i)
    {
-      unsigned __int128 part = mpz_get_ui(t.data());
+      uint128_type part = mpz_get_ui(t.data());
       if (i)
          *result |= part << (i * sizeof(unsigned long) * CHAR_BIT);
       else
@@ -1933,17 +2151,17 @@ inline void eval_convert_to(unsigned __int128* result, const gmp_int& val)
       mpz_tdiv_q_2exp(t.data(), t.data(), sizeof(unsigned long) * CHAR_BIT);
    }
 }
-inline void eval_convert_to(__int128* result, const gmp_int& val)
+inline void eval_convert_to(int128_type* result, const gmp_int& val)
 {
    int s = mpz_sgn(val.data());
    *result = 0;
    gmp_int t(val);
-   unsigned parts = sizeof(unsigned __int128) / sizeof(unsigned long);
-   unsigned __int128 unsigned_result = 0;
+   unsigned parts = sizeof(uint128_type) / sizeof(unsigned long);
+   uint128_type unsigned_result = 0;
 
    for (unsigned i = 0; i < parts; ++i)
    {
-      unsigned __int128 part = mpz_get_ui(t.data());
+      uint128_type part = mpz_get_ui(t.data());
       if (i)
          unsigned_result |= part << (i * sizeof(unsigned long) * CHAR_BIT);
       else
@@ -1953,23 +2171,47 @@ inline void eval_convert_to(__int128* result, const gmp_int& val)
    //
    // Overflow check:
    //
-   constexpr const __int128 int128_max = static_cast<__int128>((static_cast<unsigned __int128>(1u) << 127) - 1);
-   constexpr const __int128 int128_min = (static_cast<unsigned __int128>(1u) << 127);
+   constexpr int128_type int128_max = static_cast<int128_type>((static_cast<uint128_type>(1u) << 127) - 1);
+   constexpr int128_type int128_min = static_cast<int128_type>(static_cast<int128_type>(-int128_max) -1);
    bool overflow = false;
    if (mpz_sgn(t.data()))
    {
       overflow = true;
    }
-   if ((s > 0) && (unsigned_result > static_cast<unsigned __int128>(int128_max)))
+   if ((s > 0) && (unsigned_result > static_cast<uint128_type>(int128_max)))
       overflow = true;
-   if ((s < 0) && (unsigned_result > 1u - static_cast<unsigned __int128>(int128_min + 1)))
+   if ((s < 0) && (unsigned_result > 1u - static_cast<uint128_type>(int128_min + 1)))
       overflow = true;
    if (overflow)
       *result = s < 0 ? int128_min : int128_max;
    else
-      *result = s < 0 ? -__int128(unsigned_result - 1) - 1 : unsigned_result;
+      *result = s < 0 ? -static_cast<int128_type>(unsigned_result - 1u) - 1 : static_cast<int128_type>(unsigned_result);
+}
+
+template <unsigned digits10>
+inline void eval_convert_to(int128_type* result, const gmp_float<digits10>& val)
+{
+   gmp_int i;
+   mpz_set_f(i.data(), val.data());
+   eval_convert_to(result, i);
+}
+template <unsigned digits10>
+inline void eval_convert_to(uint128_type* result, const gmp_float<digits10>& val)
+{
+   gmp_int i;
+   mpz_set_f(i.data(), val.data());
+   eval_convert_to(result, i);
+}
+
+#endif
+
+#ifdef BOOST_HAS_FLOAT128
+inline void eval_convert_to(float128_type* result, const gmp_int& val)
+{
+   *result = float128_procs::strtoflt128(val.str(0, std::ios_base::fixed).c_str(), nullptr);
 }
 #endif
+
 inline void eval_abs(gmp_int& result, const gmp_int& val)
 {
    mpz_abs(result.data(), val.data());
@@ -2009,50 +2251,50 @@ inline void eval_integer_sqrt(gmp_int& s, gmp_int& r, const gmp_int& x)
    mpz_sqrtrem(s.data(), r.data(), x.data());
 }
 
-inline unsigned eval_lsb(const gmp_int& val)
+inline std::size_t eval_lsb(const gmp_int& val)
 {
    int c = eval_get_sign(val);
    if (c == 0)
    {
-      BOOST_THROW_EXCEPTION(std::domain_error("No bits were set in the operand."));
+      BOOST_MP_THROW_EXCEPTION(std::domain_error("No bits were set in the operand."));
    }
    if (c < 0)
    {
-      BOOST_THROW_EXCEPTION(std::domain_error("Testing individual bits in negative values is not supported - results are undefined."));
+      BOOST_MP_THROW_EXCEPTION(std::domain_error("Testing individual bits in negative values is not supported - results are undefined."));
    }
    return static_cast<unsigned>(mpz_scan1(val.data(), 0));
 }
 
-inline unsigned eval_msb(const gmp_int& val)
+inline std::size_t eval_msb(const gmp_int& val)
 {
    int c = eval_get_sign(val);
    if (c == 0)
    {
-      BOOST_THROW_EXCEPTION(std::domain_error("No bits were set in the operand."));
+      BOOST_MP_THROW_EXCEPTION(std::domain_error("No bits were set in the operand."));
    }
    if (c < 0)
    {
-      BOOST_THROW_EXCEPTION(std::domain_error("Testing individual bits in negative values is not supported - results are undefined."));
+      BOOST_MP_THROW_EXCEPTION(std::domain_error("Testing individual bits in negative values is not supported - results are undefined."));
    }
    return static_cast<unsigned>(mpz_sizeinbase(val.data(), 2) - 1);
 }
 
-inline bool eval_bit_test(const gmp_int& val, unsigned index)
+inline bool eval_bit_test(const gmp_int& val, std::size_t index)
 {
    return mpz_tstbit(val.data(), index) ? true : false;
 }
 
-inline void eval_bit_set(gmp_int& val, unsigned index)
+inline void eval_bit_set(gmp_int& val, std::size_t index)
 {
    mpz_setbit(val.data(), index);
 }
 
-inline void eval_bit_unset(gmp_int& val, unsigned index)
+inline void eval_bit_unset(gmp_int& val, std::size_t index)
 {
    mpz_clrbit(val.data(), index);
 }
 
-inline void eval_bit_flip(gmp_int& val, unsigned index)
+inline void eval_bit_flip(gmp_int& val, std::size_t index)
 {
    mpz_combit(val.data(), index);
 }
@@ -2088,7 +2330,7 @@ inline void eval_powm(gmp_int& result, const gmp_int& base, const gmp_int& p, co
 {
    if (eval_get_sign(p) < 0)
    {
-      BOOST_THROW_EXCEPTION(std::runtime_error("powm requires a positive exponent."));
+      BOOST_MP_THROW_EXCEPTION(std::runtime_error("powm requires a positive exponent."));
    }
    mpz_powm(result.data(), base.data(), p.data(), m.data());
 }
@@ -2106,7 +2348,7 @@ eval_powm(gmp_int& result, const gmp_int& base, Integer p, const gmp_int& m)
 {
    if (p < 0)
    {
-      BOOST_THROW_EXCEPTION(std::runtime_error("powm requires a positive exponent."));
+      BOOST_MP_THROW_EXCEPTION(std::runtime_error("powm requires a positive exponent."));
    }
    mpz_powm_ui(result.data(), base.data(), p, m.data());
 }
@@ -2127,8 +2369,8 @@ void eval_add(gmp_rational& t, const gmp_rational& o);
 struct gmp_rational
 {
 #ifdef BOOST_HAS_LONG_LONG
-   using signed_types = std::tuple<long, boost::long_long_type>          ;
-   using unsigned_types = std::tuple<unsigned long, boost::ulong_long_type>;
+   using signed_types = std::tuple<long, long long>          ;
+   using unsigned_types = std::tuple<unsigned long, unsigned long long>;
 #else
    using signed_types = std::tuple<long>         ;
    using unsigned_types = std::tuple<unsigned long>;
@@ -2147,15 +2389,136 @@ struct gmp_rational
    }
    gmp_rational(const gmp_int& o)
    {
-      mpq_init(m_data);
-      mpq_set_z(m_data, o.data());
+      mpz_init_set(&m_data[0]._mp_num, o.data());
+      mpz_init_set_ui(&m_data[0]._mp_den, 1u);
+   }
+   gmp_rational(long i)
+   {
+      mpz_init_set_si(&m_data[0]._mp_num, i);
+      mpz_init_set_ui(&m_data[0]._mp_den, 1u);
+   }
+   gmp_rational(unsigned long ui)
+   {
+      mpz_init_set_ui(&m_data[0]._mp_num, ui);
+      mpz_init_set_ui(&m_data[0]._mp_den, 1u);
+   }
+   // 2-arg constructors:
+   template <class T, class U>
+   gmp_rational(const T& a, const U& b, typename std::enable_if<std::is_constructible<gmp_int, T>::value && std::is_constructible<gmp_int, U>::value>::type* = nullptr)
+   {
+      gmp_int i(a), j(b);
+
+      if (eval_is_zero(j))
+         BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+      m_data[0]._mp_num = i.data()[0];
+      m_data[0]._mp_den = j.data()[0];
+      mpq_canonicalize(m_data);
+      i.data()[0]._mp_d = nullptr;
+      j.data()[0]._mp_d = nullptr;
+   }
+   template <class U>
+   gmp_rational(const gmp_int& a, const U& b, typename std::enable_if<std::is_constructible<gmp_int, U>::value>::type* = nullptr)
+   {
+      gmp_int j(b);
+
+      if (eval_is_zero(j))
+         BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+      mpz_init_set(&m_data[0]._mp_num, a.data());
+      m_data[0]._mp_den = j.data()[0];
+      if (boost::multiprecision::detail::unsigned_abs(b) > 1)
+         mpq_canonicalize(m_data);
+      j.data()[0]._mp_d = nullptr;
+   }
+   template <class U>
+   gmp_rational(gmp_int&& a, const U& b, typename std::enable_if<std::is_constructible<gmp_int, U>::value>::type* = nullptr)
+   {
+      gmp_int j(b);
+
+      if (eval_is_zero(j))
+         BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+      m_data[0]._mp_num = a.data()[0];
+      m_data[0]._mp_den = j.data()[0];
+      if (boost::multiprecision::detail::unsigned_abs(b) > 1)
+         mpq_canonicalize(m_data);
+      a.data()[0]._mp_d = nullptr;
+      j.data()[0]._mp_d = nullptr;
+   }
+   template <class T>
+   gmp_rational(const T& a, const gmp_int& b, typename std::enable_if<std::is_constructible<gmp_int, T>::value>::type* = nullptr)
+   {
+      if (eval_is_zero(b))
+         BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+      gmp_int i(a);
+      m_data[0]._mp_num = i.data()[0];
+      mpz_init_set(&m_data[0]._mp_den, b.data());
+      if(boost::multiprecision::detail::unsigned_abs(a) > 1)
+         mpq_canonicalize(m_data);
+      i.data()[0]._mp_d = nullptr;
+   }
+   template <class T>
+   gmp_rational(const T& a, gmp_int&& b, typename std::enable_if<std::is_constructible<gmp_int, T>::value>::type* = nullptr)
+   {
+      if (eval_is_zero(static_cast<gmp_int&&>(b)))
+         BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+      gmp_int i(a);
+      m_data[0]._mp_num = i.data()[0];
+      m_data[0]._mp_den = b.data()[0];
+      if(boost::multiprecision::detail::unsigned_abs(a) > 1)
+         mpq_canonicalize(m_data);
+      i.data()[0]._mp_d = nullptr;
+      b.data()[0]._mp_d = nullptr;
+   }
+   gmp_rational(const gmp_int& a, const gmp_int& b)
+   {
+      if (eval_is_zero(b))
+         BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+      mpz_init_set(&m_data[0]._mp_num, a.data());
+      mpz_init_set(&m_data[0]._mp_den, b.data());
+      mpq_canonicalize(m_data);
+   }
+   gmp_rational(const gmp_int& a, gmp_int&& b)
+   {
+      if (eval_is_zero(static_cast<gmp_int&&>(b)))
+         BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+      mpz_init_set(&m_data[0]._mp_num, a.data());
+      m_data[0]._mp_den = b.data()[0];
+      mpq_canonicalize(m_data);
+      b.data()[0]._mp_d = nullptr;
+   }
+   gmp_rational(gmp_int&& a, const gmp_int& b)
+   {
+      if (eval_is_zero(b))
+         BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+      m_data[0]._mp_num = a.data()[0];
+      mpz_init_set(&m_data[0]._mp_den, b.data());
+      mpq_canonicalize(m_data);
+      a.data()[0]._mp_d = nullptr;
+   }
+   gmp_rational(gmp_int&& a, gmp_int&& b)
+   {
+      if (eval_is_zero(static_cast<gmp_int&&>(b)))
+         BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+      m_data[0]._mp_num = a.data()[0];
+      m_data[0]._mp_den = b.data()[0];
+      mpq_canonicalize(m_data);
+      a.data()[0]._mp_d = nullptr;
+      b.data()[0]._mp_d = nullptr;
    }
    // rvalue copy
    gmp_rational(gmp_rational&& o) noexcept
    {
       m_data[0]                 = o.m_data[0];
-      o.m_data[0]._mp_num._mp_d = 0;
-      o.m_data[0]._mp_den._mp_d = 0;
+      o.m_data[0]._mp_num._mp_d = nullptr;
+      o.m_data[0]._mp_den._mp_d = nullptr;
    }
    gmp_rational(const mpq_t o)
    {
@@ -2169,7 +2532,7 @@ struct gmp_rational
    }
    gmp_rational& operator=(const gmp_rational& o)
    {
-      if (m_data[0]._mp_den._mp_d == 0)
+      if (m_data[0]._mp_den._mp_d == nullptr)
          mpq_init(m_data);
       mpq_set(m_data, o.m_data);
       return *this;
@@ -2182,24 +2545,24 @@ struct gmp_rational
    }
 #ifdef BOOST_HAS_LONG_LONG
 #if defined(ULLONG_MAX) && (ULLONG_MAX == ULONG_MAX)
-   gmp_rational& operator=(boost::ulong_long_type i)
+   gmp_rational& operator=(unsigned long long i)
    {
       *this = static_cast<unsigned long>(i);
       return *this;
    }
 #else
-   gmp_rational& operator=(boost::ulong_long_type i)
+   gmp_rational& operator=(unsigned long long i)
    {
-      if (m_data[0]._mp_den._mp_d == 0)
+      if (m_data[0]._mp_den._mp_d == nullptr)
          mpq_init(m_data);
       gmp_int zi;
       zi = i;
       mpq_set_z(m_data, zi.data());
       return *this;
    }
-   gmp_rational& operator=(boost::long_long_type i)
+   gmp_rational& operator=(long long i)
    {
-      if (m_data[0]._mp_den._mp_d == 0)
+      if (m_data[0]._mp_den._mp_d == nullptr)
          mpq_init(m_data);
       bool neg = i < 0;
       *this    = boost::multiprecision::detail::unsigned_abs(i);
@@ -2211,34 +2574,33 @@ struct gmp_rational
 #endif
    gmp_rational& operator=(unsigned long i)
    {
-      if (m_data[0]._mp_den._mp_d == 0)
+      if (m_data[0]._mp_den._mp_d == nullptr)
          mpq_init(m_data);
       mpq_set_ui(m_data, i, 1);
       return *this;
    }
    gmp_rational& operator=(long i)
    {
-      if (m_data[0]._mp_den._mp_d == 0)
+      if (m_data[0]._mp_den._mp_d == nullptr)
          mpq_init(m_data);
       mpq_set_si(m_data, i, 1);
       return *this;
    }
    gmp_rational& operator=(double d)
    {
-      if (m_data[0]._mp_den._mp_d == 0)
+      if (m_data[0]._mp_den._mp_d == nullptr)
          mpq_init(m_data);
       mpq_set_d(m_data, d);
       return *this;
    }
-   gmp_rational& operator=(long double a)
+   template <class F>
+   gmp_rational& assign_float(F a)
    {
       using default_ops::eval_add;
       using default_ops::eval_subtract;
-      using std::floor;
-      using std::frexp;
-      using std::ldexp;
+      BOOST_MP_FLOAT128_USING using std::floor; using std::frexp; using std::ldexp;
 
-      if (m_data[0]._mp_den._mp_d == 0)
+      if (m_data[0]._mp_den._mp_d == nullptr)
          mpq_init(m_data);
 
       if (a == 0)
@@ -2253,20 +2615,20 @@ struct gmp_rational
          return *this;
       }
 
-      BOOST_ASSERT(!(boost::math::isinf)(a));
-      BOOST_ASSERT(!(boost::math::isnan)(a));
+      BOOST_MP_ASSERT(!BOOST_MP_ISINF(a));
+      BOOST_MP_ASSERT(!BOOST_MP_ISNAN(a));
 
       int         e;
-      long double f, term;
+      F f, term;
       mpq_set_ui(m_data, 0, 1);
       mpq_set_ui(m_data, 0u, 1);
       gmp_rational t;
 
       f = frexp(a, &e);
 
-      constexpr const int shift = std::numeric_limits<int>::digits - 1;
+      constexpr int shift = std::numeric_limits<int>::digits - 1;
 
-      while (f)
+      while (f != static_cast<F>(0.0f))
       {
          // extract int sized bits from f:
          f    = ldexp(f, shift);
@@ -2278,36 +2640,60 @@ struct gmp_rational
          f -= term;
       }
       if (e > 0)
-         mpq_mul_2exp(m_data, m_data, e);
+         mpq_mul_2exp(m_data, m_data, static_cast<mp_bitcnt_t>(e));
       else if (e < 0)
-         mpq_div_2exp(m_data, m_data, -e);
+         mpq_div_2exp(m_data, m_data, static_cast<mp_bitcnt_t>(-e));
       return *this;
    }
+   gmp_rational& operator=(long double a)
+   {
+      return assign_float(a);
+   }
+#ifdef BOOST_HAS_FLOAT128
+   gmp_rational& operator=(float128_type a)
+   {
+      return assign_float(a);
+   }
+#endif
+#ifdef BOOST_HAS_INT128
+   gmp_rational& operator=(uint128_type i)
+   {
+      gmp_int gi;
+      gi = i;
+      return *this = gi;
+   }
+   gmp_rational& operator=(int128_type i)
+   {
+      gmp_int gi;
+      gi = i;
+      return *this = gi;
+   }
+#endif
    gmp_rational& operator=(const char* s)
    {
-      if (m_data[0]._mp_den._mp_d == 0)
+      if (m_data[0]._mp_den._mp_d == nullptr)
          mpq_init(m_data);
       if (0 != mpq_set_str(m_data, s, 10))
-         BOOST_THROW_EXCEPTION(std::runtime_error(std::string("The string \"") + s + std::string("\"could not be interpreted as a valid rational number.")));
+         BOOST_MP_THROW_EXCEPTION(std::runtime_error(std::string("The string \"") + s + std::string("\"could not be interpreted as a valid rational number.")));
       return *this;
    }
    gmp_rational& operator=(const gmp_int& o)
    {
-      if (m_data[0]._mp_den._mp_d == 0)
+      if (m_data[0]._mp_den._mp_d == nullptr)
          mpq_init(m_data);
       mpq_set_z(m_data, o.data());
       return *this;
    }
    gmp_rational& operator=(const mpq_t o)
    {
-      if (m_data[0]._mp_den._mp_d == 0)
+      if (m_data[0]._mp_den._mp_d == nullptr)
          mpq_init(m_data);
       mpq_set(m_data, o);
       return *this;
    }
    gmp_rational& operator=(const mpz_t o)
    {
-      if (m_data[0]._mp_den._mp_d == 0)
+      if (m_data[0]._mp_den._mp_d == nullptr)
          mpq_init(m_data);
       mpq_set_z(m_data, o);
       return *this;
@@ -2318,12 +2704,12 @@ struct gmp_rational
    }
    std::string str(std::streamsize /*digits*/, std::ios_base::fmtflags /*f*/) const
    {
-      BOOST_ASSERT(m_data[0]._mp_num._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_num._mp_d);
       // TODO make a better job of this including handling of f!!
       void* (*alloc_func_ptr)(size_t);
       void* (*realloc_func_ptr)(void*, size_t, size_t);
       void (*free_func_ptr)(void*, size_t);
-      const char* ps = mpq_get_str(0, 10, m_data);
+      const char* ps = mpq_get_str(nullptr, 10, m_data);
       std::string s  = ps;
       mp_get_memory_functions(&alloc_func_ptr, &realloc_func_ptr, &free_func_ptr);
       (*free_func_ptr)((void*)ps, std::strlen(ps) + 1);
@@ -2336,12 +2722,12 @@ struct gmp_rational
    }
    void negate()
    {
-      BOOST_ASSERT(m_data[0]._mp_num._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_num._mp_d);
       mpq_neg(m_data, m_data);
    }
    int compare(const gmp_rational& o) const
    {
-      BOOST_ASSERT(m_data[0]._mp_num._mp_d && o.m_data[0]._mp_num._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_num._mp_d && o.m_data[0]._mp_num._mp_d);
       return mpq_cmp(m_data, o.m_data);
    }
    template <class V>
@@ -2353,22 +2739,22 @@ struct gmp_rational
    }
    int compare(unsigned long v) const
    {
-      BOOST_ASSERT(m_data[0]._mp_num._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_num._mp_d);
       return mpq_cmp_ui(m_data, v, 1);
    }
    int compare(long v) const
    {
-      BOOST_ASSERT(m_data[0]._mp_num._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_num._mp_d);
       return mpq_cmp_si(m_data, v, 1);
    }
    mpq_t& data()
    {
-      BOOST_ASSERT(m_data[0]._mp_num._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_num._mp_d);
       return m_data;
    }
    const mpq_t& data() const
    {
-      BOOST_ASSERT(m_data[0]._mp_num._mp_d);
+      BOOST_MP_ASSERT(m_data[0]._mp_num._mp_d);
       return m_data;
    }
 
@@ -2411,7 +2797,7 @@ inline void eval_multiply(gmp_rational& t, const gmp_rational& o)
 inline void eval_divide(gmp_rational& t, const gmp_rational& o)
 {
    if (eval_is_zero(o))
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
    mpq_div(t.data(), t.data(), o.data());
 }
 inline void eval_add(gmp_rational& t, const gmp_rational& p, const gmp_rational& o)
@@ -2429,8 +2815,195 @@ inline void eval_multiply(gmp_rational& t, const gmp_rational& p, const gmp_rati
 inline void eval_divide(gmp_rational& t, const gmp_rational& p, const gmp_rational& o)
 {
    if (eval_is_zero(o))
-      BOOST_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
    mpq_div(t.data(), p.data(), o.data());
+}
+//
+// operator with scalars:
+//
+inline void eval_add(gmp_rational& result, gmp_rational const& a, gmp_int const& b)
+{
+   // we allow result and a to be the same object here:
+   if (&a != &result)
+   {
+      mpz_set(mpq_numref(result.data()), mpq_numref(a.data()));
+      mpz_set(mpq_denref(result.data()), mpq_denref(a.data()));
+   }
+   mpz_addmul(mpq_numref(result.data()), mpq_denref(a.data()), b.data());
+   // no need to normalize, there can be no common divisor as long as a is already normalized.
+}
+inline void eval_add(gmp_rational& result, gmp_rational const& a, unsigned long b)
+{
+   // we allow result and a to be the same object here:
+   if (&a != &result)
+   {
+      mpz_set(mpq_numref(result.data()), mpq_numref(a.data()));
+      mpz_set(mpq_denref(result.data()), mpq_denref(a.data()));
+   }
+   mpz_addmul_ui(mpq_numref(result.data()), mpq_denref(a.data()), b);
+   // no need to normalize, there can be no common divisor as long as a is already normalized.
+}
+inline void eval_add(gmp_rational& result, gmp_rational const& a, long b)
+{
+   // we allow result and a to be the same object here:
+   if (&a != &result)
+   {
+      mpz_set(mpq_numref(result.data()), mpq_numref(a.data()));
+      mpz_set(mpq_denref(result.data()), mpq_denref(a.data()));
+   }
+
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
+   if(b > 0)
+      mpz_addmul_ui(mpq_numref(result.data()), mpq_denref(a.data()), static_cast<local_uint_type>(b));
+   else
+      mpz_submul_ui(mpq_numref(result.data()), mpq_denref(a.data()), static_cast<local_uint_type>(-b));
+   // no need to normalize, there can be no common divisor as long as a is already normalized.
+}
+template <class T>
+inline typename std::enable_if<boost::multiprecision::detail::is_integral<T>::value>::type eval_add(gmp_rational& result, gmp_rational const& a, const T& b)
+{
+   gmp_int t;
+   t = b;
+   eval_add(result, a, t);
+}
+template <class T>
+inline typename std::enable_if<boost::multiprecision::detail::is_integral<T>::value>::type eval_add(gmp_rational& result, const T& b, gmp_rational const& a)
+{
+   eval_add(result, a, b);
+}
+template <class T>
+inline typename std::enable_if<boost::multiprecision::detail::is_integral<T>::value>::type eval_add(gmp_rational& result, const T& b)
+{
+   eval_add(result, result, b);
+}
+inline void eval_subtract(gmp_rational& result, gmp_rational const& a, gmp_int const& b)
+{
+   // we allow result and a to be the same object here:
+   if (&a != &result)
+   {
+      mpz_set(mpq_numref(result.data()), mpq_numref(a.data()));
+      mpz_set(mpq_denref(result.data()), mpq_denref(a.data()));
+   }
+   mpz_submul(mpq_numref(result.data()), mpq_denref(a.data()), b.data());
+   // no need to normalize, there can be no common divisor as long as a is already normalized.
+}
+inline void eval_subtract(gmp_rational& result, gmp_rational const& a, unsigned long b)
+{
+   // we allow result and a to be the same object here:
+   if (&a != &result)
+   {
+      mpz_set(mpq_numref(result.data()), mpq_numref(a.data()));
+      mpz_set(mpq_denref(result.data()), mpq_denref(a.data()));
+   }
+   mpz_submul_ui(mpq_numref(result.data()), mpq_denref(a.data()), b);
+   // no need to normalize, there can be no common divisor as long as a is already normalized.
+}
+inline void eval_subtract(gmp_rational& result, gmp_rational const& a, long b)
+{
+   // we allow result and a to be the same object here:
+   if (&a != &result)
+   {
+      mpz_set(mpq_numref(result.data()), mpq_numref(a.data()));
+      mpz_set(mpq_denref(result.data()), mpq_denref(a.data()));
+   }
+
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
+   if(b > 0)
+      mpz_submul_ui(mpq_numref(result.data()), mpq_denref(a.data()), static_cast<local_uint_type>(b));
+   else
+      mpz_addmul_ui(mpq_numref(result.data()), mpq_denref(a.data()), static_cast<local_uint_type>(-b));
+   // no need to normalize, there can be no common divisor as long as a is already normalized.
+}
+template <class T>
+inline typename std::enable_if<boost::multiprecision::detail::is_integral<T>::value>::type eval_subtract(gmp_rational& result, gmp_rational const& a, const T& b)
+{
+   gmp_int t;
+   t = b;
+   eval_subtract(result, a, t);
+}
+template <class T>
+inline typename std::enable_if<boost::multiprecision::detail::is_integral<T>::value>::type eval_subtract(gmp_rational& result, const T& b, gmp_rational const& a)
+{
+   eval_subtract(result, a, b);
+   result.negate();
+}
+template <class T>
+inline typename std::enable_if<boost::multiprecision::detail::is_integral<T>::value>::type eval_subtract(gmp_rational& result, const T& b)
+{
+   eval_subtract(result, result, b);
+}
+
+inline void eval_multiply(gmp_rational& result, gmp_rational const& a, gmp_int const& b)
+{
+   gmp_int g, t;
+   mpz_gcd(g.data(), mpq_denref(a.data()), b.data());
+   if (!mpz_fits_uint_p(g.data()) || (mpz_get_ui(g.data()) != 1))
+   {
+      // We get here if the gcd is not unity, this is true if the number is
+      // too large for an unsigned long, or if we get an unsigned long and check against 1.
+      eval_divide(t, b, g);
+      mpz_mul(mpq_numref(result.data()), t.data(), mpq_numref(a.data()));
+      mpz_divexact(mpq_denref(result.data()), mpq_denref(a.data()), g.data());
+   }
+   else
+   {
+      // gcd is 1.
+      mpz_mul(mpq_numref(result.data()), mpq_numref(a.data()), b.data());
+      if (&result != &a)
+         mpz_set(mpq_denref(result.data()), mpq_denref(a.data()));
+   }
+}
+inline void eval_multiply(gmp_rational& result, gmp_rational const& a, unsigned long b)
+{
+   if (b == 0)
+   {
+      mpq_set_ui(result.data(), b, 1);
+      return;
+   }
+   if (mpz_sgn(mpq_numref(a.data())) == 0)
+   {
+      result = a;
+      return;
+   }
+   unsigned long g = static_cast<unsigned long>(mpz_gcd_ui(nullptr, mpq_denref(a.data()), b));
+   if (g != 1)
+   {
+      BOOST_MP_ASSERT(g);
+      b /= g;
+      mpz_mul_ui(mpq_numref(result.data()), mpq_numref(a.data()), b);
+      mpz_divexact_ui(mpq_denref(result.data()), mpq_denref(a.data()), g);
+   }
+   else
+   {
+      mpz_mul_ui(mpq_numref(result.data()), mpq_numref(a.data()), b);
+      if (&result != &a)
+         mpz_set(mpq_denref(result.data()), mpq_denref(a.data()));
+   }
+}
+inline void eval_multiply(gmp_rational& result, gmp_rational const& a, long b)
+{
+   eval_multiply(result, a, boost::multiprecision::detail::unsigned_abs(b));
+   if (b < 0)
+      result.negate();
+}
+template <class T>
+inline typename std::enable_if<boost::multiprecision::detail::is_integral<T>::value>::type eval_multiply(gmp_rational& result, gmp_rational const& a, const T& b)
+{
+   gmp_int t;
+   t = b;
+   eval_multiply(result, a, t);
+}
+template <class T>
+inline typename std::enable_if<boost::multiprecision::detail::is_integral<T>::value>::type eval_multiply(gmp_rational& result, const T& b, gmp_rational const& a)
+{
+   eval_multiply(result, a, b);
+}
+template <class T>
+inline typename std::enable_if<boost::multiprecision::detail::is_integral<T>::value>::type eval_multiply(gmp_rational& result, const T& b)
+{
+   eval_multiply(result, result, b);
 }
 
 inline int eval_get_sign(const gmp_rational& val)
@@ -2452,18 +3025,18 @@ inline typename std::enable_if<number_category<R>::value == number_kind_floating
    ::boost::multiprecision::detail::generic_convert_rational_to_float(*result, backend);
 }
 #ifdef BOOST_HAS_FLOAT128
-inline void eval_convert_to(__float128* result, const gmp_rational& val)
+inline void eval_convert_to(float128_type* result, const gmp_rational& val)
 {
    using default_ops::eval_convert_to;
 
    gmp_int n, d;
-   __float128 fn, fd;
+   float128_type fn, fd;
    mpz_set(n.data(), mpq_numref(val.data()));
    mpz_set(d.data(), mpq_denref(val.data()));
 
    eval_convert_to(&fn, n);
    eval_convert_to(&fd, d);
-   
+
    *result = fn / fd;
 }
 #endif
@@ -2486,20 +3059,77 @@ inline void eval_abs(gmp_rational& result, const gmp_rational& val)
 
 inline void assign_components(gmp_rational& result, unsigned long v1, unsigned long v2)
 {
+   if (v2 == 0u)
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
    mpq_set_ui(result.data(), v1, v2);
    mpq_canonicalize(result.data());
 }
 inline void assign_components(gmp_rational& result, long v1, long v2)
 {
-   mpq_set_si(result.data(), v1, v2);
+   if (v2 == 0)
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+   using local_uint_type = typename boost::multiprecision::detail::make_unsigned<long>::type;
+
+   if (v2 < 0)
+      mpq_set_si(result.data(), -v1, static_cast<local_uint_type>(-v2));
+   else
+      mpq_set_si(result.data(), v1, static_cast<local_uint_type>(v2));
+
    mpq_canonicalize(result.data());
 }
 inline void assign_components(gmp_rational& result, gmp_int const& v1, gmp_int const& v2)
 {
+   if (eval_is_zero(v2))
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
    mpz_set(mpq_numref(result.data()), v1.data());
    mpz_set(mpq_denref(result.data()), v2.data());
    mpq_canonicalize(result.data());
 }
+template <class T, class U>
+void assign_components(gmp_rational& result, const T& a, const U& b)
+{
+   gmp_int x, y;
+
+   x = a;
+   y = b;
+
+   if (eval_is_zero(y))
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+   std::swap(result.data()[0]._mp_num, x.data()[0]);
+   std::swap(result.data()[0]._mp_den, y.data()[0]);
+   mpq_canonicalize(result.data());
+}
+template <class U>
+void assign_components(gmp_rational& result, const gmp_int& a, const U& b)
+{
+   gmp_int y;
+
+   y = b;
+
+   if (eval_is_zero(y))
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+   mpz_set(&result.data()[0]._mp_num, a.data());
+   std::swap(result.data()[0]._mp_den, y.data()[0]);
+   mpq_canonicalize(result.data());
+}
+template <class T>
+void assign_components(gmp_rational& result, const T& a, const gmp_int& b)
+{
+   if (eval_is_zero(b))
+      BOOST_MP_THROW_EXCEPTION(std::overflow_error("Division by zero."));
+
+   gmp_int x;
+   x = a;
+   std::swap(result.data()[0]._mp_num, x.data()[0]);
+   mpz_set(&result.data()[0]._mp_den, b.data());
+   mpq_canonicalize(result.data());
+}
+
 
 inline std::size_t hash_value(const gmp_rational& val)
 {
@@ -2515,11 +3145,11 @@ inline std::size_t hash_value(const gmp_rational& val)
 //
 // Some useful helpers:
 //
-inline unsigned used_gmp_int_bits(const gmp_int& val)
+inline std::size_t used_gmp_int_bits(const gmp_int& val)
 {
    return eval_msb(val) - eval_lsb(val) + 1;
 }
-inline unsigned used_gmp_rational_bits(const gmp_rational& val)
+inline std::size_t used_gmp_rational_bits(const gmp_rational& val)
 {
    unsigned d2_d = static_cast<unsigned>(mpz_sizeinbase(mpq_denref(val.data()), 2) - mpz_scan1(mpq_denref(val.data()), 0));
    unsigned d2_n = static_cast<unsigned>(mpz_sizeinbase(mpq_numref(val.data()), 2) - mpz_scan1(mpq_numref(val.data()), 0));
@@ -2559,7 +3189,7 @@ template <unsigned Digits10>
 template <unsigned D>
 inline gmp_float<Digits10>& gmp_float<Digits10>::operator=(const gmp_float<D>& o)
 {
-   if (this->m_data[0]._mp_d == 0)
+   if (this->m_data[0]._mp_d == nullptr)
       mpf_init2(this->m_data, multiprecision::detail::digits10_2_2(Digits10 ? Digits10 : (unsigned)this->get_default_precision()));
    mpf_set(this->m_data, o.data());
    return *this;
@@ -2567,7 +3197,7 @@ inline gmp_float<Digits10>& gmp_float<Digits10>::operator=(const gmp_float<D>& o
 template <unsigned Digits10>
 inline gmp_float<Digits10>& gmp_float<Digits10>::operator=(const gmp_int& o)
 {
-   if (this->m_data[0]._mp_d == 0)
+   if (this->m_data[0]._mp_d == nullptr)
       mpf_init2(this->m_data, multiprecision::detail::digits10_2_2(Digits10 ? Digits10 : (unsigned)this->get_default_precision()));
    mpf_set_z(this->data(), o.data());
    return *this;
@@ -2575,7 +3205,7 @@ inline gmp_float<Digits10>& gmp_float<Digits10>::operator=(const gmp_int& o)
 template <unsigned Digits10>
 inline gmp_float<Digits10>& gmp_float<Digits10>::operator=(const gmp_rational& o)
 {
-   if (this->m_data[0]._mp_d == 0)
+   if (this->m_data[0]._mp_d == nullptr)
       mpf_init2(this->m_data, multiprecision::detail::digits10_2_2(Digits10 ? Digits10 : (unsigned)this->get_default_precision()));
    mpf_set_q(this->data(), o.data());
    return *this;
@@ -2584,10 +3214,10 @@ inline gmp_float<0>::gmp_float(const gmp_int& o) : requested_precision(get_defau
 {
    if (thread_default_variable_precision_options() >= variable_precision_options::preserve_all_precision)
    {
-      unsigned d2 = used_gmp_int_bits(o);
-      unsigned d10 = 1 + multiprecision::detail::digits2_2_10(d2);
+      std::size_t d2 = used_gmp_int_bits(o);
+      std::size_t d10 = 1 + multiprecision::detail::digits2_2_10(d2);
       if (d10 > requested_precision)
-         requested_precision = d10;
+         requested_precision = static_cast<unsigned>(d10);
    }
    mpf_init2(this->m_data, multiprecision::detail::digits10_2_2(requested_precision));
    mpf_set_z(this->data(), o.data());
@@ -2596,55 +3226,55 @@ inline gmp_float<0>::gmp_float(const gmp_rational& o) : requested_precision(get_
 {
    if (thread_default_variable_precision_options() >= variable_precision_options::preserve_all_precision)
    {
-      unsigned d10 = 1 + multiprecision::detail::digits2_2_10(used_gmp_rational_bits(o));
+      std::size_t d10 = 1 + multiprecision::detail::digits2_2_10(used_gmp_rational_bits(o));
       if (d10 > requested_precision)
-         requested_precision = d10;
+         requested_precision = static_cast<unsigned>(d10);
    }
    mpf_init2(this->m_data, multiprecision::detail::digits10_2_2(requested_precision));
    mpf_set_q(this->data(), o.data());
 }
 inline gmp_float<0>& gmp_float<0>::operator=(const gmp_int& o)
 {
-   if (this->m_data[0]._mp_d == 0)
+   if (this->m_data[0]._mp_d == nullptr)
    {
       requested_precision = this->get_default_precision();
       if (thread_default_variable_precision_options() >= variable_precision_options::preserve_all_precision)
       {
-         unsigned d2 = used_gmp_int_bits(o);
-         unsigned d10 = 1 + multiprecision::detail::digits2_2_10(d2);
+         std::size_t d2 = used_gmp_int_bits(o);
+         std::size_t d10 = 1 + multiprecision::detail::digits2_2_10(d2);
          if (d10 > requested_precision)
-            requested_precision = d10;
+            requested_precision = static_cast<unsigned>(d10);
       }
       mpf_init2(this->m_data, multiprecision::detail::digits10_2_2(requested_precision));
    }
    else if (thread_default_variable_precision_options() >= variable_precision_options::preserve_all_precision)
    {
-      unsigned d2 = used_gmp_int_bits(o);
-      unsigned d10 = 1 + multiprecision::detail::digits2_2_10(d2);
+      std::size_t d2 = used_gmp_int_bits(o);
+      std::size_t d10 = 1 + multiprecision::detail::digits2_2_10(d2);
       if (d10 > requested_precision)
-         this->precision(d10);
+         this->precision(static_cast<unsigned>(d10));
    }
    mpf_set_z(this->data(), o.data());
    return *this;
 }
 inline gmp_float<0>& gmp_float<0>::operator=(const gmp_rational& o)
 {
-   if (this->m_data[0]._mp_d == 0)
+   if (this->m_data[0]._mp_d == nullptr)
    {
       requested_precision = this->get_default_precision();
       if (thread_default_variable_precision_options() >= variable_precision_options::preserve_all_precision)
       {
-         unsigned d10 = 1 + multiprecision::detail::digits2_2_10(used_gmp_rational_bits(o));
+         std::size_t d10 = 1 + multiprecision::detail::digits2_2_10(used_gmp_rational_bits(o));
          if (d10 > requested_precision)
-            requested_precision = d10;
+            requested_precision = static_cast<unsigned>(d10);
       }
       mpf_init2(this->m_data, multiprecision::detail::digits10_2_2(requested_precision));
    }
    else if (thread_default_variable_precision_options() >= variable_precision_options::preserve_all_precision)
    {
-      unsigned d10 = 1 + multiprecision::detail::digits2_2_10(used_gmp_rational_bits(o));
+      std::size_t d10 = 1 + multiprecision::detail::digits2_2_10(used_gmp_rational_bits(o));
       if (d10 > requested_precision)
-         this->precision(d10);
+         this->precision(static_cast<unsigned>(d10));
    }
    mpf_set_q(this->data(), o.data());
    return *this;
@@ -2656,17 +3286,13 @@ inline gmp_int::gmp_int(const gmp_rational& o)
 }
 inline gmp_int& gmp_int::operator=(const gmp_rational& o)
 {
-   if (this->m_data[0]._mp_d == 0)
+   if (this->m_data[0]._mp_d == nullptr)
       mpz_init(this->m_data);
    mpz_set_q(this->m_data, o.data());
    return *this;
 }
 
 } //namespace backends
-
-using boost::multiprecision::backends::gmp_float;
-using boost::multiprecision::backends::gmp_int;
-using boost::multiprecision::backends::gmp_rational;
 
 template <expression_template_option ExpressionTemplates>
 struct component_type<number<gmp_rational, ExpressionTemplates> >
@@ -2696,7 +3322,7 @@ struct digits2<number<gmp_float<0>, et_on> >
 {
    static long value()
    {
-      return multiprecision::detail::digits10_2_2(gmp_float<0>::thread_default_precision());
+      return static_cast<long>(multiprecision::detail::digits10_2_2(gmp_float<0>::thread_default_precision()));
    }
 };
 
@@ -2705,7 +3331,7 @@ struct digits2<number<gmp_float<0>, et_off> >
 {
    static long value()
    {
-      return multiprecision::detail::digits10_2_2(gmp_float<0>::thread_default_precision());
+      return static_cast<long>(multiprecision::detail::digits10_2_2(gmp_float<0>::thread_default_precision()));
    }
 };
 
@@ -2714,7 +3340,7 @@ struct digits2<number<debug_adaptor<gmp_float<0> >, et_on> >
 {
    static long value()
    {
-      return multiprecision::detail::digits10_2_2(gmp_float<0>::thread_default_precision());
+      return static_cast<long>(multiprecision::detail::digits10_2_2(gmp_float<0>::thread_default_precision()));
    }
 };
 
@@ -2723,7 +3349,7 @@ struct digits2<number<debug_adaptor<gmp_float<0> >, et_off> >
 {
    static long value()
    {
-      return multiprecision::detail::digits10_2_2(gmp_float<0>::thread_default_precision());
+      return static_cast<long>(multiprecision::detail::digits10_2_2(gmp_float<0>::thread_default_precision()));
    }
 };
 
@@ -2736,7 +3362,7 @@ struct transcendental_reduction_type<boost::multiprecision::backends::gmp_float<
    // As a practical measure the largest argument supported is 1/eps, as supporting larger
    // arguments requires the division of argument by PI/2 to also be done at higher precision,
    // otherwise the result (an integer) can not be represented exactly.
-   // 
+   //
    // See ARGUMENT REDUCTION FOR HUGE ARGUMENTS. K C Ng.
    //
    using type = boost::multiprecision::backends::gmp_float<Digits10 * 3>;
@@ -2761,21 +3387,28 @@ struct is_variable_precision<backends::gmp_float<0> > : public std::integral_con
 {};
 } // namespace detail
 
-using mpf_float_50 = number<gmp_float<50> >  ;
-using mpf_float_100 = number<gmp_float<100> > ;
-using mpf_float_500 = number<gmp_float<500> > ;
-using mpf_float_1000 = number<gmp_float<1000> >;
-using mpf_float = number<gmp_float<0> >   ;
-using mpz_int = number<gmp_int>         ;
-using mpq_rational = number<gmp_rational>    ;
-
 } // namespace multiprecision
 
 namespace math { namespace tools {
 
+#ifndef BOOST_MP_MATH_AVAILABLE
+
+template <typename T>
+inline int digits();
+
+template <typename T>
+inline T max_value();
+
+template <typename T>
+inline T min_value();
+
+#endif // BOOST_MP_MATH_AVAILABLE
+
 inline void set_output_precision(const boost::multiprecision::mpf_float& val, std::ostream& os)
 {
-   os << std::setprecision(val.precision());
+   const int sz_prec = static_cast<int>(val.precision());
+
+   os << std::setprecision(sz_prec);
 }
 
 template <>
@@ -2784,7 +3417,7 @@ inline int digits<boost::multiprecision::mpf_float>()
     noexcept
 #endif
 {
-   return multiprecision::detail::digits10_2_2(boost::multiprecision::mpf_float::thread_default_precision());
+   return static_cast<int>(multiprecision::detail::digits10_2_2(boost::multiprecision::mpf_float::thread_default_precision()));
 }
 template <>
 inline int digits<boost::multiprecision::number<boost::multiprecision::gmp_float<0>, boost::multiprecision::et_off> >()
@@ -2792,7 +3425,7 @@ inline int digits<boost::multiprecision::number<boost::multiprecision::gmp_float
     noexcept
 #endif
 {
-   return multiprecision::detail::digits10_2_2(boost::multiprecision::mpf_float::thread_default_precision());
+   return static_cast<int>(multiprecision::detail::digits10_2_2(boost::multiprecision::mpf_float::thread_default_precision()));
 }
 
 template <>
@@ -2837,7 +3470,7 @@ inline int digits<boost::multiprecision::number<boost::multiprecision::debug_ada
     noexcept
 #endif
 {
-   return multiprecision::detail::digits10_2_2(boost::multiprecision::number<boost::multiprecision::debug_adaptor<boost::multiprecision::mpf_float::backend_type> >::thread_default_precision());
+   return static_cast<int>(multiprecision::detail::digits10_2_2(boost::multiprecision::number<boost::multiprecision::debug_adaptor<boost::multiprecision::mpf_float::backend_type> >::thread_default_precision()));
 }
 template <>
 inline int digits<boost::multiprecision::number<boost::multiprecision::debug_adaptor<boost::multiprecision::gmp_float<0> >, boost::multiprecision::et_off> >()
@@ -2845,7 +3478,7 @@ inline int digits<boost::multiprecision::number<boost::multiprecision::debug_ada
     noexcept
 #endif
 {
-   return multiprecision::detail::digits10_2_2(boost::multiprecision::number<boost::multiprecision::debug_adaptor<boost::multiprecision::mpf_float::backend_type> >::thread_default_precision());
+   return static_cast<int>(multiprecision::detail::digits10_2_2(boost::multiprecision::number<boost::multiprecision::debug_adaptor<boost::multiprecision::mpf_float::backend_type> >::thread_default_precision()));
 }
 
 template <>
@@ -2957,12 +3590,24 @@ class numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_fl
    static constexpr bool               has_infinity      = false;
    static constexpr bool               has_quiet_NaN     = false;
    static constexpr bool               has_signaling_NaN = false;
-   static constexpr float_denorm_style has_denorm        = denorm_absent;
-   static constexpr bool               has_denorm_loss   = false;
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+   static constexpr float_denorm_style has_denorm      = denorm_absent;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic pop
+#endif
+   static constexpr bool               has_denorm_loss = false;
    static constexpr number_type        infinity() { return number_type(); }
    static constexpr number_type        quiet_NaN() { return number_type(); }
    static constexpr number_type        signaling_NaN() { return number_type(); }
-   static constexpr number_type        denorm_min() { return number_type(); }
+   static constexpr number_type        denorm_min() { return (min)(); }
    static constexpr bool               is_iec559       = false;
    static constexpr bool               is_bounded      = true;
    static constexpr bool               is_modulo       = false;
@@ -2999,8 +3644,20 @@ template <unsigned Digits10, boost::multiprecision::expression_template_option E
 constexpr bool numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_float<Digits10>, ExpressionTemplates> >::has_quiet_NaN;
 template <unsigned Digits10, boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr bool numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_float<Digits10>, ExpressionTemplates> >::has_signaling_NaN;
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
 template <unsigned Digits10, boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr float_denorm_style numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_float<Digits10>, ExpressionTemplates> >::has_denorm;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic pop
+#endif
 template <unsigned Digits10, boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr bool numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_float<Digits10>, ExpressionTemplates> >::has_denorm_loss;
 template <unsigned Digits10, boost::multiprecision::expression_template_option ExpressionTemplates>
@@ -3042,8 +3699,20 @@ class numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_fl
    static constexpr bool               has_infinity      = false;
    static constexpr bool               has_quiet_NaN     = false;
    static constexpr bool               has_signaling_NaN = false;
-   static constexpr float_denorm_style has_denorm        = denorm_absent;
-   static constexpr bool               has_denorm_loss   = false;
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+   static constexpr float_denorm_style       has_denorm      = denorm_absent;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic pop
+#endif
+   static constexpr bool                     has_denorm_loss = false;
    static number_type                        infinity() { return number_type(); }
    static number_type                        quiet_NaN() { return number_type(); }
    static number_type                        signaling_NaN() { return number_type(); }
@@ -3084,8 +3753,20 @@ template <boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr bool numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_float<0>, ExpressionTemplates> >::has_quiet_NaN;
 template <boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr bool numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_float<0>, ExpressionTemplates> >::has_signaling_NaN;
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
 template <boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr float_denorm_style numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_float<0>, ExpressionTemplates> >::has_denorm;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic pop
+#endif
 template <boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr bool numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_float<0>, ExpressionTemplates> >::has_denorm_loss;
 template <boost::multiprecision::expression_template_option ExpressionTemplates>
@@ -3137,8 +3818,20 @@ class numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_in
    static constexpr bool               has_infinity      = false;
    static constexpr bool               has_quiet_NaN     = false;
    static constexpr bool               has_signaling_NaN = false;
-   static constexpr float_denorm_style has_denorm        = denorm_absent;
-   static constexpr bool               has_denorm_loss   = false;
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+   static constexpr float_denorm_style       has_denorm      = denorm_absent;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic pop
+#endif
+   static constexpr bool                     has_denorm_loss = false;
    static number_type                        infinity() { return number_type(); }
    static number_type                        quiet_NaN() { return number_type(); }
    static number_type                        signaling_NaN() { return number_type(); }
@@ -3179,8 +3872,20 @@ template <boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr bool numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_int, ExpressionTemplates> >::has_quiet_NaN;
 template <boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr bool numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_int, ExpressionTemplates> >::has_signaling_NaN;
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
 template <boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr float_denorm_style numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_int, ExpressionTemplates> >::has_denorm;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic pop
+#endif
 template <boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr bool numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_int, ExpressionTemplates> >::has_denorm_loss;
 template <boost::multiprecision::expression_template_option ExpressionTemplates>
@@ -3233,12 +3938,24 @@ class numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_ra
    static constexpr bool               has_infinity      = false;
    static constexpr bool               has_quiet_NaN     = false;
    static constexpr bool               has_signaling_NaN = false;
-   static constexpr float_denorm_style has_denorm        = denorm_absent;
-   static constexpr bool               has_denorm_loss   = false;
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+   static constexpr float_denorm_style       has_denorm      = denorm_absent;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic pop
+#endif
+   static constexpr bool                     has_denorm_loss = false;
    static number_type                        infinity() { return number_type(); }
    static number_type                        quiet_NaN() { return number_type(); }
    static number_type                        signaling_NaN() { return number_type(); }
-   static number_type                        denorm_min() { return number_type(); }
+   static number_type                        denorm_min() { return (min)(); }
    static constexpr bool               is_iec559       = false;
    static constexpr bool               is_bounded      = false;
    static constexpr bool               is_modulo       = false;
@@ -3275,8 +3992,20 @@ template <boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr bool numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_rational, ExpressionTemplates> >::has_quiet_NaN;
 template <boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr bool numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_rational, ExpressionTemplates> >::has_signaling_NaN;
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
 template <boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr float_denorm_style numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_rational, ExpressionTemplates> >::has_denorm;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#elif (defined(__clang__) && (__clang_major__ >= 17))
+#  pragma clang diagnostic pop
+#endif
 template <boost::multiprecision::expression_template_option ExpressionTemplates>
 constexpr bool numeric_limits<boost::multiprecision::number<boost::multiprecision::gmp_rational, ExpressionTemplates> >::has_denorm_loss;
 template <boost::multiprecision::expression_template_option ExpressionTemplates>
@@ -3297,5 +4026,75 @@ constexpr float_round_style numeric_limits<boost::multiprecision::number<boost::
 #endif
 
 } // namespace std
+
+namespace Eigen
+{
+
+   template <class B1, class B2>
+   struct NumTraitsImp;
+
+   template <boost::multiprecision::expression_template_option ExpressionTemplates>
+   struct NumTraitsImp<boost::multiprecision::number<boost::multiprecision::gmp_float<0>, ExpressionTemplates>, boost::multiprecision::number<boost::multiprecision::gmp_float<0>, ExpressionTemplates> >
+   {
+      using self_type = boost::multiprecision::number<boost::multiprecision::gmp_float<0>, ExpressionTemplates>;
+      using Real = typename boost::multiprecision::scalar_result_from_possible_complex<self_type>::type;
+      using NonInteger = self_type; // Not correct but we can't do much better??
+      using Literal = double;
+      using Nested = self_type;
+      enum
+      {
+         IsComplex = boost::multiprecision::number_category<self_type>::value == boost::multiprecision::number_kind_complex,
+         IsInteger = boost::multiprecision::number_category<self_type>::value == boost::multiprecision::number_kind_integer,
+         ReadCost = 1,
+         AddCost = 4,
+         MulCost = 8,
+         IsSigned = std::numeric_limits<self_type>::is_specialized ? std::numeric_limits<self_type>::is_signed : true,
+         RequireInitialization = 1,
+      };
+
+      static Real highest() noexcept
+      {
+         return boost::math::tools::max_value<Real>();
+      }
+      static Real lowest() noexcept
+      {
+         return boost::math::tools::min_value<Real>();
+      }
+      static int digits() noexcept
+      {
+         return boost::math::tools::digits<Real>();
+      }
+      static int digits10()
+      {
+         return Real::thread_default_precision();
+      }
+      static Real epsilon()
+      {
+         return ldexp(Real(1), 1 - digits());
+      }
+      static Real dummy_precision()
+      {
+         return 1000 * epsilon();
+      }
+      static constexpr long min_exponent() noexcept
+      {
+         return LONG_MIN;
+      }
+      static constexpr long max_exponent() noexcept
+      {
+         return LONG_MAX;
+      }
+      static Real infinity()
+      {
+         return Real();
+      }
+      static Real quiet_NaN()
+      {
+         return Real();
+      }
+   };
+
+}
+
 
 #endif
