@@ -294,7 +294,7 @@ target_compile_definitions(LibTorrent
     # TORRENT_DISABLE_SUPERSEEDING
     # TORRENT_DISABLE_SHARE_MODE
     # TORRENT_DISABLE_PREDICTIVE_PIECES     # mutable predictive pieces
-    # TORRENT_USE_RTC=0                     # webtorrent (0=disable)
+    TORRENT_USE_RTC=0                       # webtorrent (0=disable)
     TORRENT_USE_I2P=1                       # I2P
 
 
