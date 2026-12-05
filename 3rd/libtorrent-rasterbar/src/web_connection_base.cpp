@@ -19,19 +19,21 @@ see LICENSE file.
 #include "libtorrent/aux_/web_connection_base.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
 #include "libtorrent/aux_/parse_url.hpp"
+#include "libtorrent/aux_/piece_picker.hpp"
 #include "libtorrent/peer_info.hpp"
+#include "libtorrent/aux_/string_util.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	web_connection_base::web_connection_base(
 		peer_connection_args& pack
-		, web_seed_t const& web)
+		, aux::web_seed_t const& web)
 		: peer_connection(pack)
 		, m_first_request(true)
 		, m_ssl(false)
 		, m_external_auth(web.auth)
 		, m_extra_headers(web.extra_headers)
-		, m_parser(http_parser::dont_parse_chunks)
+		, m_parser(aux::http_parser::dont_parse_chunks)
 		, m_body_start(0)
 	{
 		TORRENT_ASSERT(&web.peer_info == pack.peerinfo);
@@ -44,6 +46,10 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_outgoing());
 
 		TORRENT_ASSERT(!m_torrent.lock()->is_upload_only());
+
+		// HTTP requests are expensive, keep requesting large contiguous ranges
+		// even when there are many partial pieces
+		picker_options(piece_picker::ignore_partial_limit);
 
 		// we only want left-over bandwidth
 		// TODO: introduce a web-seed default class which has a low download priority
@@ -95,7 +101,7 @@ namespace libtorrent {
 
 	void web_connection_base::on_connected()
 	{
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 
 		// it is always possible to request pieces
@@ -108,7 +114,7 @@ namespace libtorrent {
 		, aux::session_settings const& sett, bool const using_proxy) const
 	{
 		request += "Host: ";
-		request += m_host;
+		request += format_host_header(m_host, m_port, m_ssl ? 443 : 80);
 		if ((m_first_request || m_settings.get_bool(settings_pack::always_send_user_agent))
 			&& !m_settings.get_bool(settings_pack::anonymous_mode))
 		{

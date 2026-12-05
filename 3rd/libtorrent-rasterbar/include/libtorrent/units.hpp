@@ -148,14 +148,8 @@ namespace std {
 	struct hash<libtorrent::aux::strong_typedef<UnderlyingType, Tag>> : std::hash<UnderlyingType>
 	{
 		using base = std::hash<UnderlyingType>;
-		using argument_type = libtorrent::aux::strong_typedef<UnderlyingType, Tag>;
-#if __cplusplus < 201402
-		// this was deprecated in C++17
-		using result_type = typename base::result_type;
-#else
 		using result_type = std::size_t;
-#endif
-		result_type operator()(argument_type const& s) const
+		result_type operator()(libtorrent::aux::strong_typedef<UnderlyingType, Tag> const& s) const
 		{ return this->base::operator()(static_cast<UnderlyingType>(s)); }
 	};
 }

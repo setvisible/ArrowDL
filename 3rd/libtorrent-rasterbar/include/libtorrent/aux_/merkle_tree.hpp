@@ -14,12 +14,12 @@ see LICENSE file.
 #include <map>
 #include <utility> // for pair
 #include <tuple>
+#include <optional>
 
 #include "libtorrent/sha1_hash.hpp" // for sha256_hash
 #include "libtorrent/aux_/vector.hpp"
 #include "libtorrent/aux_/export.hpp"
 #include "libtorrent/span.hpp"
-#include "libtorrent/aux_/optional.hpp"
 #include "libtorrent/bitfield.hpp"
 #if TORRENT_USE_INVARIANT_CHECKS
 #include "libtorrent/aux_/invariant_check.hpp"
@@ -67,10 +67,10 @@ struct TORRENT_EXTRA_EXPORT merkle_tree
 
 	sha256_hash root() const;
 
-	void load_tree(span<sha256_hash const> t, std::vector<bool> const& verified);
-	void load_sparse_tree(span<sha256_hash const> t, std::vector<bool> const& mask
-		, std::vector<bool> const& verified);
-	void load_verified_bits(std::vector<bool> const& verified);
+	void load_tree(span<sha256_hash const> t, bitfield const& verified);
+	void load_sparse_tree(span<sha256_hash const> t, bitfield const& mask
+		, bitfield const& verified);
+	void load_verified_bits(bitfield const& verified);
 
 	std::size_t size() const;
 	int end_index() const { return int(size()); }
@@ -82,10 +82,10 @@ struct TORRENT_EXTRA_EXPORT merkle_tree
 	sha256_hash operator[](int idx) const;
 
 	std::vector<sha256_hash> build_vector() const;
-	std::pair<std::vector<sha256_hash>, aux::vector<bool>> build_sparse_vector() const;
+	std::pair<std::vector<sha256_hash>, bitfield> build_sparse_vector() const;
 
 	// get bits indicating if each leaf hash is verified
-	std::vector<bool> verified_leafs() const;
+	bitfield verified_leafs() const;
 
 	// returns true if the entire tree is known and verified
 	bool is_complete() const;
@@ -104,7 +104,7 @@ struct TORRENT_EXTRA_EXPORT merkle_tree
 	// be valid.
 	// if the hashes are not valid, or the uncle hashes fail validation, nullopt
 	// is returned.
-	boost::optional<add_hashes_result_t> add_hashes(
+	std::optional<add_hashes_result_t> add_hashes(
 		int dest_start_idx
 		, piece_index_t::diff_type file_piece_offset
 		, span<sha256_hash const> hashes

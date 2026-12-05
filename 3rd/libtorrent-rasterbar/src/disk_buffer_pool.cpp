@@ -14,8 +14,12 @@ see LICENSE file.
 #include "libtorrent/assert.hpp"
 #include "libtorrent/settings_pack.hpp" // for settings_interface
 #include "libtorrent/io_context.hpp"
-#include "libtorrent/disk_observer.hpp"
 #include "libtorrent/disk_interface.hpp" // for default_block_size
+#include "libtorrent/aux_/debug_disk_thread.hpp"
+#include "libtorrent/aux_/scope_end.hpp"
+
+#include <algorithm>
+#include <array>
 
 #include "libtorrent/aux_/disable_warnings_push.hpp"
 
@@ -36,27 +40,11 @@ see LICENSE file.
 namespace libtorrent {
 namespace aux {
 
-namespace {
-
-	// this is posted to the network thread
-	void watermark_callback(std::vector<std::weak_ptr<disk_observer>> const& cbs)
-	{
-		for (auto const& i : cbs)
-		{
-			std::shared_ptr<disk_observer> o = i.lock();
-			if (o) o->on_disk();
-		}
-	}
-
-} // anonymous namespace
-
-	disk_buffer_pool::disk_buffer_pool(io_context& ios)
-		: m_in_use(0)
-		, m_max_use(64)
-		, m_low_watermark(std::max(m_max_use - 32, 0))
-		, m_exceeded_max_size(false)
-		, m_ios(ios)
-	{}
+disk_buffer_pool::disk_buffer_pool(int const max_cached_buffers)
+	: m_max_cached_buffers(max_cached_buffers)
+{
+	m_free_buffers.reserve(std::size_t(max_cached_buffers));
+}
 
 	disk_buffer_pool::~disk_buffer_pool()
 	{
@@ -64,153 +52,178 @@ namespace {
 #if TORRENT_USE_ASSERTS
 		m_magic = 0;
 #endif
-	}
-
-	// checks to see if we're no longer exceeding the high watermark,
-	// and if we're in fact below the low watermark. If so, we need to
-	// post the notification messages to the peers that are waiting for
-	// more buffers to received data into
-	void disk_buffer_pool::check_buffer_level(std::unique_lock<std::mutex>& l)
-	{
-		TORRENT_ASSERT(l.owns_lock());
-		if (!m_exceeded_max_size || m_in_use > m_low_watermark) return;
-
-		m_exceeded_max_size = false;
-
-		std::vector<std::weak_ptr<disk_observer>> cbs;
-		m_observers.swap(cbs);
-		l.unlock();
-		post(m_ios, std::bind(&watermark_callback, std::move(cbs)));
+		for (char* b : m_free_buffers)
+			std::free(b);
 	}
 
 	char* disk_buffer_pool::allocate_buffer(char const* category)
 	{
-		std::unique_lock<std::mutex> l(m_pool_mutex);
-		return allocate_buffer_impl(l, category);
-	}
-
-	// we allow allocating more blocks even after we exceed the max size,
-	// but communicate back to the allocator (typically the peer_connection)
-	// that we have exceeded the limit via the out-parameter "exceeded". The
-	// caller is expected to honor this by not allocating any more buffers
-	// until the disk_observer object (passed in as "o") is invoked, indicating
-	// that there's more room in the pool now. This caps the amount of over-
-	// allocation to one block per peer connection.
-	char* disk_buffer_pool::allocate_buffer(bool& exceeded
-		, std::shared_ptr<disk_observer> o, char const* category)
-	{
-		std::unique_lock<std::mutex> l(m_pool_mutex);
-		char* ret = allocate_buffer_impl(l, category);
-		if (m_exceeded_max_size)
-		{
-			exceeded = true;
-			if (o) m_observers.push_back(std::move(o));
-		}
-		return ret;
-	}
-
-	char* disk_buffer_pool::allocate_buffer_impl(std::unique_lock<std::mutex>& l
-		, char const*)
-	{
-		TORRENT_ASSERT(m_settings_set);
 		TORRENT_ASSERT(m_magic == 0x1337);
-		TORRENT_ASSERT(l.owns_lock());
-		TORRENT_UNUSED(l);
+		TORRENT_UNUSED(category);
 
-		char* ret = static_cast<char*>(std::malloc(default_block_size));
+		char* ret = nullptr;
+		{
+			std::lock_guard<std::mutex> l(m_pool_mutex);
+			++m_in_use;
+			if (!m_free_buffers.empty())
+			{
+				ret = m_free_buffers.back();
+				m_free_buffers.pop_back();
+				m_low_water = std::min(m_low_water, int(m_free_buffers.size()));
+			}
+		}
 
 		if (ret == nullptr)
 		{
-			m_exceeded_max_size = true;
-			return nullptr;
+			// never hold the mutex across malloc()
+			ret = static_cast<char*>(std::malloc(default_block_size));
+			if (ret == nullptr)
+			{
+				std::lock_guard<std::mutex> l(m_pool_mutex);
+				--m_in_use;
+				return nullptr;
+			}
 		}
 
-		++m_in_use;
-
-#if TORRENT_USE_INVARIANT_CHECKS
-		try
+#if TORRENT_DEBUG_BUFFER_POOL
+		auto undo = scope_end([&] {
+			{
+				std::lock_guard<std::mutex> l(m_pool_mutex);
+				--m_in_use;
+			}
+			std::free(ret);
+		});
 		{
-			TORRENT_ASSERT(m_buffers_in_use.count(ret) == 0);
-			m_buffers_in_use.insert(ret);
+			std::lock_guard<std::mutex> l(m_pool_mutex);
+			auto const [it, added] = m_buffers_in_use.insert({ret, category});
+			TORRENT_UNUSED(it);
+			TORRENT_ASSERT(added);
+			m_histogram[category] += 1;
+			maybe_log();
 		}
-		catch (...)
-		{
-			free_buffer_impl(ret, l);
-			return nullptr;
-		}
+		undo.disarm();
 #endif
-
-		if (m_in_use >= m_low_watermark + (m_max_use - m_low_watermark)
-			/ 2 && !m_exceeded_max_size)
-		{
-			m_exceeded_max_size = true;
-		}
 
 		return ret;
 	}
 
 	void disk_buffer_pool::free_multiple_buffers(span<char*> bufvec)
 	{
-		// sort the pointers in order to maximize cache hits
-		std::sort(bufvec.begin(), bufvec.end());
-
-		std::unique_lock<std::mutex> l(m_pool_mutex);
-		for (char* buf : bufvec)
+		// buffers that don't fit in the cache are compacted to the front of
+		// bufvec, to be freed after the mutex is released
+		int overflow = 0;
 		{
-			remove_buffer_in_use(buf);
-			free_buffer_impl(buf, l);
+			std::lock_guard<std::mutex> l(m_pool_mutex);
+			for (char* buf : bufvec)
+			{
+				TORRENT_ASSERT(buf);
+				remove_buffer_in_use(buf);
+				--m_in_use;
+				if (int(m_free_buffers.size()) < m_max_cached_buffers)
+					m_free_buffers.push_back(buf);
+				else
+					bufvec[overflow++] = buf;
+			}
 		}
 
-		check_buffer_level(l);
+		for (char* buf : bufvec.first(overflow))
+			std::free(buf);
 	}
 
 	void disk_buffer_pool::free_buffer(char* buf)
 	{
-		std::unique_lock<std::mutex> l(m_pool_mutex);
-		remove_buffer_in_use(buf);
-		free_buffer_impl(buf, l);
-		check_buffer_level(l);
+		TORRENT_ASSERT(buf);
+		TORRENT_ASSERT(m_magic == 0x1337);
+		{
+			std::lock_guard<std::mutex> l(m_pool_mutex);
+			remove_buffer_in_use(buf);
+			--m_in_use;
+			if (int(m_free_buffers.size()) < m_max_cached_buffers)
+			{
+				m_free_buffers.push_back(buf);
+				return;
+			}
+		}
+		std::free(buf);
 	}
 
-	void disk_buffer_pool::set_settings(settings_interface const& sett)
+	void disk_buffer_pool::expire_buffers()
 	{
-		std::unique_lock<std::mutex> l(m_pool_mutex);
-
-		int const pool_size = std::max(1, sett.get_int(settings_pack::max_queued_disk_bytes) / default_block_size);
-		m_max_use = pool_size;
-		m_low_watermark = m_max_use / 2;
-		if (m_in_use >= m_max_use && !m_exceeded_max_size)
+		int to_free = 0;
 		{
-			m_exceeded_max_size = true;
+			std::lock_guard<std::mutex> l(m_pool_mutex);
+			int const size = int(m_free_buffers.size());
+
+			// m_low_water buffers were not needed at all during the window,
+			// release half of them, to decay gradually
+			to_free = std::min(size, (m_low_water + 1) / 2);
+			m_low_water = size - to_free;
 		}
 
-#if TORRENT_USE_ASSERTS
-		m_settings_set = true;
-#endif
+		// release in chunks, to not hold the mutex while calling free(). Which
+		// buffers are released doesn't matter, so take them from the back to
+		// avoid moving the rest
+		std::array<char*, 64> chunk;
+		while (to_free > 0)
+		{
+			int n = 0;
+			{
+				std::lock_guard<std::mutex> l(m_pool_mutex);
+				n = std::min({int(m_free_buffers.size()), int(chunk.size()), to_free});
+				std::copy_n(m_free_buffers.end() - n, n, chunk.begin());
+				m_free_buffers.resize(m_free_buffers.size() - std::size_t(n));
+				m_low_water = std::min(m_low_water, int(m_free_buffers.size()));
+			}
+			if (n == 0)
+				break;
+			for (char* buf : span<char*>(chunk).first(n))
+				std::free(buf);
+			to_free -= n;
+		}
 	}
 
 	void disk_buffer_pool::remove_buffer_in_use(char* buf)
 	{
 		TORRENT_UNUSED(buf);
-#if TORRENT_USE_INVARIANT_CHECKS
-		std::set<char*>::iterator i = m_buffers_in_use.find(buf);
+#if TORRENT_DEBUG_BUFFER_POOL
+		auto i = m_buffers_in_use.find(buf);
 		TORRENT_ASSERT(i != m_buffers_in_use.end());
+		TORRENT_ASSERT(m_histogram[i->second] > 0);
+		m_histogram[i->second] -= 1;
 		m_buffers_in_use.erase(i);
+		maybe_log();
 #endif
 	}
 
-	void disk_buffer_pool::free_buffer_impl(char* buf, std::unique_lock<std::mutex>& l)
+#if TORRENT_DEBUG_BUFFER_POOL
+	void disk_buffer_pool::maybe_log()
 	{
-		TORRENT_ASSERT(buf);
-		TORRENT_ASSERT(m_magic == 0x1337);
-		TORRENT_ASSERT(m_settings_set);
-		TORRENT_ASSERT(l.owns_lock());
-		TORRENT_UNUSED(l);
-
-		std::free(buf);
-
-		--m_in_use;
+		time_t const now = std::time(nullptr);
+		if (now - m_last_log > 1)
+		{
+			m_last_log = now;
+			FILE* f = fopen("buffer_pool.log", "a");
+			fprintf(f, "%ld ", now);
+			for (auto it = m_histogram.begin(); it != m_histogram.end(); ++it)
+			{
+				fprintf(f, "%s:%d ", it->first.c_str(), it->second);
+			}
+			fputs("\n", f);
+			fclose(f);
+		}
 	}
 
+	void disk_buffer_pool::rename_buffer(char* buf, char const* category)
+	{
+		std::unique_lock<std::mutex> l(m_pool_mutex);
+		auto i = m_buffers_in_use.find(buf);
+		TORRENT_ASSERT(i != m_buffers_in_use.end());
+		TORRENT_ASSERT(m_histogram[i->second] > 0);
+		m_histogram[i->second] -= 1;
+		i->second = category;
+		m_histogram[category] += 1;
+		maybe_log();
+	}
+#endif
 }
 }

@@ -17,6 +17,9 @@ see LICENSE file.
 
 namespace libtorrent {
 
+	// classifies a session statistic. ``counter`` values monotonically
+	// increase (e.g. total bytes received); ``gauge`` values fluctuate up
+	// and down (e.g. number of connected peers). See ``stats_metric``.
 	enum class metric_type_t
 	{
 		counter, gauge
@@ -34,8 +37,8 @@ namespace libtorrent {
 		// session_stats_alert object.
 		int value_index;
 #if TORRENT_ABI_VERSION == 1
-		TORRENT_DEPRECATED static constexpr metric_type_t type_counter = metric_type_t::counter;
-		TORRENT_DEPRECATED static constexpr metric_type_t type_gauge = metric_type_t::gauge;
+		TORRENT_DEPRECATED static inline constexpr metric_type_t type_counter = metric_type_t::counter;
+		TORRENT_DEPRECATED static inline constexpr metric_type_t type_gauge = metric_type_t::gauge;
 #endif
 		metric_type_t type;
 	};

@@ -23,7 +23,7 @@ see LICENSE file.
 #include <libtorrent/hex.hpp> // to_hex
 #endif
 
-namespace libtorrent { namespace dht {
+namespace libtorrent::dht {
 
 void get_peers_observer::reply(msg const& m)
 {
@@ -72,7 +72,7 @@ void get_peers_observer::reply(msg const& m)
 #ifndef TORRENT_DISABLE_LOGGING
 void get_peers_observer::log_peers(msg const& m, bdecode_node const& r, int const size) const
 {
-			auto logger = get_observer();
+			auto* logger = get_observer();
 			if (logger != nullptr && logger->should_log(dht_logger::traversal))
 			{
 				bdecode_node const id = r.dict_find_string("id");
@@ -83,7 +83,7 @@ void get_peers_observer::log_peers(msg const& m, bdecode_node const& r, int cons
 						, algorithm()->id()
 						, algorithm()->invoke_count()
 						, algorithm()->branch_factor()
-						, print_endpoint(m.addr).c_str()
+						, aux::print_endpoint(m.addr).c_str()
 						, aux::to_hex({id.string_ptr(), id.string_length()}).c_str()
 						, distance_exp(algorithm()->target(), node_id(id.string_ptr()))
 						, size);
@@ -285,4 +285,4 @@ void obfuscated_get_peers_observer::reply(msg const& m)
 	done();
 }
 
-} } // namespace libtorrent::dht
+} // namespace libtorrent::dht

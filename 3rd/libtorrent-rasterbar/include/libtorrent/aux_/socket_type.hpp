@@ -12,14 +12,17 @@ see LICENSE file.
 #ifndef TORRENT_SOCKET_TYPE
 #define TORRENT_SOCKET_TYPE
 
+#include "libtorrent/assert.hpp"
+#include "libtorrent/aux_/polymorphic_socket.hpp"
+#include "libtorrent/aux_/rtc_stream.hpp"
+#include "libtorrent/aux_/utp_stream.hpp"
 #include "libtorrent/config.hpp"
-#include "libtorrent/socket.hpp"
-#include "libtorrent/socks5_stream.hpp"
 #include "libtorrent/aux_/http_stream.hpp"
 #include "libtorrent/i2p_stream.hpp"
-#include "libtorrent/aux_/utp_stream.hpp"
-#include "libtorrent/aux_/polymorphic_socket.hpp"
+#include "libtorrent/io_context.hpp"
+#include "libtorrent/socket.hpp"
 #include "libtorrent/socket_type.hpp"
+#include "libtorrent/socks5_stream.hpp"
 
 #if TORRENT_USE_SSL
 #include "libtorrent/aux_/ssl_stream.hpp"
@@ -27,8 +30,7 @@ see LICENSE file.
 
 #include "libtorrent/aux_/debug.hpp"
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
 
 	using socket_type = polymorphic_socket<
 		tcp::socket
@@ -37,6 +39,9 @@ namespace aux {
 		, utp_stream
 #if TORRENT_USE_I2P
 		, i2p_stream
+#endif
+#if TORRENT_USE_RTC
+		, rtc_stream
 #endif
 #if TORRENT_USE_SSL
 		, ssl_stream<tcp::socket>
@@ -65,13 +70,17 @@ namespace aux {
 	bool is_i2p(socket_type const& s);
 #endif
 
+#if TORRENT_USE_RTC
+	// returns true if this is a WebRTC socket
+	bool is_rtc(socket_type const& s);
+#endif
+
 	// assuming the socket_type s is an ssl socket, make sure it
 	// verifies the hostname in its SSL handshake
 	void setup_ssl_hostname(socket_type& s, std::string const& hostname, error_code& ec);
 
 	// properly shuts down SSL sockets. holder keeps s alive
 	void async_shutdown(socket_type& s, std::shared_ptr<void> holder);
-}
 }
 
 #endif

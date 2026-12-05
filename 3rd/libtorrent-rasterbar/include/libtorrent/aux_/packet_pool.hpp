@@ -28,8 +28,7 @@ see LICENSE file.
 #include <sanitizer/asan_interface.h>
 #endif
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
 
 	// internal: some MTU and protocol header sizes constants
 	constexpr int TORRENT_IPV4_HEADER = 20;
@@ -215,7 +214,6 @@ namespace aux {
 		packet_slab m_mtu_floor_slab;
 		packet_slab m_mtu_ceiling_slab;
 	};
-}
 }
 
 #endif // TORRENT_PACKET_POOL_HPP

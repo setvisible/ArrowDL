@@ -57,17 +57,9 @@ see LICENSE file.
 #endif
 #endif
 
-#if defined __GNUC__
-
-#ifdef _GLIBCXX_CONCEPT_CHECKS
-#define TORRENT_COMPLETE_TYPES_REQUIRED 1
-#endif
-
 // ======= SUNPRO =========
 
-#elif defined __SUNPRO_CC
-
-#define TORRENT_COMPLETE_TYPES_REQUIRED 1
+#if defined __SUNPRO_CC
 
 // ======= MSVC =========
 
@@ -91,12 +83,17 @@ see LICENSE file.
 // (disables some float-dependent APIs)
 #define TORRENT_NO_FPU 1
 #define TORRENT_USE_I2P 0
+#define TORRENT_USE_RTC 0
 
 // ==== Darwin/BSD ===
 #elif (defined __APPLE__ && defined __MACH__) || defined __FreeBSD__ || defined __NetBSD__ \
 	|| defined __OpenBSD__ || defined __bsdi__ || defined __DragonFly__ \
 	|| defined __FreeBSD_kernel__
 #define TORRENT_BSD
+
+#ifdef __NetBSD__
+#define TORRENT_HAS_FSYNC_RANGE 1
+#endif
 
 #if defined __APPLE__
 
@@ -131,6 +128,14 @@ see LICENSE file.
 #define TORRENT_USE_SC_NETWORK_REACHABILITY 1
 #endif
 
+// Mac platforms added support for preadv()/pwritev() in MacOS 11, iOS 14 etc.
+#if (MAC_OS_X_VERSION_MIN_REQUIRED >= 110000) \
+	|| (defined __IPHONE_OS_VERSION_MIN_REQUIRED && __IPHONE_OS_VERSION_MIN_REQUIRED >= 140000) \
+	|| (defined __TV_OS_VERSION_MIN_REQUIRED && __TV_OS_VERSION_MIN_REQUIRED >= 140000) \
+	|| (defined __WATCH_OS_VERSION_MIN_REQUIRED && __WATCH_OS_VERSION_MIN_REQUIRED >= 70000)
+# define TORRENT_USE_PWRITEV 1
+#endif
+
 #define TORRENT_USE_DEV_RANDOM 1
 
 #else
@@ -138,6 +143,7 @@ see LICENSE file.
 // non-Apple BSD
 #define TORRENT_USE_GETRANDOM 1
 #define TORRENT_HAS_PTHREAD_SET_NAME 1
+#define TORRENT_USE_PWRITEV 1
 
 #endif // __APPLE__
 
@@ -161,6 +167,10 @@ see LICENSE file.
 
 #ifndef TORRENT_HAVE_MMAP
 #define TORRENT_HAVE_MMAP 1
+#endif
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,30) && !defined(__ANDROID__)
+#define TORRENT_USE_PWRITEV 1
 #endif
 
 #if defined __GLIBC__ && (__GLIBC__ < 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 27))
@@ -189,9 +199,14 @@ see LICENSE file.
 #define TORRENT_ANDROID
 #define TORRENT_HAS_PTHREAD_SET_NAME 1
 
+#if __ANDROID_API__ >= 24
+#define TORRENT_USE_PWRITEV 1
+#endif
+
 #if __ANDROID_API__ < 21
 #define TORRENT_HAS_FALLOCATE 0
 #define TORRENT_HAS_FADVISE 0
+#define TORRENT_HAS_LINKAT 0
 #endif // API < 21
 
 // android 32 bits has real problems with fseeko
@@ -363,6 +378,11 @@ see LICENSE file.
 #define TORRENT_USE_IFCONF 1
 #define TORRENT_USE_GRTTABLE 1
 
+#ifndef TORRENT_HAVE_PREAD
+#define TORRENT_HAVE_PREAD 0
+#endif
+
+
 // ==== GNU/Hurd ===
 #elif defined __GNU__
 #define TORRENT_HURD
@@ -437,6 +457,10 @@ see LICENSE file.
 #define TORRENT_HAS_FADVISE 1
 #endif
 
+#ifndef TORRENT_HAS_LINKAT
+#define TORRENT_HAS_LINKAT 1
+#endif
+
 #ifndef TORRENT_HAS_FSEEKO
 #define TORRENT_HAS_FSEEKO 1
 #endif
@@ -477,6 +501,11 @@ see LICENSE file.
 #define TORRENT_HAVE_MMAP 0
 #endif
 
+#ifndef TORRENT_HAVE_PREAD
+#define TORRENT_HAVE_PREAD 1
+#endif
+
+
 #ifndef TORRENT_HAVE_MAP_VIEW_OF_FILE
 #define TORRENT_HAVE_MAP_VIEW_OF_FILE 0
 #endif
@@ -487,11 +516,6 @@ see LICENSE file.
 
 #ifndef TORRENT_USE_SYNC_FILE_RANGE
 #define TORRENT_USE_SYNC_FILE_RANGE 0
-#endif
-
-
-#ifndef TORRENT_COMPLETE_TYPES_REQUIRED
-#define TORRENT_COMPLETE_TYPES_REQUIRED 0
 #endif
 
 #ifndef TORRENT_USE_FDATASYNC
@@ -526,8 +550,20 @@ see LICENSE file.
 #define TORRENT_USE_I2P 1
 #endif
 
+#ifndef TORRENT_USE_RTC
+#define TORRENT_USE_RTC 1
+#endif
+
+#ifndef TORRENT_DISK_LATENCY_STATS
+#define TORRENT_DISK_LATENCY_STATS 0
+#endif
+
 #ifndef TORRENT_HAS_SYMLINK
 #define TORRENT_HAS_SYMLINK 0
+#endif
+
+#ifndef TORRENT_USE_GRTTABLE
+#define TORRENT_USE_GRTTABLE 0
 #endif
 
 #ifndef TORRENT_USE_IFCONF
@@ -552,6 +588,15 @@ see LICENSE file.
 
 #ifndef TORRENT_HAS_COPYFILE
 #define TORRENT_HAS_COPYFILE 0
+#endif
+
+#ifndef TORRENT_HAS_FSYNC_RANGE
+#define TORRENT_HAS_FSYNC_RANGE 0
+#endif
+
+// if pwritev() exists
+#ifndef TORRENT_USE_PWRITEV
+#define TORRENT_USE_PWRITEV 0
 #endif
 
 // debug builds have asserts enabled by default, release
@@ -597,10 +642,18 @@ see LICENSE file.
 #define __has_builtin(x) 0  // for non-clang compilers
 #endif
 
-#ifdef __cpp_guaranteed_copy_elision
-#define TORRENT_RVO(x) x
+#if defined __clang__
+// for some reason, clang warns on relying on guaranteed copy elision,
+// suggesting an explicit call to std::move() instead
+// local variable 'X' will be copied despite being returned by name
+// call 'std::move' explicitly to avoid copying
+#	define TORRENT_RVO(x) std::move(x)
+#elif (__cplusplus >= 201703L && defined __cpp_guaranteed_copy_elision) \
+	|| (defined _MSC_VER && _MSC_VER > 1928) \
+	|| (defined __GNUC__ && __GNUC__ >= 9)
+#	define TORRENT_RVO(x) x
 #else
-#define TORRENT_RVO(x) std::move(x)
+#	define TORRENT_RVO(x) std::move(x)
 #endif
 
 #if (TORRENT_HAS_SSE && defined __GNUC__)
@@ -647,6 +700,30 @@ see LICENSE file.
 
 #if defined TORRENT_SSL_PEERS && !TORRENT_USE_SSL
 #error compiling with TORRENT_SSL_PEERS requires TORRENT_USE_OPENSSL or TORRENT_USE_GNUTLS
+#endif
+
+#if TORRENT_USE_RTC && !TORRENT_USE_SSL
+#error compiling with TORRENT_USE_RTC requires TORRENT_USE_OPENSSL or TORRENT_USE_GNUTLS
+#endif
+
+#ifdef TORRENT_USE_LIBGCRYPT
+# define TORRENT_CRYPTO_NAMESPACE inline namespace gcry {
+# define TORRENT_CRYPTO_NAMESPACE_END }
+#elif TORRENT_USE_COMMONCRYPTO
+# define TORRENT_CRYPTO_NAMESPACE inline namespace cc {
+# define TORRENT_CRYPTO_NAMESPACE_END }
+#elif TORRENT_USE_CRYPTOAPI
+# define TORRENT_CRYPTO_NAMESPACE inline namespace capi {
+# define TORRENT_CRYPTO_NAMESPACE_END }
+#elif defined TORRENT_USE_WOLFSSL
+# define TORRENT_CRYPTO_NAMESPACE inline namespace wcrypto {
+# define TORRENT_CRYPTO_NAMESPACE_END }
+#elif defined TORRENT_USE_LIBCRYPTO
+# define TORRENT_CRYPTO_NAMESPACE inline namespace lcrypto {
+# define TORRENT_CRYPTO_NAMESPACE_END }
+#else
+# define TORRENT_CRYPTO_NAMESPACE inline namespace builtin {
+# define TORRENT_CRYPTO_NAMESPACE_END }
 #endif
 
 #include "libtorrent/aux_/export.hpp"

@@ -25,9 +25,9 @@ see LICENSE file.
 #include <array>
 #include <memory>
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
-namespace aux { struct alert_manager; }
+	struct alert_manager;
 	struct socks5;
 
 	using udp_send_flags_t = flags::bitfield_flag<std::uint8_t, struct udp_send_flags_tag>;
@@ -41,10 +41,10 @@ namespace aux { struct alert_manager; }
 		udp_socket(udp_socket const&) = delete;
 		udp_socket& operator=(udp_socket const&) = delete;
 
-		static constexpr udp_send_flags_t peer_connection = 0_bit;
-		static constexpr udp_send_flags_t tracker_connection = 1_bit;
-		static constexpr udp_send_flags_t dont_queue = 2_bit;
-		static constexpr udp_send_flags_t dont_fragment = 3_bit;
+		static inline constexpr udp_send_flags_t peer_connection = 0_bit;
+		static inline constexpr udp_send_flags_t tracker_connection = 1_bit;
+		static inline constexpr udp_send_flags_t dont_queue = 2_bit;
+		static inline constexpr udp_send_flags_t dont_fragment = 3_bit;
 
 		bool is_open() const { return m_abort == false; }
 		udp::socket::executor_type get_executor() { return m_socket.get_executor(); }
@@ -127,8 +127,13 @@ namespace aux { struct alert_manager; }
 	private:
 
 		void wrap(udp::endpoint const& ep, span<char const> p, error_code& ec, udp_send_flags_t flags);
-		void wrap(char const* hostname, int port, span<char const> p, error_code& ec, udp_send_flags_t flags);
-		bool unwrap(udp_socket::packet& pack);
+		void wrap(
+			char const* hostname,
+			int port,
+			span<char const> p,
+			error_code& ec,
+			udp_send_flags_t flags
+		);
 
 		udp::socket m_socket;
 
@@ -146,6 +151,13 @@ namespace aux { struct alert_manager; }
 
 		bool m_abort:1;
 	};
+
+	// unwrap a SOCKS5-wrapped UDP datagram in-place. Returns false if the packet
+	// is malformed or truncated and should be ignored. On success, ``pack.data``
+	// is updated to point to the unwrapped payload, and either ``pack.from`` (for
+	// IPv4/IPv6 destinations and resolvable hostnames) or ``pack.hostname`` (for
+	// unresolvable hostnames) is populated.
+	TORRENT_EXTRA_EXPORT bool socks5_unwrap(udp_socket::packet& pack);
 }
 
 #endif

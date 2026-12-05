@@ -44,46 +44,66 @@ see LICENSE file.
 #include "libtorrent/aux_/udp_socket.hpp"
 #include "libtorrent/aux_/session_settings.hpp"
 #include "libtorrent/aux_/ssl.hpp"
+#include "libtorrent/tracker_event.hpp" // for event_t enum
 #include "libtorrent/string_view.hpp"
+
+#if TORRENT_USE_RTC
+#include "libtorrent/aux_/rtc_signaling.hpp"
+#endif
 
 namespace libtorrent {
 
-	class tracker_manager;
-	struct timeout_handler;
-	class udp_tracker_connection;
-	class http_tracker_connection;
 	struct counters;
 #if TORRENT_USE_I2P
 	class i2p_connection;
 #endif
-namespace aux {
+}
+
+namespace libtorrent::aux {
+
+	class tracker_manager;
+	struct timeout_handler;
 	struct session_logger;
 	struct session_settings;
 	struct resolver_interface;
-}
+	class http_tracker_connection;
+	class udp_tracker_connection;
+#if TORRENT_USE_RTC
+	struct websocket_tracker_connection;
+#endif
 
-using tracker_request_flags_t = flags::bitfield_flag<std::uint8_t, struct tracker_request_flags_tag>;
+	// true if this build can dispatch the URL scheme of a tracker announce
+	// URL, regardless of whether the tracker is actually reachable. Shared
+	// by tracker_manager::queue_request() and torrent::tracker_supported()
+	// so they can never disagree about which trackers are dispatchable.
+	TORRENT_EXTRA_EXPORT bool is_tracker_protocol_supported(string_view url);
 
-// Kinds of tracker announces. This is typically indicated as the ``&event=``
-// HTTP query string parameter to HTTP trackers.
-enum class event_t : std::uint8_t
-{
-	none,
-	completed,
-	started,
-	stopped,
-	paused
-};
+#if TORRENT_USE_RTC
+	TORRENT_EXTRA_EXPORT bool is_websocket_tracker_url(string_view url);
+
+	// neither WebRTC nor websocket tracker connections can be carried by any
+	// of the supported proxies, so both are disabled when either peer or
+	// tracker connections are proxied
+	TORRENT_EXTRA_EXPORT bool webrtc_allowed(session_settings const& sett);
+#endif
+
+	using tracker_request_flags_t =
+		flags::bitfield_flag<std::uint8_t, struct tracker_request_flags_tag>;
 
 	struct TORRENT_EXTRA_EXPORT tracker_request
 	{
 		tracker_request() = default;
 
-		static constexpr tracker_request_flags_t scrape_request = 0_bit;
+		static inline constexpr tracker_request_flags_t scrape_request = 0_bit;
 
 		// affects interpretation of peers string in HTTP response
 		// see parse_tracker_response()
-		static constexpr tracker_request_flags_t i2p = 1_bit;
+		static inline constexpr tracker_request_flags_t i2p = 1_bit;
+
+		// If set, this announce should be prioritized in the tracker queue.
+		// This does not bypass concurrency caps; it only moves the request to
+		// the front of the pending queue if we are at capacity.
+		static constexpr tracker_request_flags_t high_priority = 2_bit;
 
 		std::string url;
 		std::string trackerid;
@@ -124,6 +144,9 @@ enum class event_t : std::uint8_t
 #endif
 #if TORRENT_USE_I2P
 		i2p_connection* i2pconn = nullptr;
+#endif
+#if TORRENT_USE_RTC
+		std::vector<aux::rtc_offer> offers;
 #endif
 	};
 
@@ -201,7 +224,12 @@ enum class event_t : std::uint8_t
 			, operation_t op
 			, const std::string& msg
 			, seconds32 retry_interval) = 0;
-
+#if TORRENT_USE_RTC
+		virtual void generate_rtc_offers(int count
+			, std::function<void(error_code const&, std::vector<aux::rtc_offer>)> handler) = 0;
+		virtual void on_rtc_offer(aux::rtc_offer const&) = 0;
+		virtual void on_rtc_answer(aux::rtc_answer const&) = 0;
+#endif
 #ifndef TORRENT_DISABLE_LOGGING
 		virtual bool should_log() const = 0;
 		virtual void debug_log(const char* fmt, ...) const noexcept TORRENT_FORMAT(2,3) = 0;
@@ -277,16 +305,22 @@ enum class event_t : std::uint8_t
 				timeout_handler::shared_from_this());
 		}
 
-	private:
-
-		const tracker_request m_req;
-
 	protected:
 
 		void fail_impl(error_code const& ec, operation_t op, std::string msg = std::string()
 			, seconds32 interval = seconds32(0), seconds32 min_interval = seconds32(0));
 
+		tracker_request m_req;
 		std::weak_ptr<request_callback> m_requester;
+
+		// true whenever m_req's outcome (success or error) has not yet been
+		// reported to m_requester. fail_impl() clears it when it reports an
+		// error; subclasses clear it wherever else they report m_req's
+		// outcome. This is what makes fail_impl() and a subclass's own
+		// success path mutually exclusive, even when fail() was posted (by
+		// e.g. tracker_manager::abort_all_requests()) around the same time
+		// the connection's own logic independently reported an outcome.
+		bool m_req_pending = true;
 
 		tracker_manager& m_man;
 	};
@@ -299,11 +333,11 @@ enum class event_t : std::uint8_t
 		using send_fun_t = std::function<void(aux::listen_socket_handle const&
 			, udp::endpoint const&
 			, span<char const>
-			, error_code&, udp_send_flags_t)>;
+			, error_code&, aux::udp_send_flags_t)>;
 		using send_fun_hostname_t = std::function<void(aux::listen_socket_handle const&
 			, char const*, int
 			, span<char const>
-			, error_code&, udp_send_flags_t)>;
+			, error_code&, aux::udp_send_flags_t)>;
 
 		tracker_manager(send_fun_t send_fun
 			, send_fun_hostname_t send_fun_hostname
@@ -335,8 +369,11 @@ enum class event_t : std::uint8_t
 		void abort_all_requests(bool all = false);
 		void stop();
 
-		void remove_request(http_tracker_connection const* c);
-		void remove_request(udp_tracker_connection const* c);
+		void remove_request(aux::http_tracker_connection const* c);
+		void remove_request(aux::udp_tracker_connection const* c);
+#if TORRENT_USE_RTC
+		void remove_request(aux::websocket_tracker_connection const* c);
+#endif
 		bool empty() const;
 		int num_requests() const;
 
@@ -351,7 +388,7 @@ enum class event_t : std::uint8_t
 		bool incoming_packet(string_view hostname, span<char const> buf);
 
 		void update_transaction_id(
-			std::shared_ptr<udp_tracker_connection> c
+			std::shared_ptr<aux::udp_tracker_connection> c
 			, std::uint32_t tid);
 
 		aux::session_settings const& settings() const { return m_settings; }
@@ -359,21 +396,26 @@ enum class event_t : std::uint8_t
 
 		void send_hostname(aux::listen_socket_handle const& sock
 			, char const* hostname, int port, span<char const> p
-			, error_code& ec, udp_send_flags_t flags = {});
+			, error_code& ec, aux::udp_send_flags_t flags = {});
 
 		void send(aux::listen_socket_handle const& sock
 			, udp::endpoint const& ep, span<char const> p
-			, error_code& ec, udp_send_flags_t flags = {});
+			, error_code& ec, aux::udp_send_flags_t flags = {});
 
 	private:
 
 		// maps transactionid to the udp_tracker_connection
 		// These must use shared_ptr to avoid a dangling reference
 		// if a connection is erased while a timeout event is in the queue
-		std::unordered_map<std::uint32_t, std::shared_ptr<udp_tracker_connection>> m_udp_conns;
+		std::unordered_map<std::uint32_t, std::shared_ptr<aux::udp_tracker_connection>> m_udp_conns;
 
-		std::vector<std::shared_ptr<http_tracker_connection>> m_http_conns;
-		std::deque<std::shared_ptr<http_tracker_connection>> m_queued;
+		std::vector<std::shared_ptr<aux::http_tracker_connection>> m_http_conns;
+		std::deque<std::shared_ptr<aux::http_tracker_connection>> m_queued;
+
+#if TORRENT_USE_RTC
+		// websocket connections by URL
+		std::unordered_map<std::string, std::shared_ptr<aux::websocket_tracker_connection>> m_websocket_conns;
+#endif
 
 		send_fun_t m_send_fun;
 		send_fun_hostname_t m_send_fun_hostname;

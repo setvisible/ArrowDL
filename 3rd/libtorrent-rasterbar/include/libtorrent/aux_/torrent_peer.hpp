@@ -21,9 +21,10 @@ see LICENSE file.
 #include "libtorrent/aux_/string_ptr.hpp"
 #include "libtorrent/string_view.hpp"
 
-namespace libtorrent {
+namespace libtorrent { struct peer_connection_interface; }
 
-	struct peer_connection_interface;
+namespace libtorrent::aux {
+
 	struct external_ip;
 
 	// calculate the priority of a peer based on its address. One of the
@@ -44,7 +45,7 @@ namespace libtorrent {
 		std::int64_t total_download() const;
 		std::int64_t total_upload() const;
 
-		std::uint32_t rank(external_ip const& external, int external_port) const;
+		std::uint32_t rank(aux::external_ip const& external, int external_port) const;
 
 		libtorrent::address address() const;
 		string_view dest() const;
@@ -70,8 +71,8 @@ namespace libtorrent {
 		// with byte-precision, they specify the number
 		// of kiB. i.e. shift left 10 bits to compare to
 		// byte counters.
-		std::uint32_t prev_amount_upload;
-		std::uint32_t prev_amount_download;
+		std::uint32_t prev_amount_upload = 0;
+		std::uint32_t prev_amount_download = 0;
 
 		// if the torrent_peer is connected now, this
 		// will refer to a valid peer_connection
@@ -80,7 +81,7 @@ namespace libtorrent {
 		// as computed by hashing our IP with the remote
 		// IP of this peer
 		// calculated lazily
-		mutable std::uint32_t peer_rank;
+		mutable std::uint32_t peer_rank = 0;
 
 		// the time when this torrent_peer was optimistically unchoked
 		// the last time. in seconds since session was created
@@ -88,19 +89,19 @@ namespace libtorrent {
 		// when the session time reaches 18 hours, it jumps back by
 		// 9 hours, and all peers' times are updated to be
 		// relative to that new time offset
-		std::uint16_t last_optimistically_unchoked;
+		std::uint16_t last_optimistically_unchoked = 0;
 
 		// the time when the torrent_peer connected to us
 		// or disconnected if it isn't connected right now
 		// in number of seconds since session was created
-		std::uint16_t last_connected;
+		std::uint16_t last_connected = 0;
 
 		// the port this torrent_peer is or was connected on
 		std::uint16_t port;
 
 		// the number of times this torrent_peer has been
 		// part of a piece that failed the hash check
-		std::uint8_t hashfails;
+		std::uint8_t hashfails = 0;
 
 		// the number of failed connection attempts
 		// this torrent_peer has
@@ -121,6 +122,12 @@ namespace libtorrent {
 		// this is true if the torrent_peer is a seed, and we know for sure
 		// because we have connected to it and it told us it was a seed
 		std::uint32_t seed:1;
+
+		// this peer confirmed via BEP-21 (LTEP upload_only=1) that it will
+		// not download any more. A seed is upload_only by implication,
+		// but a partial seed can be upload_only without being a seed, so
+		// this is tracked separately from seed:1.
+		std::uint32_t upload_only:1;
 
 		// we've been told that this peer is upload-only, but we don't know for
 		// sure because we haven't connected to it yet. If we are finished, we
@@ -156,15 +163,18 @@ namespace libtorrent {
 		// type (true = encrypted, false = standard).
 		// This will be toggled everytime either an
 		// encrypted or non-encrypted handshake fails.
-		bool pe_support:1;
+		std::uint32_t pe_support:1;
 #endif
 
 		// this is true if the v6 union member in addr is
 		// the one to use, false if it's the v4 one
-		bool is_v6_addr:1;
+		std::uint32_t is_v6_addr:1;
 #if TORRENT_USE_I2P
 		// set if the i2p_destination is in use in the addr union
-		bool is_i2p_addr:1;
+		std::uint32_t is_i2p_addr:1;
+#endif
+#if TORRENT_USE_RTC
+		std::uint32_t is_rtc_addr:1;
 #endif
 
 		// if this is true, the torrent_peer has previously
@@ -174,26 +184,26 @@ namespace libtorrent {
 		// that was partially requested from this torrent_peer it
 		// will leave parole mode and continue download
 		// pieces as normal peers.
-		bool on_parole:1;
+		std::uint32_t on_parole:1;
 
 		// is set to true if this torrent_peer has been banned
-		bool banned:1;
+		std::uint32_t banned:1;
 
 		// we think this torrent_peer supports uTP
-		bool supports_utp:1;
+		std::uint32_t supports_utp:1;
 		// we have been connected via uTP at least once
-		bool confirmed_supports_utp:1;
-		bool supports_holepunch:1;
+		std::uint32_t confirmed_supports_utp:1;
+		std::uint32_t supports_holepunch:1;
 		// this is set to one for web seeds. Web seeds
 		// are not stored in the policy m_peers list,
 		// and are exempt from connect candidate bookkeeping
 		// so, any torrent_peer with the web_seed bit set, is
 		// never considered a connect candidate
-		bool web_seed:1;
+		std::uint32_t web_seed:1;
 		// this peer supports protocol version 2
-		bool protocol_v2:1;
+		std::uint32_t protocol_v2:1;
 #if TORRENT_USE_ASSERTS
-		bool in_use = true;
+		std::uint32_t in_use = true;
 #endif
 	};
 
@@ -215,7 +225,23 @@ namespace libtorrent {
 		i2p_peer(i2p_peer&&) = default;
 		i2p_peer& operator=(i2p_peer&&) & = default;
 
+		// TODO: This destination should probably be kept in binary form (rather than
+		// base64). The peers should primarily be handled by their sha256 hash
+		// of the destination, that should be kept in here as well.
 		aux::string_ptr destination;
+	};
+#endif
+
+#if TORRENT_USE_RTC
+	struct TORRENT_EXTRA_EXPORT rtc_peer : torrent_peer
+	{
+		rtc_peer(tcp::endpoint ep, peer_source_flags_t src);
+		rtc_peer(rtc_peer const&) = delete;
+		rtc_peer& operator=(rtc_peer const&) = delete;
+		rtc_peer(rtc_peer&&) = default;
+		rtc_peer& operator=(rtc_peer&&) & = default;
+
+		tcp::endpoint endpoint;
 	};
 #endif
 

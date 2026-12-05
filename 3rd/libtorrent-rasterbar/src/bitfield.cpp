@@ -12,9 +12,17 @@ see LICENSE file.
 #include "libtorrent/bitfield.hpp"
 #include "libtorrent/aux_/numeric_cast.hpp"
 #include "libtorrent/aux_/cpuid.hpp"
+#include "libtorrent/aux_/unique_ptr.hpp"
 
 #ifdef _MSC_VER
 #include <intrin.h>
+#endif
+
+#ifdef __clang__
+// disable these warnings until this class is re-worked in a way clang likes
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
 #endif
 
 namespace libtorrent {
@@ -134,7 +142,7 @@ namespace libtorrent {
 		int const b = size() & 31;
 		resize(bits);
 		if (s >= size()) return;
-		int const old_size_words = (s + 31) / 32;
+		int const old_size_words = aux::ceil_div(s, 32);
 		int const new_size_words = num_words();
 		if (val)
 		{
@@ -163,11 +171,11 @@ namespace libtorrent {
 			m_buf.reset();
 			return;
 		}
-		int const new_size_words = (bits + 31) / 32;
+		int const new_size_words = aux::ceil_div(bits, 32);
 		int const cur_size_words = num_words();
 		if (cur_size_words != new_size_words)
 		{
-			aux::unique_ptr<std::uint32_t[]> b(new std::uint32_t[std::size_t(new_size_words + 1)]);
+			auto b = aux::make_unique<std::uint32_t[], std::ptrdiff_t>(new_size_words + 1);
 #ifdef BOOST_NO_EXCEPTIONS
 			if (b == nullptr) std::terminate();
 #endif
@@ -225,3 +233,8 @@ namespace libtorrent {
 	static_assert(std::is_nothrow_default_constructible<typed_bitfield<int>>::value
 		, "should be nothrow default constructible");
 }
+
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
+

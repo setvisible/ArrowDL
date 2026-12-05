@@ -20,6 +20,7 @@ see LICENSE file.
 #include <mutex>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 #include "libtorrent/fwd.hpp"
 #include "libtorrent/aux_/disk_job_fence.hpp"
@@ -28,21 +29,17 @@ see LICENSE file.
 #include "libtorrent/aux_/stat_cache.hpp"
 #include "libtorrent/bitfield.hpp"
 #include "libtorrent/span.hpp"
+#include "libtorrent/sha1_hash.hpp" // for sha256_hash
 #include "libtorrent/aux_/vector.hpp"
 #include "libtorrent/aux_/open_mode.hpp" // for aux::open_mode_t
 #include "libtorrent/disk_interface.hpp" // for disk_job_flags_t
 #include "libtorrent/aux_/mmap.hpp"
+#include "libtorrent/aux_/file_view_pool.hpp"
+#include "libtorrent/aux_/precomputed_block_hashes.hpp"
 
-#include "libtorrent/aux_/disable_warnings_push.hpp"
-#include <boost/optional.hpp>
-#include "libtorrent/aux_/disable_warnings_pop.hpp"
+namespace libtorrent::aux {
 
-namespace libtorrent {
-
-namespace aux {
 	struct session_settings;
-	struct file_view_pool;
-}
 
 	struct TORRENT_EXTRA_EXPORT mmap_storage
 		: std::enable_shared_from_this<mmap_storage>
@@ -59,7 +56,8 @@ namespace aux {
 		// an empty vector. Any file whose index is not represented by the vector
 		// (because the vector is too short) are assumed to have priority 1.
 		// this is used to treat files with priority 0 slightly differently.
-		mmap_storage(storage_params const& params, aux::file_view_pool&);
+		mmap_storage(
+			storage_params const& params, aux::file_view_pool&, bool disable_hash_checks = false);
 
 		// hidden
 		~mmap_storage();
@@ -84,31 +82,31 @@ namespace aux {
 			, storage_error&);
 		bool tick();
 
-		int read(settings_interface const&, span<char> bufs
+		int read(settings_interface const&, span<char> buffer
 			, piece_index_t piece, int offset, aux::open_mode_t mode
 			, disk_job_flags_t flags
 			, storage_error&);
-		int write(settings_interface const&, span<char> bufs
+		int write(settings_interface const&, span<char const> buffer
 			, piece_index_t piece, int offset, aux::open_mode_t mode
 			, disk_job_flags_t flags
 			, storage_error&);
 		int hash(settings_interface const&, hasher& ph, std::ptrdiff_t len
 			, piece_index_t piece, int offset, aux::open_mode_t mode
 			, disk_job_flags_t flags, storage_error&);
-		int hash2(settings_interface const&, hasher256& ph, std::ptrdiff_t len
-			, piece_index_t piece, int offset, aux::open_mode_t mode
-			, disk_job_flags_t flags, storage_error&);
+		int hash2(settings_interface const&,
+			hasher256& ph,
+			std::ptrdiff_t len,
+			piece_index_t piece,
+			int offset,
+			aux::open_mode_t mode,
+			disk_job_flags_t flags,
+			storage_error&);
 
-		// if the files in this storage are mapped, returns the mapped
-		// file_storage, otherwise returns the original file_storage object.
-		file_storage const& files() const { return m_mapped_files ? *m_mapped_files : m_files; }
+		file_storage const& files() const { return m_files; }
+		filenames names() const;
 
-		bool set_need_tick()
-		{
-			bool const prev = m_need_tick;
-			m_need_tick = true;
-			return prev;
-		}
+		// returns whether a tick was already pending
+		bool set_need_tick() { return m_need_tick.exchange(true); }
 
 		void do_tick()
 		{
@@ -116,37 +114,47 @@ namespace aux {
 			tick();
 		}
 
-		void set_owner(std::shared_ptr<void> const& tor) { m_torrent = tor; }
+		void set_owner(std::shared_ptr<void> const& owner) { m_owner = owner; }
 
 		storage_index_t storage_index() const { return m_storage_index; }
 		void set_storage_index(storage_index_t st) { m_storage_index = st; }
 
-	private:
+		bool v1() const { return m_v1; }
+		bool v2() const { return m_v2; }
+		bool disable_hash_checks() const { return m_disable_hash_checks; }
 
-		bool m_need_tick = false;
+		// SHA-256 block hashes computed inline during write jobs (see
+		// m_precomputed_v2). Consumed by hash/hash2 jobs to avoid re-reading the
+		// block from disk just to hash it. A block whose hash hasn't been
+		// computed reads as an all-zero hash (a SHA-256 over a non-empty block
+		// is never all zeros), so no separate "present" bitfield is needed.
+		void store_precomputed_v2(piece_index_t piece, int block, sha256_hash const& h);
+		// the piece's block hashes (indexed by block); empty if none.
+		aux::vector<sha256_hash> take_precomputed_v2(piece_index_t piece);
+		std::optional<sha256_hash> take_precomputed_v2_block(piece_index_t piece, int block);
+		void drop_precomputed_v2(piece_index_t piece);
+
+	private:
+		std::atomic<bool> m_need_tick{false};
 		bool m_use_mmap_writes = false;
 
 		file_storage const& m_files;
 
-		// the reason for this to be a void pointer
-		// is to avoid creating a dependency on the
-		// torrent. This shared_ptr is here only
-		// to keep the torrent object alive until
-		// the storage destructs. This is because
-		// the file_storage object is owned by the torrent.
-		std::shared_ptr<void> m_torrent;
+		// keeps whatever owns m_files alive until the storage destructs. It's
+		// opaque to avoid a dependency on the torrent
+		std::shared_ptr<void> m_owner;
 
 		storage_index_t m_storage_index{0};
 
 		void need_partfile();
 
-		std::unique_ptr<file_storage> m_mapped_files;
+		renamed_files m_renamed_files;
 
 		// in order to avoid calling stat() on each file multiple times
 		// during startup, cache the results in here, and clear it all
 		// out once the torrent starts (to avoid getting stale results)
 		// each entry represents the size and timestamp of the file
-		mutable stat_cache m_stat_cache;
+		mutable aux::stat_cache m_stat_cache;
 
 		// helper function to open a file in the file pool with the right mode
 		std::shared_ptr<aux::file_mapping> open_file(settings_interface const&, file_index_t
@@ -159,6 +167,7 @@ namespace aux {
 
 		aux::vector<download_priority_t, file_index_t> m_file_priority;
 		std::string m_save_path;
+		std::string m_part_file_dir;
 		std::string m_part_file_name;
 
 		// this this is an array indexed by file-index. Each slot represents
@@ -176,7 +185,10 @@ namespace aux {
 		// to make all storage instances share the pool
 		aux::file_view_pool& m_pool;
 
-		// used for skipped files
+		// used for skipped files. tick() runs outside the job fence that
+		// serializes every other access, so creating and destroying the
+		// part file must be locked against it
+		std::mutex m_part_file_mutex;
 		std::unique_ptr<part_file> m_part_file;
 
 		// this is a bitfield with one bit per file. A bit being set means
@@ -200,6 +212,23 @@ namespace aux {
 #endif
 
 		bool m_allocate_files;
+
+		// whether this torrent has v1 and/or v2 piece hashes
+		bool m_v1;
+		bool m_v2;
+		// latched for the lifetime of the storage, it must agree with the
+		// torrent's view of the setting
+		bool m_disable_hash_checks;
+
+		// SHA-256 block hashes computed during write jobs. An entry is added
+		// when the first block of a piece is written and removed by
+		// take_precomputed_v2() (full-piece hash), take_precomputed_v2_block()
+		// (single-block hash2) or drop_precomputed_v2() (clear_piece). An entry
+		// for a piece that is written but never hashed or cleared lives until
+		// the storage is destroyed; it is therefore bounded by the number of
+		// pieces with blocks written but not yet hashed, i.e. the in-flight
+		// pieces the piece picker keeps open.
+		precomputed_block_hashes m_precomputed_v2;
 	};
 
 }

@@ -19,18 +19,20 @@ see LICENSE file.
 #include "libtorrent/socket.hpp"
 #include "libtorrent/aux_/socket_io.hpp"
 #include "libtorrent/upnp.hpp"
-#include "libtorrent/io.hpp"
+#include "libtorrent/aux_/io_bytes.hpp"
 #include "libtorrent/aux_/parse_url.hpp"
 #include "libtorrent/aux_/xml_parse.hpp"
-#include "libtorrent/random.hpp"
+#include "libtorrent/aux_/random.hpp"
 #include "libtorrent/aux_/time.hpp" // for aux::time_now()
-#include "libtorrent/aux_/escape_string.hpp" // for convert_from_native
 #include "libtorrent/aux_/http_connection.hpp"
+#include "libtorrent/aux_/numeric_cast.hpp"
 #include "libtorrent/aux_/ssl.hpp"
 #include "libtorrent/aux_/scope_end.hpp"
+#include "libtorrent/aux_/ip_helpers.hpp"
+#include "libtorrent/aux_/string_util.hpp" // for format_host_for_connect
 
 #if defined TORRENT_ASIO_DEBUGGING
-#include "libtorrent/debug.hpp"
+#include "libtorrent/aux_/debug.hpp"
 #endif
 
 #include "libtorrent/aux_/disable_warnings_push.hpp"
@@ -63,6 +65,15 @@ namespace upnp_errors
 
 static error_code ignore_error;
 
+bool aux::is_upnp_xml_content_type(string_view content_type)
+{
+	content_type = strip_string(split_string(content_type, ';').first);
+	return string_equal_no_case(content_type, "text/xml"_sv)
+		|| string_equal_no_case(content_type, "text/soap+xml"_sv)
+		|| string_equal_no_case(content_type, "application/xml"_sv)
+		|| string_equal_no_case(content_type, "application/soap+xml"_sv);
+}
+
 upnp::rootdevice::rootdevice() = default;
 
 #if TORRENT_USE_ASSERTS
@@ -81,13 +92,13 @@ upnp::rootdevice::rootdevice(rootdevice&&) noexcept = default;
 upnp::rootdevice& upnp::rootdevice::operator=(rootdevice&&) & = default;
 
 // TODO: 2 use boost::asio::ip::network instead of netmask
-upnp::upnp(io_context& ios
-	, aux::session_settings const& settings
-	, aux::portmap_callback& cb
-	, address_v4 const listen_address
-	, address_v4 const netmask
-	, std::string listen_device
-	, listen_socket_handle ls)
+upnp::upnp(io_context& ios,
+	aux::session_settings const& settings,
+	aux::portmap_callback& cb,
+	address_v4 const listen_address,
+	address_v4 const netmask,
+	std::string listen_device,
+	listen_socket_handle ls)
 	: m_settings(settings)
 	, m_callback(cb)
 	, m_io_service(ios)
@@ -101,12 +112,13 @@ upnp::upnp(io_context& ios
 	, m_netmask(netmask)
 	, m_device(std::move(listen_device))
 #if TORRENT_USE_SSL
-	, m_ssl_ctx(ssl::context::sslv23_client)
+	, m_ssl_ctx(ssl::context::tls_client)
 #endif
 	, m_listen_handle(std::move(ls))
 {
 #if TORRENT_USE_SSL
-	m_ssl_ctx.set_verify_mode(ssl::context::verify_none);
+	m_ssl_ctx.set_verify_mode(aux::ssl::context::verify_none);
+	m_ssl_ctx.set_options(aux::ssl::no_legacy_tls_versions);
 #endif
 }
 
@@ -120,7 +132,7 @@ void upnp::start()
 	if (ec && should_log())
 	{
 		log("failed to open multicast socket: \"%s\""
-			, convert_from_native(ec.message()).c_str());
+			, ec.message().c_str());
 		m_disabled = true;
 		return;
 	}
@@ -131,7 +143,7 @@ void upnp::start()
 	if (ec && should_log())
 	{
 		log("failed to open unicast socket: \"%s\""
-			, convert_from_native(ec.message()).c_str());
+			, ec.message().c_str());
 		m_disabled = true;
 		return;
 	}
@@ -146,6 +158,18 @@ namespace {
 	address_v4 const ssdp_multicast_addr = make_address_v4("239.255.255.250");
 	int const ssdp_port = 1900;
 
+	// reject Location/control-URL hosts a real IGD would never use, to block
+	// SSRF via forged SSDP replies or device descriptions. RFC1918 stays
+	// allowed since that is where real devices live. only IP literals are
+	// checked here, not DNS names.
+	bool invalid_upnp_host(std::string const& hostname)
+	{
+		error_code ec;
+		address const addr = make_address(hostname.c_str(), ec);
+		if (ec) return false;
+		return addr.is_unspecified() || addr.is_loopback() || aux::is_link_local(addr)
+			|| addr.is_multicast();
+	}
 }
 
 void upnp::open_multicast_socket(aux::socket_package& s, error_code& ec)
@@ -156,6 +180,8 @@ void upnp::open_multicast_socket(aux::socket_package& s, error_code& ec)
 	s.socket.set_option(udp::socket::reuse_address(true), ec);
 	if (ec) return;
 	s.socket.bind(udp::endpoint(m_listen_address, ssdp_port), ec);
+	if (ec) return;
+	s.socket.non_blocking(true, ec);
 	if (ec) return;
 	s.socket.set_option(join_group(ssdp_multicast_addr), ec);
 	if (ec) return;
@@ -176,6 +202,8 @@ void upnp::open_unicast_socket(aux::socket_package& s, error_code& ec)
 	s.socket.open(udp::v4(), ec);
 	if (ec) return;
 	s.socket.bind(udp::endpoint(m_listen_address, 0), ec);
+	if (ec) return;
+	s.socket.non_blocking(true, ec);
 	if (ec) return;
 
 	ADD_OUTSTANDING_ASYNC("upnp::on_reply");
@@ -228,14 +256,18 @@ void upnp::discover_device_impl()
 	m_unicast.socket.send_to(boost::asio::buffer(msearch, sizeof(msearch) - 1)
 		, udp::endpoint(ssdp_multicast_addr, ssdp_port), 0, ucast_ec);
 
-	if (mcast_ec && ucast_ec)
+	auto const dropped = [](error_code const& e) {
+		return e == boost::asio::error::would_block || e == boost::asio::error::try_again;
+	};
+
+	if (mcast_ec && ucast_ec && !dropped(mcast_ec) && !dropped(ucast_ec))
 	{
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log())
 		{
 			log("multicast send failed: \"%s\" and \"%s\". Aborting."
-				, convert_from_native(mcast_ec.message()).c_str()
-				, convert_from_native(ucast_ec.message()).c_str());
+				, mcast_ec.message().c_str()
+				, ucast_ec.message().c_str());
 		}
 #endif
 		disable(mcast_ec);
@@ -322,15 +354,17 @@ port_mapping_t upnp::add_mapping(portmap_protocol const p, int const external_po
 void upnp::delete_mapping(port_mapping_t const mapping)
 {
 	TORRENT_ASSERT(is_single_thread());
+	TORRENT_ASSERT_PRECOND(mapping >= port_mapping_t{0});
 
-	if (mapping >= m_mappings.end_index()) return;
+	if (mapping >= m_mappings.end_index() || mapping < port_mapping_t{0})
+		return;
 
 	global_mapping_t const& m = m_mappings[mapping];
 
 #ifndef TORRENT_DISABLE_LOGGING
 	if (should_log())
 	{
-		log("deleting port map: [ protocol: %s ext_port: %u "
+		log("deleting port map: [ protocol: %s ext_port: %d "
 			"local_ep: %s device: %s]"
 			, (m.protocol == portmap_protocol::tcp?"tcp":"udp"), m.external_port
 			, print_endpoint(m.local_ep).c_str()
@@ -416,10 +450,10 @@ void upnp::connect(rootdevice& d)
 		log("connecting to: %s", d.url.c_str());
 #endif
 		if (d.upnp_connection) d.upnp_connection->close();
-		d.upnp_connection = std::make_shared<http_connection>(m_io_service
+		d.upnp_connection = std::make_shared<aux::http_connection>(m_io_service
 			, m_resolver
 			, std::bind(&upnp::on_upnp_xml, self(), _1, _2
-				, std::ref(d), _4), true, default_max_bottled_buffer_size
+				, std::ref(d), _4), default_max_bottled_buffer_size
 			, http_connect_handler()
 			, http_filter_handler()
 			, hostname_filter_handler()
@@ -501,7 +535,7 @@ void upnp::on_reply(aux::socket_package& s, error_code const& ec, std::size_t co
 		return;
 	}
 
-	http_parser p;
+	aux::http_parser p;
 	bool error = false;
 	p.incoming({s.buffer.data(), std::ptrdiff_t(len)}, error);
 	if (error)
@@ -523,7 +557,7 @@ void upnp::on_reply(aux::socket_package& s, error_code const& ec, std::size_t co
 		{
 			if (p.method().empty())
 			{
-				log("HTTP status %u from %s"
+				log("HTTP status %d from %s"
 					, p.status_code(), print_endpoint(from).c_str());
 			}
 			else
@@ -582,7 +616,7 @@ void upnp::on_reply(aux::socket_package& s, error_code const& ec, std::size_t co
 			if (should_log())
 			{
 				log("invalid URL %s from %s: %s"
-					, d.url.c_str(), print_endpoint(from).c_str(), convert_from_native(err.message()).c_str());
+					, d.url.c_str(), print_endpoint(from).c_str(), err.message().c_str());
 			}
 #endif
 			return;
@@ -609,6 +643,19 @@ void upnp::on_reply(aux::socket_package& s, error_code const& ec, std::size_t co
 			if (should_log())
 			{
 				log("URL with port 0 from %s", print_endpoint(from).c_str());
+			}
+#endif
+			return;
+		}
+
+		if (invalid_upnp_host(d.hostname))
+		{
+#ifndef TORRENT_DISABLE_LOGGING
+			if (should_log())
+			{
+				log("ignoring rootdevice from %s with invalid address: %s",
+					print_endpoint(from).c_str(),
+					d.hostname.c_str());
 			}
 #endif
 			return;
@@ -694,16 +741,25 @@ void upnp::post(upnp::rootdevice const& d, char const* soap
 	TORRENT_ASSERT(d.upnp_connection);
 	TORRENT_ASSERT(!d.disabled);
 
+	// IPv6 literals must be bracketed in the Host header (RFC 3986); parse_url
+	// strips the brackets, so re-add them here for v6 device addresses.
+	std::string const host =
+		format_host_for_connect(d.hostname, static_cast<unsigned short>(d.port));
 	char header[2048];
-	std::snprintf(header, sizeof(header), "POST %s HTTP/1.1\r\n"
-		"Host: %s:%d\r\n"
+	std::snprintf(header,
+		sizeof(header),
+		"POST %s HTTP/1.1\r\n"
+		"Host: %s\r\n"
 		"Content-Type: text/xml; charset=\"utf-8\"\r\n"
 		"Content-Length: %d\r\n"
 		"Soapaction: \"%s#%s\"\r\n\r\n"
-		"%s"
-		, d.path.c_str(), d.hostname.c_str(), d.port
-		, int(strlen(soap)), d.service_namespace.c_str(), soap_action
-		, soap);
+		"%s",
+		d.path.c_str(),
+		host.c_str(),
+		int(strlen(soap)),
+		d.service_namespace.c_str(),
+		soap_action,
+		soap);
 
 	d.upnp_connection->m_sendbuffer = header;
 
@@ -719,7 +775,7 @@ int upnp::lease_duration(rootdevice const& d) const
 		: 0;
 }
 
-void upnp::create_port_mapping(http_connection& c, rootdevice& d
+void upnp::create_port_mapping(aux::http_connection& c, rootdevice& d
 	, port_mapping_t const i)
 {
 	TORRENT_ASSERT(is_single_thread());
@@ -730,7 +786,7 @@ void upnp::create_port_mapping(http_connection& c, rootdevice& d
 	{
 		TORRENT_ASSERT(d.disabled);
 #ifndef TORRENT_DISABLE_LOGGING
-		log("mapping %u aborted", static_cast<int>(i));
+		log("mapping %d aborted", static_cast<int>(i));
 #endif
 		return;
 	}
@@ -746,9 +802,9 @@ void upnp::create_port_mapping(http_connection& c, rootdevice& d
 		"s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
 		"<s:Body><u:%s xmlns:u=\"%s\">"
 		"<NewRemoteHost></NewRemoteHost>"
-		"<NewExternalPort>%u</NewExternalPort>"
+		"<NewExternalPort>%d</NewExternalPort>"
 		"<NewProtocol>%s</NewProtocol>"
-		"<NewInternalPort>%u</NewInternalPort>"
+		"<NewInternalPort>%d</NewInternalPort>"
 		"<NewInternalClient>%s</NewInternalClient>"
 		"<NewEnabled>1</NewEnabled>"
 		"<NewPortMappingDescription>%s</NewPortMappingDescription>"
@@ -804,7 +860,7 @@ void upnp::update_map(rootdevice& d, port_mapping_t const i)
 		|| m.protocol == portmap_protocol::none)
 	{
 #ifndef TORRENT_DISABLE_LOGGING
-		log("mapping %u does not need updating, skipping", static_cast<int>(i));
+		log("mapping %d does not need updating, skipping", static_cast<int>(i));
 #endif
 		m.act = portmap_action::none;
 		next(d, i);
@@ -831,7 +887,7 @@ void upnp::update_map(rootdevice& d, port_mapping_t const i)
 		d.upnp_connection = std::make_shared<http_connection>(m_io_service
 			, m_resolver
 			, std::bind(&upnp::on_upnp_map_response, self(), _1, _2
-				, std::ref(d), i, _4), true, default_max_bottled_buffer_size
+				, std::ref(d), i, _4), default_max_bottled_buffer_size
 			, std::bind(&upnp::create_port_mapping, self(), _1, std::ref(d), i)
 			, http_filter_handler()
 			, hostname_filter_handler()
@@ -847,10 +903,10 @@ void upnp::update_map(rootdevice& d, port_mapping_t const i)
 	else if (m.act == portmap_action::del)
 	{
 		if (d.upnp_connection) d.upnp_connection->close();
-		d.upnp_connection = std::make_shared<http_connection>(m_io_service
+		d.upnp_connection = std::make_shared<aux::http_connection>(m_io_service
 			, m_resolver
 			, std::bind(&upnp::on_upnp_unmap_response, self(), _1, _2
-				, std::ref(d), i, _4), true, default_max_bottled_buffer_size
+				, std::ref(d), i, _4), default_max_bottled_buffer_size
 			, std::bind(&upnp::delete_port_mapping, self(), std::ref(d), i)
 			, http_filter_handler()
 			, hostname_filter_handler()
@@ -877,7 +933,7 @@ void upnp::delete_port_mapping(rootdevice& d, port_mapping_t const i)
 	{
 		TORRENT_ASSERT(d.disabled);
 #ifndef TORRENT_DISABLE_LOGGING
-		log("unmapping %u aborted", static_cast<int>(i));
+		log("unmapping %d aborted", static_cast<int>(i));
 #endif
 		return;
 	}
@@ -890,7 +946,7 @@ void upnp::delete_port_mapping(rootdevice& d, port_mapping_t const i)
 		"s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
 		"<s:Body><u:%s xmlns:u=\"%s\">"
 		"<NewRemoteHost></NewRemoteHost>"
-		"<NewExternalPort>%u</NewExternalPort>"
+		"<NewExternalPort>%d</NewExternalPort>"
 		"<NewProtocol>%s</NewProtocol>"
 		"</u:%s></s:Body></s:Envelope>"
 		, soap_action, d.service_namespace.c_str()
@@ -950,8 +1006,8 @@ void find_control_url(int const type, string_view str, parse_state& state)
 }
 
 void upnp::on_upnp_xml(error_code const& e
-	, libtorrent::http_parser const& p, rootdevice& d
-	, http_connection& c)
+	, aux::http_parser const& p, rootdevice& d
+	, aux::http_connection& c)
 {
 	TORRENT_ASSERT(is_single_thread());
 	std::shared_ptr<upnp> me(self());
@@ -971,7 +1027,7 @@ void upnp::on_upnp_xml(error_code const& e
 		if (should_log())
 		{
 			log("error while fetching control url from: %s: %s"
-				, d.url.c_str(), convert_from_native(e.message()).c_str());
+				, d.url.c_str(), e.message().c_str());
 		}
 #endif
 		d.disabled = true;
@@ -994,7 +1050,7 @@ void upnp::on_upnp_xml(error_code const& e
 		if (should_log())
 		{
 			log("error while fetching control url from: %s: %s"
-				, d.url.c_str(), convert_from_native(p.message()).c_str());
+				, d.url.c_str(), p.message().c_str());
 		}
 #endif
 		d.disabled = true;
@@ -1062,7 +1118,23 @@ void upnp::on_upnp_xml(error_code const& e
 		if (should_log())
 		{
 			log("failed to parse URL '%s': %s"
-				, d.control_url.c_str(), convert_from_native(ec.message()).c_str());
+				, d.control_url.c_str(), ec.message().c_str());
+		}
+#endif
+		d.disabled = true;
+		return;
+	}
+
+	// control URL host comes from the untrusted device description; validate
+	// it the same way as the rootdevice Location above.
+	if (invalid_upnp_host(d.hostname))
+	{
+#ifndef TORRENT_DISABLE_LOGGING
+		if (should_log())
+		{
+			log("ignoring control URL '%s' with invalid address: %s",
+				d.control_url.c_str(),
+				d.hostname.c_str());
 		}
 #endif
 		d.disabled = true;
@@ -1073,7 +1145,7 @@ void upnp::on_upnp_xml(error_code const& e
 	d.upnp_connection = std::make_shared<http_connection>(m_io_service
 		, m_resolver
 		, std::bind(&upnp::on_upnp_get_ip_address_response, self(), _1, _2
-			, std::ref(d), _4), true, default_max_bottled_buffer_size
+			, std::ref(d), _4), default_max_bottled_buffer_size
 		, std::bind(&upnp::get_ip_address, self(), std::ref(d))
 		, http_filter_handler()
 		, hostname_filter_handler()
@@ -1149,7 +1221,10 @@ void find_error_code(int const type, string_view string, error_code_parse_state&
 	}
 	else if (type == xml_string && state.in_error_code)
 	{
-		state.error_code = std::atoi(string.to_string().c_str());
+		// leave error_code at -1 if the device sent something that isn't a
+		// number, or a number that doesn't fit in an int
+		if (auto const code = aux::parse_decimal(string))
+			state.error_code = *code;
 		state.exit = true;
 	}
 }
@@ -1236,7 +1311,7 @@ boost::system::error_category& upnp_category()
 }
 
 void upnp::on_upnp_get_ip_address_response(error_code const& e
-	, libtorrent::http_parser const& p, rootdevice& d
+	, aux::http_parser const& p, rootdevice& d
 	, http_connection& c)
 {
 	TORRENT_ASSERT(is_single_thread());
@@ -1257,7 +1332,7 @@ void upnp::on_upnp_get_ip_address_response(error_code const& e
 		if (should_log())
 		{
 			log("error while getting external IP address: %s"
-				, convert_from_native(e.message()).c_str());
+				, e.message().c_str());
 		}
 #endif
 		if (num_mappings() > 0) update_map(d, port_mapping_t{0});
@@ -1279,7 +1354,7 @@ void upnp::on_upnp_get_ip_address_response(error_code const& e
 		if (should_log())
 		{
 			log("error while getting external IP address: %s"
-				, convert_from_native(p.message()).c_str());
+				, p.message().c_str());
 		}
 #endif
 		if (num_mappings() > 0) update_map(d, port_mapping_t{0});
@@ -1331,7 +1406,7 @@ void upnp::on_upnp_get_ip_address_response(error_code const& e
 }
 
 void upnp::on_upnp_map_response(error_code const& e
-	, libtorrent::http_parser const& p, rootdevice& d, port_mapping_t const mapping
+	, aux::http_parser const& p, rootdevice& d, port_mapping_t const mapping
 	, http_connection& c)
 {
 	TORRENT_ASSERT(is_single_thread());
@@ -1350,7 +1425,7 @@ void upnp::on_upnp_map_response(error_code const& e
 		if (should_log())
 		{
 			log("error while adding port map: %s"
-				, convert_from_native(e.message()).c_str());
+				, e.message().c_str());
 		}
 #endif
 		d.disabled = true;
@@ -1386,12 +1461,7 @@ void upnp::on_upnp_map_response(error_code const& e
 	}
 
 	std::string const& ct = p.header("content-type");
-	if (!ct.empty()
-		&& ct.find_first_of("text/xml") == std::string::npos
-		&& ct.find_first_of("text/soap+xml") == std::string::npos
-		&& ct.find_first_of("application/xml") == std::string::npos
-		&& ct.find_first_of("application/soap+xml") == std::string::npos
-		)
+	if (!ct.empty() && !aux::is_upnp_xml_content_type(ct))
 	{
 #ifndef TORRENT_DISABLE_LOGGING
 		log("error while adding port map: invalid content-type, \"%s\". "
@@ -1504,7 +1574,7 @@ void upnp::return_error(port_mapping_t const mapping, int const code)
 }
 
 void upnp::on_upnp_unmap_response(error_code const& e
-	, libtorrent::http_parser const& p, rootdevice& d
+	, aux::http_parser const& p, rootdevice& d
 	, port_mapping_t const mapping
 	, http_connection& c)
 {
@@ -1524,7 +1594,7 @@ void upnp::on_upnp_unmap_response(error_code const& e
 		if (should_log())
 		{
 			log("error while deleting portmap: %s"
-				, convert_from_native(e.message()).c_str());
+				, e.message().c_str());
 		}
 #endif
 	}
@@ -1540,7 +1610,7 @@ void upnp::on_upnp_unmap_response(error_code const& e
 		if (should_log())
 		{
 			log("error while deleting portmap: %s"
-				, convert_from_native(p.message()).c_str());
+				, p.message().c_str());
 		}
 #endif
 	}
@@ -1594,12 +1664,12 @@ void upnp::on_expire(error_code const& ec)
 	time_point const now = aux::time_now();
 	time_point next_expire = max_time();
 
-	for (auto& dev : m_devices)
+	for (auto const& dev : m_devices)
 	{
 		auto& d = const_cast<rootdevice&>(dev);
 		TORRENT_ASSERT(d.magic == 1337);
 		if (d.disabled) continue;
-		for (port_mapping_t m{0}; m < m_mappings.end_index(); ++m)
+		for (port_mapping_t m : m_mappings.range())
 		{
 			if (d.mapping[m].expires == max_time())
 				continue;
@@ -1635,7 +1705,7 @@ void upnp::close()
 	m_unicast.socket.close(ec);
 	m_multicast.socket.close(ec);
 
-	for (auto& dev : m_devices)
+	for (auto const& dev : m_devices)
 	{
 		auto& d = const_cast<rootdevice&>(dev);
 		TORRENT_ASSERT(d.magic == 1337);

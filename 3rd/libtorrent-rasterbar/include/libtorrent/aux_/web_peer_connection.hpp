@@ -23,12 +23,20 @@ see LICENSE file.
 #include "libtorrent/aux_/piece_block_progress.hpp"
 #include "libtorrent/operations.hpp" // for operation_t enum
 #include "libtorrent/aux_/vector.hpp"
+#include "libtorrent/bitfield.hpp"
+#include "libtorrent/units.hpp"
+#include "libtorrent/fwd.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
-	class TORRENT_EXTRA_EXPORT web_peer_connection
-		: public web_connection_base
-	{
+// clears pieces whose request, with one GET per file the piece spans,
+// each carrying the URL and file path, would be too large relative to
+// the piece length
+TORRENT_EXTRA_EXPORT void clear_expensive_pieces(
+	file_storage const& fs, int url_size, typed_bitfield<piece_index_t>& have);
+
+class TORRENT_EXTRA_EXPORT web_peer_connection : public web_connection_base
+{
 	friend struct invariant_access;
 	public:
 
@@ -36,7 +44,7 @@ namespace libtorrent {
 		// The peer_connection should handshake and verify that the
 		// other end has the correct id
 		web_peer_connection(peer_connection_args& pack
-			, web_seed_t& web);
+			, aux::web_seed_t& web);
 
 		void on_connected() override;
 
@@ -89,7 +97,7 @@ namespace libtorrent {
 
 		std::string m_url;
 
-		web_seed_t* m_web;
+		aux::web_seed_t* m_web;
 
 		// this is used for intermediate storage of pieces to be delivered to the
 		// bittorrent engine
@@ -118,7 +126,7 @@ namespace libtorrent {
 		// the number of responses we've received so far on
 		// this connection
 		int m_num_responses;
-	};
+};
 }
 
 #endif // TORRENT_WEB_PEER_CONNECTION_HPP_INCLUDED

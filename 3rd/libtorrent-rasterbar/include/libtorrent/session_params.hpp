@@ -24,6 +24,7 @@ see LICENSE file.
 #include "libtorrent/session_types.hpp"
 #include "libtorrent/kademlia/dht_storage.hpp"
 #include "libtorrent/ip_filter.hpp"
+#include "libtorrent/session_types.hpp" // for session_flags_t
 
 #if TORRENT_ABI_VERSION <= 2
 #include "libtorrent/kademlia/dht_settings.hpp"
@@ -66,15 +67,47 @@ struct TORRENT_EXPORT session_params
 
 	// hidden
 	session_params(session_params const&);
-	session_params(session_params&&);
+	session_params(session_params&&) noexcept;
 	session_params& operator=(session_params const&) &;
-	session_params& operator=(session_params&&) &;
+	session_params& operator=(session_params&&) & noexcept;
 
 	// The settings to configure the session with
 	settings_pack settings;
 
+	// specifies flags affecting the session construction. E.g. they can be used
+	// to start a session in paused mode (by passing in ``session::paused``).
+	session_flags_t flags{};
+
 	// the plugins to add to the session as it is constructed
 	std::vector<std::shared_ptr<plugin>> extensions;
+
+	// DHT node ID and node addresses to bootstrap the DHT with.
+	dht::dht_state dht_state;
+
+	// function object to construct the storage object for DHT items.
+	dht::dht_storage_constructor_type dht_storage_constructor;
+
+	// function object to create the disk I/O subsystem. Defaults to
+	// default_disk_io_constructor, which is implied by leaving the field default
+	// initialized. Built-in options are:
+	//
+	// * ``mmap_disk_io_constructor``. Multi-threaded disk I/O using memory mapped files
+	// * ``posix_disk_io_constructor``. Single-threaded simple portable disk I/O
+	// * ``disabled_disk_io_constructor``. Throws away all data and reads garbage.
+	//     Useful for testing and benchmarking.
+	// * ``pread_disk_io_constructor`` (experimental). Multi-threaded disk I/O
+	//   using preadv/pwritev with a write cache.
+	//
+	disk_io_constructor_type disk_io_constructor;
+
+	// this container can be used by extensions/plugins to store settings. It's
+	// primarily here to make it convenient to save and restore state across
+	// sessions, using read_session_params() and write_session_params().
+	std::map<std::string, std::string> ext_state;
+
+	// the IP filter to use for the session. This restricts which peers are allowed
+	// to connect. As if passed to set_ip_filter().
+	libtorrent::ip_filter ip_filter;
 
 #if TORRENT_ABI_VERSION <= 2
 
@@ -86,25 +119,6 @@ struct TORRENT_EXPORT session_params
 #include "libtorrent/aux_/disable_warnings_pop.hpp"
 
 #endif
-
-	// DHT node ID and node addresses to bootstrap the DHT with.
-	dht::dht_state dht_state;
-
-	// function object to construct the storage object for DHT items.
-	dht::dht_storage_constructor_type dht_storage_constructor;
-
-	// function object to create the disk I/O subsystem. Defaults to
-	// default_disk_io_constructor.
-	disk_io_constructor_type disk_io_constructor;
-
-	// this container can be used by extensions/plugins to store settings. It's
-	// primarily here to make it convenient to save and restore state across
-	// sessions, using read_session_params() and write_session_params().
-	std::map<std::string, std::string> ext_state;
-
-	// the IP filter to use for the session. This restricts which peers are allowed
-	// to connect. As if passed to set_ip_filter().
-	libtorrent::ip_filter ip_filter;
 };
 
 TORRENT_VERSION_NAMESPACE_3_END

@@ -15,11 +15,9 @@ see LICENSE file.
 #include "libtorrent/time.hpp" // for time_duration
 #include <vector>
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
-namespace aux {
 	struct session_settings;
-}
 	struct peer_connection;
 
 	// sorts the vector of peers in-place. When returning, the top unchoke slots

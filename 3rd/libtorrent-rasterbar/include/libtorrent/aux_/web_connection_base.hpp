@@ -21,7 +21,7 @@ see LICENSE file.
 #include "libtorrent/config.hpp"
 #include "libtorrent/aux_/http_parser.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	class TORRENT_EXTRA_EXPORT web_connection_base
 		: public peer_connection
@@ -33,7 +33,7 @@ namespace libtorrent {
 		// The peer_connection should handshake and verify that the
 		// other end has the correct id
 		web_connection_base(peer_connection_args& pack
-			, web_seed_t const& web);
+			, aux::web_seed_t const& web);
 
 		int timeout() const override;
 		void start() override;
@@ -101,7 +101,7 @@ namespace libtorrent {
 		std::string m_external_auth;
 		web_seed_entry::headers_t m_extra_headers;
 
-		http_parser m_parser;
+		aux::http_parser m_parser;
 
 		int m_port;
 

@@ -14,6 +14,7 @@ see LICENSE file.
 
 #include <vector>
 #include <map>
+#include <algorithm>
 #include <utility>
 #include <numeric>
 #include <cstdio>
@@ -27,11 +28,11 @@ see LICENSE file.
 #include "libtorrent/aux_/session_impl.hpp"
 #include "libtorrent/aux_/peer_connection.hpp"
 #include "libtorrent/peer_info.hpp"
-#include "libtorrent/random.hpp"
+#include "libtorrent/aux_/random.hpp"
 #include "libtorrent/operations.hpp" // for operation_t enum
 
 #ifndef TORRENT_DISABLE_LOGGING
-#include "libtorrent/socket_io.hpp"
+#include "libtorrent/aux_/socket_io.hpp"
 #include "libtorrent/hex.hpp" // to_hex
 #endif
 
@@ -39,7 +40,7 @@ using namespace std::placeholders;
 
 namespace libtorrent {
 
-struct torrent;
+namespace aux { struct torrent; }
 
 namespace {
 
@@ -48,9 +49,12 @@ namespace {
 		: torrent_plugin
 		, std::enable_shared_from_this<smart_ban_plugin>
 	{
-		explicit smart_ban_plugin(torrent& t)
+		explicit smart_ban_plugin(aux::torrent& t)
 			: m_torrent(t)
 		{}
+
+		// explicitly disallow assignment, to silence msvc warning
+		smart_ban_plugin& operator=(smart_ban_plugin const&) = delete;
 
 		void on_piece_pass(piece_index_t const p) override
 		{
@@ -114,7 +118,7 @@ namespace {
 			// a bunch of read operations on it
 			if (m_torrent.is_aborted()) return;
 
-			std::vector<torrent_peer*> const downloaders
+			std::vector<aux::torrent_peer*> const downloaders
 				= m_torrent.picker().get_downloaders(p);
 
 			int size = m_torrent.torrent_file().piece_size(p);
@@ -142,13 +146,37 @@ namespace {
 			TORRENT_ASSERT(size <= 0);
 		}
 
+		// not declared on torrent_plugin (would require an ABI-breaking new
+		// virtual). Called via a downcast in torrent::peers_erased() — see
+		// smart_ban_notify_erase_peers() below
+		void on_erase_peers(span<aux::torrent_peer* const> peers)
+		{
+			if (m_block_hashes.empty() || peers.empty()) return;
+
+			std::vector<aux::torrent_peer*> erased(peers.begin(), peers.end());
+			std::sort(erased.begin(), erased.end());
+			// TODO: replace with std::erase_if() once we require C++20
+			for (auto i = m_block_hashes.begin(); i != m_block_hashes.end();)
+			{
+				if (std::binary_search(erased.begin(), erased.end(), i->second.peer))
+					i = m_block_hashes.erase(i);
+				else
+					++i;
+			}
+		}
+
+		// same as on_erase_peers(), but for when the entire peer list was
+		// torn down at once; every stored torrent_peer is invalid, so there
+		// is no need to match individual pointers
+		void on_clear_peers() { m_block_hashes.clear(); }
+
 	private:
 
 		// this entry ties a specific block CRC to
 		// a peer.
 		struct block_entry
 		{
-			torrent_peer* peer;
+			aux::torrent_peer* peer;
 			sha1_hash digest;
 		};
 
@@ -169,7 +197,7 @@ namespace {
 			// there is no peer with this address anymore
 			if (range.first == range.second) return;
 
-			torrent_peer* p = (*range.first);
+			aux::torrent_peer* p = (*range.first);
 			block_entry e = {p, h.final()};
 
 			auto i = m_block_hashes.lower_bound(b);
@@ -199,7 +227,7 @@ namespace {
 							, static_cast<int>(b.piece_index), b.block_index, client
 							, aux::to_hex(i->second.digest).c_str()
 							, aux::to_hex(e.digest).c_str()
-							, print_endpoint(p->ip()).c_str());
+							, aux::print_endpoint(p->ip()).c_str());
 					}
 #endif
 					m_torrent.ban_peer(p);
@@ -227,7 +255,7 @@ namespace {
 					" | digest: %s | ip: %s ]"
 					, static_cast<int>(b.piece_index), b.block_index, client
 					, aux::to_hex(e.digest).c_str()
-					, print_address(p->ip().address()).c_str());
+					, aux::print_address(p->ip().address()).c_str());
 			}
 #endif
 		}
@@ -250,7 +278,7 @@ namespace {
 			// find the peer
 			auto range = m_torrent.find_peers(a);
 			if (range.first == range.second) return;
-			torrent_peer* p = nullptr;
+			aux::torrent_peer* p = nullptr;
 			for (; range.first != range.second; ++range.first)
 			{
 				if (b.second.peer != *range.first) continue;
@@ -273,7 +301,7 @@ namespace {
 					, static_cast<int>(b.first.piece_index), b.first.block_index, client
 					, aux::to_hex(ok_digest).c_str()
 					, aux::to_hex(b.second.digest).c_str()
-					, print_address(p->ip().address()).c_str());
+					, aux::print_address(p->ip().address()).c_str());
 			}
 #endif
 			m_torrent.ban_peer(p);
@@ -281,24 +309,51 @@ namespace {
 				errors::peer_banned, operation_t::bittorrent);
 		}
 
-		torrent& m_torrent;
+		aux::torrent& m_torrent;
 
 		// This table maps a piece_block (piece and block index
 		// pair) to a peer and the block CRC. The CRC is calculated
 		// from the data in the block + the salt
 		std::map<piece_block, block_entry> m_block_hashes;
-
-		// explicitly disallow assignment, to silence msvc warning
-		smart_ban_plugin& operator=(smart_ban_plugin const&) = delete;
 	};
 
 } }
 
 namespace libtorrent {
 
+	namespace aux {
+		// Defined here so the dynamic_cast happens in the same translation unit
+		// as the smart_ban_plugin definition (it lives in an anonymous namespace
+		// so its typeinfo isn't visible from torrent.cpp). torrent::peers_erased
+		// calls this for each of its plugins; non-smart_ban plugins fall through
+		// as a no-op. The prototype is repeated here (matching the forward decl
+		// in torrent.cpp) to satisfy -Wmissing-prototypes
+		void smart_ban_notify_erase_peers(
+			torrent_plugin* ext, span<aux::torrent_peer* const> peers);
+
+		void smart_ban_notify_erase_peers(torrent_plugin* ext, span<aux::torrent_peer* const> peers)
+		{
+			if (auto* sb = dynamic_cast<smart_ban_plugin*>(ext)) sb->on_erase_peers(peers);
+		}
+
+		// Defined here for the same reason as smart_ban_notify_erase_peers()
+		// above: the dynamic_cast must happen where smart_ban_plugin's
+		// typeinfo is visible.
+		void smart_ban_notify_clear_peers(torrent_plugin* ext);
+
+		void smart_ban_notify_clear_peers(torrent_plugin* ext)
+		{
+			if (auto* sb = dynamic_cast<smart_ban_plugin*>(ext))
+				sb->on_clear_peers();
+		}
+	}
+
 	std::shared_ptr<torrent_plugin> create_smart_ban_plugin(torrent_handle const& th, client_data_t)
 	{
-		torrent* t = th.native_handle().get();
+		aux::torrent* t = th.native_handle().get();
+		// v2 torrents identify bad peers via merkle block hashes — see
+		// torrent::piece_failed and hash_picker::verify_block_hashes
+		if (t->torrent_file().info_hashes().has_v2()) return nullptr;
 		return std::make_shared<smart_ban_plugin>(*t);
 	}
 }

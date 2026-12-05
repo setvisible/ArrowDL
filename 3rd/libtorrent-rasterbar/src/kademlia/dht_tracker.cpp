@@ -28,14 +28,17 @@ see LICENSE file.
 #include <libtorrent/aux_/time.hpp>
 #include <libtorrent/session_status.hpp>
 #include <libtorrent/aux_/ip_helpers.hpp> // for is_v6
+#include <libtorrent/ip_filter.hpp>
 
 #ifndef TORRENT_DISABLE_LOGGING
 #include <libtorrent/hex.hpp> // to_hex
 #endif
 
+#include <algorithm> // for min
+
 using namespace std::placeholders;
 
-namespace libtorrent { namespace dht {
+namespace libtorrent::dht {
 
 	namespace {
 
@@ -45,8 +48,7 @@ namespace libtorrent { namespace dht {
 
 	void add_dht_counters(node const& dht, counters& c)
 	{
-		int nodes, replacements, allocated_observers;
-		std::tie(nodes, replacements, allocated_observers) = dht.get_stats_counters();
+		auto const [nodes, replacements, allocated_observers] = dht.get_stats_counters();
 
 		c.inc_stats_counter(counters::dht_nodes, nodes);
 		c.inc_stats_counter(counters::dht_node_cache, replacements);
@@ -203,7 +205,7 @@ namespace libtorrent { namespace dht {
 	std::vector<lt::dht::dht_status> dht_tracker::dht_status() const
 	{
 		std::vector<lt::dht::dht_status> ret;
-		for (auto& n : m_nodes)
+		for (auto const& n : m_nodes)
 			ret.emplace_back(n.second.dht.status());
 		return ret;
 	}
@@ -220,7 +222,7 @@ namespace libtorrent { namespace dht {
 		c.set_value(counters::dht_node_cache, 0);
 		c.set_value(counters::dht_allocated_observers, 0);
 
-		for (auto& n : m_nodes)
+		for (auto const& n : m_nodes)
 			add_dht_counters(n.second.dht, c);
 	}
 
@@ -236,7 +238,7 @@ namespace libtorrent { namespace dht {
 
 		tracker_node& n = it->second;
 		time_duration const d = n.dht.connection_timeout();
-		deadline_timer& timer = n.connection_timer;
+		aux::deadline_timer& timer = n.connection_timer;
 		timer.expires_after(d);
 		ADD_OUTSTANDING_ASYNC("dht_tracker::connection_timeout");
 		timer.async_wait(std::bind(&dht_tracker::connection_timeout, self(), s, _1));
@@ -286,7 +288,7 @@ namespace libtorrent { namespace dht {
 		m_storage.update_node_ids(ids);
 	}
 
-	node* dht_tracker::get_node(node_id const& id, std::string const& family_name)
+	node* dht_tracker::get_node(node_id const& id, string_view  family_name)
 	{
 		TORRENT_UNUSED(id);
 		for (auto& n : m_nodes)
@@ -335,10 +337,9 @@ namespace libtorrent { namespace dht {
 	{
 		explicit get_immutable_item_ctx(int traversals)
 			: active_traversals(traversals)
-			, item_posted(false)
 		{}
 		int active_traversals;
-		bool item_posted;
+		bool item_posted = false;
 	};
 
 	// these functions provide a slightly higher level
@@ -385,11 +386,10 @@ namespace libtorrent { namespace dht {
 	{
 		explicit put_item_ctx(int traversals)
 			: active_traversals(traversals)
-			, response_count(0)
 		{}
 
 		int active_traversals;
-		int response_count;
+		int response_count = 0;
 	};
 
 	void put_immutable_item_callback(int responses, std::shared_ptr<put_item_ctx> ctx
@@ -512,6 +512,16 @@ namespace libtorrent { namespace dht {
 			}
 		}
 
+		if (m_settings.get_bool(settings_pack::apply_filter_to_dht))
+		{
+			ip_filter const* filter = m_log->get_dht_ip_filter();
+			if (filter && filter->access(ep.address()) == ip_filter::blocked)
+			{
+				m_counters.inc_stats_counter(counters::dht_messages_in_dropped);
+				return true;
+			}
+		}
+
 		if (!m_blocker.incoming(ep.address(), clock_type::now(), m_log))
 		{
 			m_counters.inc_stats_counter(counters::dht_messages_in_dropped);
@@ -596,7 +606,7 @@ namespace {
 	dht_state dht_tracker::state() const
 	{
 		dht_state ret;
-		for (auto& n : m_nodes)
+		for (auto const& n : m_nodes)
 		{
 			// use the local rather than external address because if the user is behind NAT
 			// we won't know the external IP on startup
@@ -626,6 +636,11 @@ namespace {
 		m_last_tick = now;
 
 		std::int64_t const limit = m_settings.get_int(settings_pack::dht_upload_rate_limit);
+		if (limit <= 0)
+		{
+			m_send_quota = 0;
+			return false;
+		}
 
 		// allow 3 seconds worth of burst
 		std::int64_t const max_accrue = std::min(3 * limit, std::int64_t(std::numeric_limits<int>::max()));
@@ -658,9 +673,11 @@ namespace {
 		TORRENT_ASSERT(m_nodes.find(s) != m_nodes.end());
 
 		static_assert(lt::version_minor < 16, "version number not supported by DHT");
-		static_assert(lt::version_tiny < 16, "version number not supported by DHT");
-		static char const ver[] = {'L', 'T'
-			, lt::version_major, (lt::version_minor << 4) | lt::version_tiny};
+		// tiny only has 4 bits, saturate rather than overflow into minor
+		static char const ver[] = {'L',
+			'T',
+			lt::version_major,
+			char((lt::version_minor << 4) | std::min(lt::version_tiny, 15))};
 		e["v"] = std::string(ver, ver+ 4);
 
 		m_send_buf.clear();
@@ -711,4 +728,4 @@ namespace {
 		return true;
 	}
 
-}}
+}

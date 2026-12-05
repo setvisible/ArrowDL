@@ -43,7 +43,7 @@ struct TORRENT_EXTRA_EXPORT traversal_algorithm
 	void traverse(node_id const& id, udp::endpoint const& addr);
 	void finished(observer_ptr o);
 
-	static constexpr traversal_flags_t short_timeout = 0_bit;
+	static inline constexpr traversal_flags_t short_timeout = 0_bit;
 
 	void failed(observer_ptr o, traversal_flags_t flags = {});
 	virtual ~traversal_algorithm();
@@ -56,6 +56,12 @@ struct TORRENT_EXTRA_EXPORT traversal_algorithm
 
 	void resort_result(observer*);
 	void add_entry(node_id const& id, udp::endpoint const& addr, observer_flags_t flags);
+
+	// returns true if addr is blocked by the DHT IP filter, i.e.
+	// settings_pack::apply_filter_to_dht is enabled and the observer's IP
+	// filter blocks it. add_entry() does not perform this check itself;
+	// callers are expected to have filtered addr first
+	bool filtered(udp::endpoint const& addr) const;
 
 	traversal_algorithm(node& dht_node, node_id const& target);
 	traversal_algorithm(traversal_algorithm const&) = delete;
@@ -109,6 +115,9 @@ protected:
 	int num_sorted_results() const { return m_sorted_results; }
 
 private:
+	// undo the increment made on a short timeout. The increment saturates, so
+	// the decrement must saturate too, at the configured branch factor
+	void restore_branch_factor();
 
 	node_id const m_target;
 	std::int8_t m_invoke_count = 0;

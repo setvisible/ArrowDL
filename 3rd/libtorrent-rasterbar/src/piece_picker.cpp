@@ -19,13 +19,13 @@ see LICENSE file.
 #include <algorithm>
 #include <numeric>
 #include <limits>
-#include <functional>
 #include <tuple>
 
 #include "libtorrent/aux_/piece_picker.hpp"
 #include "libtorrent/bitfield.hpp"
-#include "libtorrent/random.hpp"
+#include "libtorrent/aux_/random.hpp"
 #include "libtorrent/aux_/alloca.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
 #include "libtorrent/aux_/range.hpp"
 #include "libtorrent/performance_counters.hpp" // for counters
 #include "libtorrent/alert_types.hpp" // for picker_log_alert
@@ -33,17 +33,15 @@ see LICENSE file.
 #include "libtorrent/disk_interface.hpp" // for default_block_size
 
 #if TORRENT_USE_ASSERTS
-#include "libtorrent/peer_connection.hpp"
-#include "libtorrent/torrent.hpp"
-#include "libtorrent/torrent_peer.hpp"
+#include "libtorrent/aux_/peer_connection.hpp"
+#include "libtorrent/aux_/torrent.hpp"
+#include "libtorrent/aux_/torrent_peer.hpp"
 #endif
 
 #include "libtorrent/aux_/invariant_check.hpp"
 
 // this is really only useful for debugging unit tests
 //#define TORRENT_PICKER_LOG
-
-using namespace std::placeholders;
 
 namespace {
 template <typename C, typename V>
@@ -94,31 +92,16 @@ namespace libtorrent {
 	}
 }
 #endif // TORRENT_PICKER_LOG
+
 namespace libtorrent {
 
 	// TODO: find a better place for this
 	const piece_block piece_block::invalid(
 		std::numeric_limits<piece_index_t>::max()
 		, std::numeric_limits<int>::max());
+}
 
-	constexpr prio_index_t piece_picker::piece_pos::we_have_index;
-
-	constexpr picker_options_t piece_picker::rarest_first;
-	constexpr picker_options_t piece_picker::reverse;
-	constexpr picker_options_t piece_picker::on_parole;
-	constexpr picker_options_t piece_picker::prioritize_partials;
-	constexpr picker_options_t piece_picker::sequential;
-	constexpr picker_options_t piece_picker::align_expanded_pieces;
-	constexpr picker_options_t piece_picker::piece_extent_affinity;
-
-	constexpr download_queue_t piece_picker::piece_pos::piece_downloading;
-	constexpr download_queue_t piece_picker::piece_pos::piece_full;
-	constexpr download_queue_t piece_picker::piece_pos::piece_finished;
-	constexpr download_queue_t piece_picker::piece_pos::piece_zero_prio;
-	constexpr download_queue_t piece_picker::piece_pos::num_download_categories;
-	constexpr download_queue_t piece_picker::piece_pos::piece_open;
-	constexpr download_queue_t piece_picker::piece_pos::piece_downloading_reverse;
-	constexpr download_queue_t piece_picker::piece_pos::piece_full_reverse;
+namespace libtorrent::aux {
 
 	// the max number of blocks to create an affinity for
 	constexpr int max_piece_affinity_extent = 4 * 1024 * 1024 / default_block_size;
@@ -146,11 +129,11 @@ namespace libtorrent {
 		m_total_size = total_size;
 		m_piece_size = piece_size;
 
-		int const blocks_in_piece
-			= (piece_size + block_size() - 1) / block_size();
-		int const blocks_in_last_piece
-			= ((total_size % piece_size) + block_size() - 1) / block_size();
-		int const num_pieces = int((total_size + piece_size - 1) / piece_size);
+		int const blocks_in_piece = aux::ceil_div(piece_size, block_size());
+		int const blocks_in_last_piece =
+			aux::ceil_div(static_cast<int>(total_size % piece_size), block_size());
+		int const num_pieces =
+			static_cast<int>(aux::ceil_div(total_size, std::int64_t(piece_size)));
 
 #ifdef TORRENT_PICKER_LOG
 		std::cerr << "[" << this << "] " << "piece_picker::resize()" << std::endl;
@@ -187,11 +170,11 @@ namespace libtorrent {
 		}
 
 		for (auto i = m_piece_map.begin() + static_cast<int>(m_cursor)
-			, end(m_piece_map.end()); i != end && (i->have() || i->filtered());
+			, end(m_piece_map.end()); i != end && (i->flushed() || i->filtered());
 			++i, ++m_cursor);
 
 		for (auto i = m_piece_map.rend() - static_cast<int>(m_reverse_cursor);
-			m_reverse_cursor > piece_index_t(0) && (i->have() || i->filtered());
+			m_reverse_cursor > piece_index_t(0) && (i->flushed() || i->filtered());
 			++i, --m_reverse_cursor);
 
 		m_blocks_in_last_piece = aux::numeric_cast<std::uint16_t>(blocks_in_last_piece);
@@ -218,7 +201,7 @@ namespace libtorrent {
 		st.index = index;
 		st.writing = 0;
 		st.requested = 0;
-		if (m_piece_map[index].have())
+		if (m_piece_map[index].flushed())
 		{
 			st.finished = std::uint16_t(blocks_in_piece(index));
 			return;
@@ -232,7 +215,7 @@ namespace libtorrent {
 		piece_stats_t ret = {
 			int(pp.peer_count + m_seeds),
 			pp.priority(this),
-			pp.have(),
+			pp.flushed(),
 			pp.downloading()
 		};
 		return ret;
@@ -281,7 +264,7 @@ namespace libtorrent {
 		// the number of non-pad blocks in this piece. Any blocks past this will
 		// be assumed we have already
 
-		int const payload_blocks = blocks_per_piece() - pad_bytes_in_piece(piece) / block_size();
+		int const payload_blocks = payload_blocks_in_piece(piece);
 
 		int block_idx = 0;
 		for (auto& info : mutable_blocks_for_piece(ret))
@@ -371,6 +354,23 @@ namespace libtorrent {
 		*zero_prio = int(m_downloads[piece_pos::piece_zero_prio].size());
 	}
 
+    void piece_picker::set_sequential_range(piece_index_t const first_piece, piece_index_t const last_piece)
+    {
+		INVARIANT_CHECK;
+		TORRENT_ASSERT(first_piece >= piece_index_t(0));
+		TORRENT_ASSERT(last_piece >= first_piece);
+		TORRENT_ASSERT(last_piece < piece_index_t(num_pieces()));
+		m_cursor = first_piece;
+		m_reverse_cursor = next(last_piece);
+		for (auto i = m_piece_map.begin() + static_cast<int>(m_cursor)
+			, end(m_piece_map.end()); i != end && (i->flushed() || i->filtered());
+			++i, ++m_cursor);
+
+		for (auto i = m_piece_map.rend() - static_cast<int>(m_reverse_cursor);
+			m_reverse_cursor > piece_index_t(0) && (i->flushed() || i->filtered());
+			++i, --m_reverse_cursor);
+    }
+
 	span<piece_picker::block_info> piece_picker::mutable_blocks_for_piece(
 		downloading_piece const& dp)
 	{
@@ -402,10 +402,10 @@ namespace libtorrent {
 				for (auto const& bl : blocks_for_piece(dp))
 				{
 					if (!bl.peer) continue;
-					torrent_peer* p = bl.peer;
+					aux::torrent_peer* p = bl.peer;
 					TORRENT_ASSERT(p->in_use);
 					TORRENT_ASSERT(p->connection == nullptr
-						|| static_cast<peer_connection*>(p->connection)->m_in_use);
+						|| static_cast<aux::peer_connection*>(p->connection)->m_in_use);
 				}
 			}
 		}
@@ -418,7 +418,7 @@ namespace libtorrent {
 		for (piece_block const& pb : picked)
 		{
 			TORRENT_ASSERT(bits[pb.piece_index]);
-			TORRENT_ASSERT(!m_piece_map[pb.piece_index].have());
+			TORRENT_ASSERT(!m_piece_map[pb.piece_index].flushed());
 			TORRENT_ASSERT(!m_piece_map[pb.piece_index].filtered());
 		}
 	}
@@ -437,10 +437,10 @@ namespace libtorrent {
 	}
 
 	void piece_picker::check_peer_invariant(typed_bitfield<piece_index_t> const& have
-		, torrent_peer const* p) const
+		, aux::torrent_peer const* p) const
 	{
 #ifdef TORRENT_DEBUG_REFCOUNTS
-		for (piece_index_t i(0); i < have.end_index(); ++i)
+		for (piece_index_t i : have.range())
 		{
 			bool const h = have[i];
 			TORRENT_ASSERT(int(m_piece_map[i].have_peers.count(p)) == (h ? 1 : 0));
@@ -451,7 +451,7 @@ namespace libtorrent {
 #endif
 	}
 
-	void piece_picker::check_invariant(torrent const* t) const
+	void piece_picker::check_invariant(aux::torrent const* t) const
 	{
 		TORRENT_ASSERT(m_num_have >= 0);
 		TORRENT_ASSERT(m_num_have_filtered >= 0);
@@ -578,20 +578,14 @@ namespace libtorrent {
 
 #ifdef TORRENT_EXPENSIVE_INVARIANT_CHECKS
 		{
-			piece_index_t index(0);
-			for (auto i = m_piece_map.begin()
-				, end(m_piece_map.end()); i != end && (i->have() || i->filtered());
-				++i, ++index);
-			TORRENT_ASSERT(m_cursor == index);
-			index = m_piece_map.end_index();
 			if (num_pieces() > 0)
 			{
-				for (auto i = m_piece_map.rend() - static_cast<int>(index); index > piece_index_t(0)
-					&& (i->have() || i->filtered()); ++i, --index);
-				TORRENT_ASSERT(index == m_piece_map.end_index()
-					|| m_piece_map[index].have()
-					|| m_piece_map[index].filtered());
-				TORRENT_ASSERT(m_reverse_cursor == index);
+				if (m_cursor < m_reverse_cursor)
+				{
+					TORRENT_ASSERT(!m_piece_map[m_cursor].flushed() && !m_piece_map[m_cursor].filtered());
+					TORRENT_ASSERT(!m_piece_map[prev(m_reverse_cursor)].flushed() &&
+						!m_piece_map[prev(m_reverse_cursor)].filtered());
+				}
 			}
 			else
 			{
@@ -627,7 +621,7 @@ namespace libtorrent {
 						num_filtered_pad_bytes += pad_bytes;
 					}
 				}
-				else if (p.have())
+				else if (p.flushed())
 				{
 					++num_have_filtered;
 					num_have_filtered_pad_bytes += pad_bytes;
@@ -642,7 +636,7 @@ namespace libtorrent {
 #ifdef TORRENT_DEBUG_REFCOUNTS
 			TORRENT_ASSERT(int(p.have_peers.size()) == p.peer_count + m_seeds);
 #endif
-			if (p.have())
+			if (p.flushed())
 			{
 				++num_have;
 				num_have_pad_bytes += pad_bytes;
@@ -768,7 +762,7 @@ namespace libtorrent {
 		{
 			int peer_count = int(i->peer_count);
 			// take ourself into account
-			if (i->have()) ++peer_count;
+			if (i->flushed()) ++peer_count;
 			if (min_availability > peer_count)
 			{
 				min_availability = peer_count;
@@ -815,7 +809,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(!m_dirty);
 		piece_pos const& p = m_piece_map[index];
 		TORRENT_ASSERT(!p.filtered());
-		TORRENT_ASSERT(!p.have());
+		TORRENT_ASSERT(!p.flushed());
 
 		int priority = p.priority(this);
 		TORRENT_ASSERT(priority >= 0);
@@ -941,7 +935,7 @@ namespace libtorrent {
 		piece_index_t const index = m_pieces[elem_index];
 		// update the piece_map
 		piece_pos& p = m_piece_map[index];
-		TORRENT_ASSERT(p.index == elem_index || p.have());
+		TORRENT_ASSERT(p.index == elem_index || p.flushed());
 
 		int const new_priority = p.priority(this);
 
@@ -1140,7 +1134,7 @@ namespace libtorrent {
 		}
 	}
 
-	void piece_picker::inc_refcount_all(const torrent_peer* peer)
+	void piece_picker::inc_refcount_all(const aux::torrent_peer* peer)
 	{
 #ifdef TORRENT_EXPENSIVE_INVARIANT_CHECKS
 		INVARIANT_CHECK;
@@ -1166,7 +1160,7 @@ namespace libtorrent {
 #endif
 	}
 
-	void piece_picker::dec_refcount_all(const torrent_peer* peer)
+	void piece_picker::dec_refcount_all(const aux::torrent_peer* peer)
 	{
 #ifdef TORRENT_EXPENSIVE_INVARIANT_CHECKS
 		INVARIANT_CHECK;
@@ -1213,7 +1207,7 @@ namespace libtorrent {
 	}
 
 	void piece_picker::inc_refcount(piece_index_t const index
-		, const torrent_peer* peer)
+		, const aux::torrent_peer* peer)
 	{
 #ifdef TORRENT_EXPENSIVE_INVARIANT_CHECKS
 		INVARIANT_CHECK;
@@ -1250,8 +1244,6 @@ namespace libtorrent {
 	// they can't be negative
 	void piece_picker::break_one_seed()
 	{
-		INVARIANT_CHECK;
-
 		TORRENT_ASSERT(m_seeds > 0);
 		--m_seeds;
 
@@ -1262,7 +1254,7 @@ namespace libtorrent {
 	}
 
 	void piece_picker::dec_refcount(piece_index_t const index
-		, const torrent_peer* peer)
+		, const aux::torrent_peer* peer)
 	{
 #ifdef TORRENT_EXPENSIVE_INVARIANT_CHECKS
 		INVARIANT_CHECK;
@@ -1300,7 +1292,7 @@ namespace libtorrent {
 	}
 
 	void piece_picker::inc_refcount(typed_bitfield<piece_index_t> const& bitmask
-		, const torrent_peer* peer)
+		, const aux::torrent_peer* peer)
 	{
 #ifdef TORRENT_EXPENSIVE_INVARIANT_CHECKS
 		INVARIANT_CHECK;
@@ -1334,7 +1326,7 @@ namespace libtorrent {
 			// and mark the picker as dirty, so we'll rebuild it next time we need it.
 			// this only matters if we're not already dirty, in which case the fasted
 			// thing to do is to just update the counters and be done
-			piece_index_t index = piece_index_t(0);
+			piece_index_t index{0};
 			int num_inc = 0;
 			for (auto i = bitmask.begin(), end(bitmask.end()); i != end; ++i, ++index)
 			{
@@ -1370,7 +1362,7 @@ namespace libtorrent {
 			}
 		}
 
-		piece_index_t index = piece_index_t(0);
+		piece_index_t index{0};
 		bool updated = false;
 		for (auto i = bitmask.begin(), end(bitmask.end()); i != end; ++i, ++index)
 		{
@@ -1395,7 +1387,7 @@ namespace libtorrent {
 	}
 
 	void piece_picker::dec_refcount(typed_bitfield<piece_index_t> const& bitmask
-		, const torrent_peer* peer)
+		, const aux::torrent_peer* peer)
 	{
 #ifdef TORRENT_EXPENSIVE_INVARIANT_CHECKS
 		INVARIANT_CHECK;
@@ -1430,7 +1422,7 @@ namespace libtorrent {
 			// and mark the picker as dirty, so we'll rebuild it next time we need it.
 			// this only matters if we're not already dirty, in which case the fasted
 			// thing to do is to just update the counters and be done
-			piece_index_t index = piece_index_t(0);
+			piece_index_t index{0};
 			int num_dec = 0;
 			for (auto i = bitmask.begin(), end(bitmask.end()); i != end; ++i, ++index)
 			{
@@ -1475,7 +1467,7 @@ namespace libtorrent {
 			}
 		}
 
-		piece_index_t index = piece_index_t(0);
+		piece_index_t index{0};
 		bool updated = false;
 		for (auto i = bitmask.begin(), end(bitmask.end()); i != end; ++i, ++index)
 		{
@@ -1557,7 +1549,7 @@ namespace libtorrent {
 		// set up m_pieces to contain valid piece indices, based on piece
 		// priority. m_piece_map[].index is still just an index relative to the
 		// respective priority range.
-		piece_index_t piece = piece_index_t(0);
+		piece_index_t piece{0};
 		for (auto i = m_piece_map.begin(), end(m_piece_map.end()); i != end; ++i, ++piece)
 		{
 			piece_pos& p = *i;
@@ -1627,7 +1619,7 @@ namespace libtorrent {
 			<< index << ")" << std::endl;
 #endif
 
-		bool have_piece = p.have();
+		bool have_piece = p.flushed();
 		if (!have_piece)
 		{
 			// even though we don't have the piece, it
@@ -1646,8 +1638,6 @@ namespace libtorrent {
 		if (!p.filtered())
 		{
 			// update cursors
-			if (index < m_cursor) m_cursor = index;
-			if (index >= m_reverse_cursor) m_reverse_cursor = next(index);
 			if (m_reverse_cursor == m_cursor)
 			{
 				m_reverse_cursor = piece_index_t(0);
@@ -1655,7 +1645,7 @@ namespace libtorrent {
 			}
 		}
 
-		p.set_not_have();
+		p.set_not_flushed();
 
 		if (m_dirty) return;
 		if (p.priority(this) >= 0) add(index);
@@ -1677,7 +1667,7 @@ namespace libtorrent {
 		int const priority = p.priority(this);
 		TORRENT_ASSERT(priority < int(m_priority_boundaries.size()) || m_dirty);
 
-		if (p.have()) return;
+		if (p.flushed()) return;
 
 		auto const state = p.download_queue();
 		bool passed_hash_check = false;
@@ -1701,7 +1691,7 @@ namespace libtorrent {
 			account_have(index);
 		}
 
-		p.set_have();
+		p.set_flushed();
 		if (m_cursor == prev(m_reverse_cursor)
 			&& m_cursor == index)
 		{
@@ -1713,18 +1703,18 @@ namespace libtorrent {
 		{
 			++m_cursor;
 			for (auto i = m_piece_map.begin() + static_cast<int>(m_cursor)
-				, end(m_piece_map.end()); i != end && (i->have() || i->filtered());
+				, end(m_piece_map.end()); i != end && (i->flushed() || i->filtered());
 				++i, ++m_cursor);
 		}
 		else if (prev(m_reverse_cursor) == index)
 		{
 			--m_reverse_cursor;
-			TORRENT_ASSERT(m_piece_map[m_reverse_cursor].have()
+			TORRENT_ASSERT(m_piece_map[m_reverse_cursor].flushed()
 				|| m_piece_map[m_reverse_cursor].filtered());
 			for (auto i = m_piece_map.begin() + static_cast<int>(m_reverse_cursor) - 1;
-				m_reverse_cursor > piece_index_t(0) && (i->have() || i->filtered());
+				m_reverse_cursor > piece_index_t(0) && (i->flushed() || i->filtered());
 				--i, --m_reverse_cursor);
-			TORRENT_ASSERT(m_piece_map[m_reverse_cursor].have()
+			TORRENT_ASSERT(m_piece_map[m_reverse_cursor].flushed()
 				|| m_piece_map[m_reverse_cursor].filtered());
 		}
 		TORRENT_ASSERT(m_reverse_cursor > m_cursor
@@ -1760,7 +1750,7 @@ namespace libtorrent {
 		for (auto& queue : m_downloads) queue.clear();
 		for (auto& p : m_piece_map)
 		{
-			p.set_have();
+			p.set_flushed();
 			p.state(piece_pos::piece_open);
 		}
 	}
@@ -1787,12 +1777,21 @@ namespace libtorrent {
 		int const prev_priority = p.priority(this);
 		TORRENT_ASSERT(m_dirty || prev_priority < int(m_priority_boundaries.size()));
 
+		// a downloading piece that has passed its hash check counts as
+		// "had" for the filtered/have-filtered accounting (see how the
+		// invariant in check_invariant() classifies it). This matters when
+		// the hasher completes ahead of the last write completion, leaving
+		// the piece in m_downloads with passed_hash_check set but p.flushed()
+		// still false. Use have_piece() so the counter we increment here
+		// matches what the invariant computes.
+		bool const had = have_piece(index);
+
 		bool ret = false;
 		if (new_piece_priority == dont_download
 			&& p.piece_priority != piece_pos::filter_priority)
 		{
 			// the piece just got filtered
-			if (p.have())
+			if (had)
 			{
 				m_have_filtered_pad_bytes += pad_bytes_in_piece(index);
 				++m_num_have_filtered;
@@ -1801,8 +1800,14 @@ namespace libtorrent {
 			{
 				m_filtered_pad_bytes += pad_bytes_in_piece(index);
 				++m_num_filtered;
+			}
 
-				// update m_cursor
+			// the cursor is only advanced past a piece by piece_flushed(),
+			// so it may still point at this piece in the transient
+			// passed_hash_check state. Update it whenever p.flushed() is
+			// false.
+			if (!p.flushed())
+			{
 				if (m_cursor == prev(m_reverse_cursor) && m_cursor == index)
 				{
 					m_cursor = m_piece_map.end_index();
@@ -1812,7 +1817,7 @@ namespace libtorrent {
 				{
 					++m_cursor;
 					while (m_cursor < m_piece_map.end_index()
-						&& (m_piece_map[m_cursor].have()
+						&& (m_piece_map[m_cursor].flushed()
 						|| m_piece_map[m_cursor].filtered()))
 						++m_cursor;
 				}
@@ -1820,7 +1825,7 @@ namespace libtorrent {
 				{
 					--m_reverse_cursor;
 					while (m_reverse_cursor > piece_index_t(0)
-						&& (m_piece_map[prev(m_reverse_cursor)].have()
+						&& (m_piece_map[prev(m_reverse_cursor)].flushed()
 						|| m_piece_map[prev(m_reverse_cursor)].filtered()))
 						--m_reverse_cursor;
 				}
@@ -1831,7 +1836,7 @@ namespace libtorrent {
 			&& p.piece_priority == piece_pos::filter_priority)
 		{
 			// the piece just got unfiltered
-			if (p.have())
+			if (had)
 			{
 				TORRENT_ASSERT(m_have_filtered_pad_bytes >= pad_bytes_in_piece(index));
 				m_have_filtered_pad_bytes -= pad_bytes_in_piece(index);
@@ -1844,9 +1849,11 @@ namespace libtorrent {
 				m_filtered_pad_bytes -= pad_bytes_in_piece(index);
 				TORRENT_ASSERT(m_num_filtered > 0);
 				--m_num_filtered;
+			}
+
+			if (!p.flushed())
+			{
 				// update cursors
-				if (index < m_cursor) m_cursor = index;
-				if (index >= m_reverse_cursor) m_reverse_cursor = next(index);
 				if (m_reverse_cursor == m_cursor)
 				{
 					m_reverse_cursor = piece_index_t(0);
@@ -1955,7 +1962,7 @@ namespace {
 	// returned block picks.
 	picker_flags_t piece_picker::pick_pieces(typed_bitfield<piece_index_t> const& pieces
 		, std::vector<piece_block>& interesting_blocks, int num_blocks
-		, int prefer_contiguous_blocks, torrent_peer* peer
+		, int prefer_contiguous_blocks, aux::torrent_peer* peer
 		, picker_options_t options, std::vector<piece_index_t> const& suggested_pieces
 		, int num_peers
 		, counters& pc
@@ -1973,8 +1980,8 @@ namespace {
 		// 2048 corresponds to 32 MiB
 		// TODO: 2 make the 2048 limit configurable
 		const int num_partials = int(m_downloads[piece_pos::piece_downloading].size());
-		if (num_partials > num_peers * 3 / 2
-			|| num_partials * blocks_per_piece() > 2048)
+		if (!(options & ignore_partial_limit)
+			&& (num_partials > num_peers * 3 / 2 || num_partials * blocks_per_piece() > 2048))
 		{
 			// if we have too many partial pieces, prioritize completing
 			// them. In order for this to have an affect, also disable
@@ -2001,7 +2008,6 @@ namespace {
 		// this will be filled with blocks that we should not request
 		// unless we can't find num_blocks among the other ones.
 		std::vector<piece_block> backup_blocks;
-		std::vector<piece_block> backup_blocks2;
 		std::vector<piece_index_t> ignored_pieces;
 
 		// When prefer_contiguous_blocks is set (usually set when downloading from
@@ -2021,55 +2027,89 @@ namespace {
 			TORRENT_ALLOCA(ordered_partials, downloading_piece const*
 				, m_downloads[piece_pos::piece_downloading].size());
 			int num_ordered_partials = 0;
+			std::int64_t num_free_blocks = 0;
 
 			// now, copy over the pointers. We also apply a filter here to not
 			// include ineligible pieces in certain modes. For instance, a piece
 			// that the current peer doesn't have is not included.
-			for (auto& dp : m_downloads[piece_pos::piece_downloading])
+			for (auto const& dp : m_downloads[piece_pos::piece_downloading])
 			{
 				pc.inc_stats_counter(counters::piece_picker_partial_loops);
 
 				if (!is_piece_free(dp.index, pieces)) continue;
 
+				// locked pieces can't be picked from (add_blocks_downloading()
+				// rejects them), so don't waste heap/sort work on them
+				if (dp.locked)
+					continue;
+
 				TORRENT_ASSERT(m_piece_map[dp.index].download_queue()
 					== piece_pos::piece_downloading);
 
+				int const free_blocks =
+					blocks_in_piece(dp.index) - dp.finished - dp.writing - dp.requested;
+				TORRENT_ASSERT(free_blocks >= 0);
+
 				ordered_partials[num_ordered_partials++] = &dp;
+				num_free_blocks += free_blocks;
 			}
 
-			// now, sort the list.
-			if (options & rarest_first)
+			auto const partial_less = [this](downloading_piece const* lhs,
+										  downloading_piece const* rhs) {
+				return partial_compare_rarest_first(lhs, rhs);
+			};
+			auto const heap_compare = [this](downloading_piece const* lhs,
+										  downloading_piece const* rhs) {
+				// make_heap() puts the greatest element first; reverse the
+				// comparison to put the rarest partial at the front.
+				return partial_compare_rarest_first(rhs, lhs);
+			};
+			auto heap_end = ordered_partials.begin() + num_ordered_partials;
+			// Requests below 10% of the available blocks are a heuristic for
+			// visiting only a small fraction of the partials. For larger scans,
+			// restoring the heap after each extraction can cost more than
+			// sorting once. The crossover depends on the partials and their
+			// free-block distribution.
+			constexpr std::int64_t partial_heap_capacity_ratio = 10;
+			bool const rarest_first_partials = (options & rarest_first) && !(options & on_parole);
+			bool const use_heap = rarest_first_partials
+				&& std::int64_t(num_blocks) * partial_heap_capacity_ratio < num_free_blocks;
+
+			if (rarest_first_partials)
 			{
 				ret |= picker_log_alert::rarest_first_partials;
 
-				// TODO: this could probably be optimized by incrementally
-				// calling partial_sort to sort one more element in the list. Because
-				// chances are that we'll just need a single piece, and once we've
-				// picked from it we're done. Sorting the rest of the list in that
-				// case is a waste of time.
-				std::sort(ordered_partials.begin(), ordered_partials.begin() + num_ordered_partials
-					, std::bind(&piece_picker::partial_compare_rarest_first, this
-						, _1, _2));
+				if (use_heap)
+					std::make_heap(ordered_partials.begin(), heap_end, heap_compare);
+				else
+					std::sort(ordered_partials.begin(), heap_end, partial_less);
 			}
 
 			for (int i = 0; i < num_ordered_partials; ++i)
 			{
+				if (use_heap && i > 0)
+				{
+					std::pop_heap(ordered_partials.begin(), heap_end, heap_compare);
+					--heap_end;
+				}
+				auto const* partial = use_heap ? ordered_partials.front() : ordered_partials[i];
+
 				ret |= picker_log_alert::prioritize_partials;
 
-				num_blocks = add_blocks_downloading(*ordered_partials[i], pieces
-					, interesting_blocks, backup_blocks, backup_blocks2
-					, num_blocks, prefer_contiguous_blocks, peer, options);
+				num_blocks = add_blocks_downloading(*partial,
+					pieces,
+					interesting_blocks,
+					backup_blocks,
+					num_blocks,
+					prefer_contiguous_blocks,
+					peer,
+					options);
 				if (num_blocks <= 0) return ret;
-				if (int(backup_blocks.size()) >= num_blocks
-					&& int(backup_blocks2.size()) >= num_blocks)
+				if (int(backup_blocks.size()) >= num_blocks)
 					break;
 			}
 
 			num_blocks = append_blocks(interesting_blocks, backup_blocks
-				, num_blocks);
-			if (num_blocks <= 0) return ret;
-
-			num_blocks = append_blocks(interesting_blocks, backup_blocks2
 				, num_blocks);
 			if (num_blocks <= 0) return ret;
 		}
@@ -2084,8 +2124,8 @@ namespace {
 				ret |= picker_log_alert::suggested_pieces;
 
 				num_blocks = add_blocks(i, pieces
-					, interesting_blocks, backup_blocks
-					, backup_blocks2, num_blocks
+					, interesting_blocks
+					, backup_blocks, num_blocks
 					, prefer_contiguous_blocks, peer, ignored_pieces
 					, options);
 				// we want to ignore this piece from now on, since we've already
@@ -2108,8 +2148,8 @@ namespace {
 				ret |= picker_log_alert::prio_sequential_pieces;
 
 				num_blocks = add_blocks(*i, pieces
-					, interesting_blocks, backup_blocks
-					, backup_blocks2, num_blocks
+					, interesting_blocks
+					, backup_blocks, num_blocks
 					, prefer_contiguous_blocks, peer, ignored_pieces
 					, options);
 				if (num_blocks <= 0) return ret;
@@ -2126,8 +2166,8 @@ namespace {
 					ret |= picker_log_alert::reverse_sequential;
 
 					num_blocks = add_blocks(i, pieces
-						, interesting_blocks, backup_blocks
-						, backup_blocks2, num_blocks
+						, interesting_blocks
+						, backup_blocks, num_blocks
 						, prefer_contiguous_blocks, peer, ignored_pieces
 						, options);
 					if (num_blocks <= 0) return ret;
@@ -2144,15 +2184,15 @@ namespace {
 					ret |= picker_log_alert::sequential_pieces;
 
 					num_blocks = add_blocks(i, pieces
-						, interesting_blocks, backup_blocks
-						, backup_blocks2, num_blocks
+						, interesting_blocks
+						, backup_blocks, num_blocks
 						, prefer_contiguous_blocks, peer, ignored_pieces
 						, options);
 					if (num_blocks <= 0) return ret;
 				}
 			}
 		}
-		else if (options & rarest_first)
+		if (options & rarest_first || options & sequential)
 		{
 			if (m_dirty) update_pieces();
 			TORRENT_ASSERT(!m_dirty);
@@ -2172,12 +2212,15 @@ namespace {
 						pc.inc_stats_counter(counters::piece_picker_reverse_rare_loops);
 
 						if (!is_piece_free(m_pieces[p], pieces)) continue;
+						// cursors are not mutated during picking; make sure we don't pick pieces within the
+						// sequential range if in sequential download mode so that we don't pick duplicate pieces
+						if ((options & sequential) && m_pieces[p] >= m_cursor && m_pieces[p] < m_reverse_cursor) continue;
 
 						ret |= picker_log_alert::reverse_rarest_first;
 
 						num_blocks = add_blocks(m_pieces[p], pieces
-							, interesting_blocks, backup_blocks
-							, backup_blocks2, num_blocks
+							, interesting_blocks
+							, backup_blocks, num_blocks
 							, prefer_contiguous_blocks, peer, ignored_pieces
 							, options);
 						if (num_blocks <= 0) return ret;
@@ -2198,14 +2241,15 @@ namespace {
 						bool have_all = true;
 						for (piece_index_t const p : extent_for(e))
 						{
-							if (!m_piece_map[p].have()) have_all = false;
+							if (!m_piece_map[p].flushed()) have_all = false;
 							if (!is_piece_free(p, pieces)) continue;
+							if ((options & sequential) && p >= m_cursor && p < m_reverse_cursor) continue;
 
 							ret |= picker_log_alert::extent_affinity;
 
 							num_blocks = add_blocks(p, pieces
-								, interesting_blocks, backup_blocks
-								, backup_blocks2, num_blocks
+								, interesting_blocks
+								, backup_blocks, num_blocks
 								, prefer_contiguous_blocks, peer, ignored_pieces
 								, options);
 							if (num_blocks <= 0)
@@ -2226,12 +2270,13 @@ namespace {
 					pc.inc_stats_counter(counters::piece_picker_rare_loops);
 
 					if (!is_piece_free(i, pieces)) continue;
+					if ((options & sequential) && i >= m_cursor && i < m_reverse_cursor) continue;
 
 					ret |= picker_log_alert::rarest_first;
 
 					num_blocks = add_blocks(i, pieces
-						, interesting_blocks, backup_blocks
-						, backup_blocks2, num_blocks
+						, interesting_blocks
+						, backup_blocks, num_blocks
 						, prefer_contiguous_blocks, peer, ignored_pieces
 						, options);
 					if (num_blocks <= 0) return ret;
@@ -2301,8 +2346,8 @@ namespace {
 					ret |= picker_log_alert::random_pieces;
 
 					num_blocks = add_blocks(piece, pieces
-						, interesting_blocks, backup_blocks
-						, backup_blocks2, num_blocks
+						, interesting_blocks
+						, backup_blocks, num_blocks
 						, prefer_contiguous_blocks, peer, ignored_pieces
 						, options);
 					++piece;
@@ -2320,15 +2365,10 @@ get_out:
 #if TORRENT_USE_INVARIANT_CHECKS
 		verify_pick(interesting_blocks, pieces);
 		verify_pick(backup_blocks, pieces);
-		verify_pick(backup_blocks2, pieces);
 #endif
 
 		ret |= picker_log_alert::backup1;
 		num_blocks = append_blocks(interesting_blocks, backup_blocks, num_blocks);
-		if (num_blocks <= 0) return ret;
-
-		ret |= picker_log_alert::backup2;
-		num_blocks = append_blocks(interesting_blocks, backup_blocks2, num_blocks);
 		if (num_blocks <= 0) return ret;
 
 		// ===== THIS IS FOR END-GAME MODE =====
@@ -2373,7 +2413,7 @@ get_out:
 			// if we already have the piece, obviously we should not have
 			// since this is a partial piece in the piece_downloading state, we
 			// should not already have it
-			TORRENT_ASSERT(!m_piece_map[dp.index].have());
+			TORRENT_ASSERT(!m_piece_map[dp.index].flushed());
 
 			// if it was filtered, it would be in the prio_zero queue
 			TORRENT_ASSERT(!m_piece_map[dp.index].filtered());
@@ -2515,7 +2555,7 @@ get_out:
 		TORRENT_ASSERT(index >= piece_index_t(0));
 
 		piece_pos const& p = m_piece_map[index];
-		return p.have();
+		return p.flushed();
 	}
 
 	int piece_picker::blocks_in_piece(piece_index_t const index) const
@@ -2528,11 +2568,16 @@ get_out:
 			return blocks_per_piece();
 	}
 
+	int piece_picker::payload_blocks_in_piece(piece_index_t const index) const
+	{
+		return blocks_in_piece(index) - pad_bytes_in_piece(index) / block_size();
+	}
+
 	bool piece_picker::is_piece_free(piece_index_t const piece
 		, typed_bitfield<piece_index_t> const& bitmask) const
 	{
 		return bitmask[piece]
-			&& !m_piece_map[piece].have()
+			&& !m_piece_map[piece].flushed()
 			&& !m_piece_map[piece].filtered();
 	}
 
@@ -2540,7 +2585,7 @@ get_out:
 		, typed_bitfield<piece_index_t> const& bitmask) const
 	{
 		return bitmask[piece]
-			&& !m_piece_map[piece].have()
+			&& !m_piece_map[piece].flushed()
 			// TODO: when expanding pieces for cache stripe reasons,
 			// the !downloading condition doesn't make much sense
 			&& !m_piece_map[piece].downloading()
@@ -2552,17 +2597,23 @@ get_out:
 	{
 		for (auto const& b : m_block_info)
 		{
-			TORRENT_ASSERT(b.peer == nullptr || static_cast<torrent_peer*>(b.peer)->in_use);
+			TORRENT_ASSERT(b.peer == nullptr || static_cast<aux::torrent_peer*>(b.peer)->in_use);
 		}
 	}
 #endif
 
-	void piece_picker::clear_peer(torrent_peer* peer)
+	void piece_picker::clear_peer(aux::torrent_peer* peer)
 	{
 		for (auto& b : m_block_info)
 		{
 			if (b.peer == peer) b.peer = nullptr;
 		}
+	}
+
+	void piece_picker::clear_all_peers()
+	{
+		for (auto& b : m_block_info)
+			b.peer = nullptr;
 	}
 
 	// the first bool is true if this is the only peer that has requested and downloaded
@@ -2573,7 +2624,7 @@ get_out:
 	// the first-fit range, which would be better
 	std::tuple<bool, bool, int, int> piece_picker::requested_from(
 		piece_picker::downloading_piece const& p
-		, int const num_blocks_in_piece, torrent_peer* peer) const
+		, int const num_blocks_in_piece, aux::torrent_peer* peer) const
 	{
 		bool exclusive = true;
 		bool exclusive_active = true;
@@ -2620,9 +2671,8 @@ get_out:
 		, typed_bitfield<piece_index_t> const& pieces
 		, std::vector<piece_block>& interesting_blocks
 		, std::vector<piece_block>& backup_blocks
-		, std::vector<piece_block>& backup_blocks2
 		, int num_blocks, int prefer_contiguous_blocks
-		, torrent_peer* peer, std::vector<piece_index_t>& ignore
+		, aux::torrent_peer* peer, std::vector<piece_index_t>& ignore
 		, picker_options_t const options) const
 	{
 		TORRENT_ASSERT(is_piece_free(piece, pieces));
@@ -2646,12 +2696,12 @@ get_out:
 			TORRENT_ASSERT(i != m_downloads[state].end());
 
 			return add_blocks_downloading(*i, pieces
-				, interesting_blocks, backup_blocks, backup_blocks2
+				, interesting_blocks, backup_blocks
 				, num_blocks, prefer_contiguous_blocks, peer, options);
 		}
 
 		// pick a new piece
-		int payload_blocks = blocks_in_piece(piece) - pad_bytes_in_piece(piece) / block_size();
+		int payload_blocks = payload_blocks_in_piece(piece);
 
 		if (prefer_contiguous_blocks == 0)
 		{
@@ -2681,7 +2731,7 @@ get_out:
 				ignore.push_back(k);
 
 				TORRENT_ASSERT(m_piece_map[k].priority(this) > 0);
-				payload_blocks = blocks_in_piece(k) - pad_bytes_in_piece(k) / block_size();
+				payload_blocks = payload_blocks_in_piece(k);
 				TORRENT_ASSERT(is_piece_free(k, pieces));
 				for (int j = 0; j < payload_blocks; ++j)
 				{
@@ -2704,9 +2754,8 @@ get_out:
 		, typed_bitfield<piece_index_t> const& pieces
 		, std::vector<piece_block>& interesting_blocks
 		, std::vector<piece_block>& backup_blocks
-		, std::vector<piece_block>& backup_blocks2
 		, int num_blocks, int prefer_contiguous_blocks
-		, torrent_peer* peer, picker_options_t const options) const
+		, aux::torrent_peer* peer, picker_options_t const options) const
 	{
 		if (!pieces[dp.index]) return num_blocks;
 		TORRENT_ASSERT(!m_piece_map[dp.index].filtered());
@@ -2748,7 +2797,7 @@ get_out:
 			&& !exclusive_active
 			&& !(options & on_parole))
 		{
-			if (int(backup_blocks2.size()) >= num_blocks)
+			if (int(backup_blocks.size()) >= num_blocks)
 				return num_blocks;
 
 			for (int j = 0; j < num_blocks_in_piece; ++j)
@@ -2758,7 +2807,7 @@ get_out:
 				block_info const& info = binfo[block_idx];
 				TORRENT_ASSERT(info.piece_index == dp.index);
 				if (info.state != block_info::state_none) continue;
-				backup_blocks2.emplace_back(dp.index, block_idx);
+				backup_blocks.emplace_back(dp.index, block_idx);
 			}
 			return num_blocks;
 		}
@@ -2788,11 +2837,6 @@ get_out:
 		if (num_blocks <= 0) return 0;
 		if (options & on_parole) return num_blocks;
 
-		if (int(backup_blocks.size()) >= num_blocks) return num_blocks;
-
-#if TORRENT_USE_INVARIANT_CHECKS
-		verify_pick(backup_blocks, pieces);
-#endif
 		return num_blocks;
 	}
 
@@ -2805,7 +2849,7 @@ get_out:
 		// round to even pieces and expand in order to get the number of
 		// contiguous pieces we want
 		int const blocks = blocks_per_piece();
-		int const whole_pieces = (contiguous_blocks + blocks - 1) / blocks;
+		int const whole_pieces = aux::ceil_div(contiguous_blocks, blocks);
 
 		piece_index_t start = piece;
 		piece_index_t lower_limit;
@@ -2843,7 +2887,7 @@ get_out:
 	bool piece_picker::is_piece_finished(piece_index_t const index) const
 	{
 		piece_pos const& p = m_piece_map[index];
-		if (p.index == piece_pos::we_have_index) return true;
+		if (p.index == piece_pos::flushed_index) return true;
 
 		auto const state = p.download_queue();
 		if (state == piece_pos::piece_open)
@@ -2884,13 +2928,14 @@ get_out:
 		return i->hashing > 0;
 	}
 
+	// returns true if the piece has passed the hash check
 	bool piece_picker::have_piece(piece_index_t const index) const
 	{
 		TORRENT_ASSERT(index < m_piece_map.end_index());
 		TORRENT_ASSERT(index >= piece_index_t(0));
 
 		piece_pos const& p = m_piece_map[index];
-		if (p.have()) return true;
+		if (p.flushed()) return true;
 
 		auto const state = p.download_queue();
 		if (state == piece_pos::piece_open)
@@ -3038,7 +3083,7 @@ get_out:
 		TORRENT_ASSERT(block.piece_index < m_piece_map.end_index());
 
 		piece_pos const& p = m_piece_map[block.piece_index];
-		if (p.index == piece_pos::we_have_index) return true;
+		if (p.index == piece_pos::flushed_index) return true;
 		auto const state = p.download_queue();
 		if (state == piece_pos::piece_open) return false;
 		auto const i = find_dl_piece(state, block.piece_index);
@@ -3057,7 +3102,7 @@ get_out:
 		TORRENT_ASSERT(block.piece_index < m_piece_map.end_index());
 
 		piece_pos const& p = m_piece_map[block.piece_index];
-		if (p.index == piece_pos::we_have_index) return true;
+		if (p.index == piece_pos::flushed_index) return true;
 		auto const state = p.download_queue();
 		if (state == piece_pos::piece_open) return false;
 		auto const i = find_dl_piece(state, block.piece_index);
@@ -3105,7 +3150,7 @@ get_out:
 		{
 			if (piece == p) continue;
 
-			if (!m_piece_map[piece].have()) have_all = false;
+			if (!m_piece_map[piece].flushed()) have_all = false;
 
 			// if at least one piece in this extent has a different priority than
 			// the one we just started downloading, don't create an affinity for
@@ -3132,7 +3177,7 @@ get_out:
 	// options may be 0 or piece_picker::reverse
 	// returns false if the block could not be marked as downloading
 	bool piece_picker::mark_as_downloading(piece_block const block
-		, torrent_peer* peer, picker_options_t const options)
+		, aux::torrent_peer* peer, picker_options_t const options)
 	{
 #ifdef TORRENT_PICKER_LOG
 		std::cerr << "[" << this << "] " << "mark_as_downloading( {"
@@ -3144,7 +3189,7 @@ get_out:
 		TORRENT_ASSERT(block.piece_index != piece_block::invalid.piece_index);
 		TORRENT_ASSERT(block.piece_index < m_piece_map.end_index());
 		TORRENT_ASSERT(block.block_index < blocks_in_piece(block.piece_index));
-		TORRENT_ASSERT(!m_piece_map[block.piece_index].have());
+		TORRENT_ASSERT(!m_piece_map[block.piece_index].flushed());
 
 		piece_pos& p = m_piece_map[block.piece_index];
 		if (p.download_queue() == piece_pos::piece_open)
@@ -3286,7 +3331,7 @@ get_out:
 		return m_piece_map[piece].peer_count + m_seeds;
 	}
 
-	bool piece_picker::mark_as_writing(piece_block const block, torrent_peer* peer)
+	bool piece_picker::mark_as_writing(piece_block const block, aux::torrent_peer* peer)
 	{
 #ifdef TORRENT_EXPENSIVE_INVARIANT_CHECKS
 		INVARIANT_CHECK;
@@ -3296,7 +3341,7 @@ get_out:
 		std::cerr << "[" << this << "] " << "mark_as_writing( {" << block.piece_index << ", " << block.block_index << "} )" << std::endl;
 #endif
 
-		TORRENT_ASSERT(peer == nullptr || static_cast<torrent_peer*>(peer)->in_use);
+		TORRENT_ASSERT(peer == nullptr || static_cast<aux::torrent_peer*>(peer)->in_use);
 
 		TORRENT_ASSERT(block.block_index != piece_block::invalid.block_index);
 		TORRENT_ASSERT(block.piece_index != piece_block::invalid.piece_index);
@@ -3501,27 +3546,21 @@ get_out:
 		}
 
 		// prevent this hash job from actually completing
-		// this piece, by setting the failure state.
-		// the piece is unlocked in the call to restore_piece()
+		// this piece, by setting the failure state. Do not erase the
+		// downloading_piece entry here even if no blocks are left
+		// outstanding (finished + writing + requested + hashing == 0):
+		// the piece must stay locked, and tracked, until the disk thread
+		// has actually finished discarding the failed state and
+		// restore_piece() is called. Erasing it here would make the piece
+		// pickable again before that has happened, racing a fresh
+		// download of the same piece against the still-outstanding
+		// disk-side cleanup.
 		i->locked = true;
 
-		i = update_piece_state(i);
-
-		if (i->finished + i->writing + i->requested + i->hashing == 0)
-		{
-			piece_pos& p = m_piece_map[block.piece_index];
-			int const prev_priority = p.priority(this);
-			erase_download_piece(i);
-			int const new_priority = p.priority(this);
-
-			if (m_dirty) return;
-			if (new_priority == prev_priority) return;
-			if (prev_priority == -1) add(block.piece_index);
-			else update(prev_priority, p.index);
-		}
+		update_piece_state(i);
 	}
 
-	void piece_picker::mark_as_canceled(piece_block const block, torrent_peer* peer)
+	void piece_picker::mark_as_canceled(piece_block const block, aux::torrent_peer* peer)
 	{
 #ifdef TORRENT_PICKER_LOG
 		std::cerr << "[" << this << "] " << "mark_as_cancelled( {"
@@ -3578,7 +3617,7 @@ get_out:
 #endif
 	}
 
-	void piece_picker::mark_as_finished(piece_block const block, torrent_peer* peer)
+	void piece_picker::mark_as_finished(piece_block const block, aux::torrent_peer* peer)
 	{
 #if TORRENT_USE_INVARIANT_CHECKS
 		check_piece_state();
@@ -3589,7 +3628,7 @@ get_out:
 			<< block.piece_index << ", " << block.block_index << "} )" << std::endl;
 #endif
 
-		TORRENT_ASSERT(peer == nullptr || static_cast<torrent_peer*>(peer)->in_use);
+		TORRENT_ASSERT(peer == nullptr || static_cast<aux::torrent_peer*>(peer)->in_use);
 		TORRENT_ASSERT(block.block_index >= 0);
 
 		piece_pos& p = m_piece_map[block.piece_index];
@@ -3690,7 +3729,16 @@ get_out:
 		m_pads_in_piece[piece] = bytes;
 
 		piece_pos& p = m_piece_map[piece];
-		if (p.have())
+		// the "had" notion used for the pad-byte and filtered counters is
+		// have_piece() (i.e. p.flushed() OR a downloading piece that has passed
+		// the hash check). check_invariant() classifies pieces this way, and
+		// account_have()/account_lost()/set_piece_priority() update the
+		// counters using this same notion, so set_pad_bytes() must agree.
+		// In practice this is called during torrent initialisation, before
+		// any piece can be in the transient passed-hash-check state, but we
+		// keep the test consistent here so the convention is uniform.
+		bool const had = have_piece(piece);
+		if (had)
 		{
 			m_have_pad_bytes += bytes;
 			if (p.filtered())
@@ -3732,14 +3780,14 @@ get_out:
 	int piece_picker::blocks_per_piece() const
 	{
 		int const blk_size = block_size();
-		int ret = (m_piece_size + blk_size - 1) / blk_size;
+		int const ret = aux::ceil_div(m_piece_size, blk_size);
 		TORRENT_ASSERT(ret > 0);
 		return ret;
 	}
 
-	std::vector<torrent_peer*> piece_picker::get_downloaders(piece_index_t const index) const
+	std::vector<aux::torrent_peer*> piece_picker::get_downloaders(piece_index_t const index) const
 	{
-		std::vector<torrent_peer*> d;
+		std::vector<aux::torrent_peer*> d;
 		auto const state = m_piece_map[index].download_queue();
 		int const num_blocks = blocks_in_piece(index);
 		d.reserve(aux::numeric_cast<std::size_t>(num_blocks));
@@ -3762,7 +3810,7 @@ get_out:
 		return d;
 	}
 
-	torrent_peer* piece_picker::get_downloader(piece_block const block) const
+	aux::torrent_peer* piece_picker::get_downloader(piece_block const block) const
 	{
 		auto const state = m_piece_map[block.piece_index].download_queue();
 		if (state == piece_pos::piece_open) return nullptr;
@@ -3775,14 +3823,14 @@ get_out:
 		if (binfo[block.block_index].state == block_info::state_none)
 			return nullptr;
 
-		torrent_peer* peer = binfo[block.block_index].peer;
-		TORRENT_ASSERT(peer == nullptr || static_cast<torrent_peer*>(peer)->in_use);
+		aux::torrent_peer* peer = binfo[block.block_index].peer;
+		TORRENT_ASSERT(peer == nullptr || static_cast<aux::torrent_peer*>(peer)->in_use);
 		return peer;
 	}
 
 	// this is called when a request is rejected or when
 	// a peer disconnects. The piece might be in any state
-	void piece_picker::abort_download(piece_block const block, torrent_peer* peer)
+	void piece_picker::abort_download(piece_block const block, aux::torrent_peer* peer)
 	{
 #ifdef TORRENT_EXPENSIVE_INVARIANT_CHECKS
 		INVARIANT_CHECK;
@@ -3905,7 +3953,7 @@ get_out:
 	{
 		++m_num_have;
 		piece_pos& p = m_piece_map[index];
-		TORRENT_ASSERT(!p.have());
+		TORRENT_ASSERT(!p.flushed());
 		int const pad_bytes = pad_bytes_in_piece(index);
 		if (p.filtered())
 		{

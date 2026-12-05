@@ -14,7 +14,7 @@ see LICENSE file.
 #define TORRENT_UTP_STREAM_HPP_INCLUDED
 
 #include "libtorrent/aux_/udp_socket.hpp"
-#include "libtorrent/io.hpp"
+#include "libtorrent/aux_/io_bytes.hpp"
 #include "libtorrent/aux_/packet_buffer.hpp"
 #include "libtorrent/error_code.hpp"
 #include "libtorrent/time.hpp"
@@ -23,7 +23,6 @@ see LICENSE file.
 #include "libtorrent/aux_/sliding_average.hpp"
 #include "libtorrent/address.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
-#include "libtorrent/aux_/storage_utils.hpp" // for iovec_t
 
 #include <functional>
 
@@ -33,8 +32,9 @@ see LICENSE file.
 #include "libtorrent/aux_/disable_warnings_pop.hpp"
 #endif
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
+
+	using iovec_t = span<char>;
 
 #ifndef TORRENT_UTP_LOG_ENABLE
 	#define TORRENT_UTP_LOG 0
@@ -385,21 +385,18 @@ struct TORRENT_EXTRA_EXPORT utp_stream
 			return 0;
 		}
 
-#if TORRENT_USE_ASSERTS
 		size_t buf_size = 0;
-#endif
 
 		for (auto i = buffer_sequence_begin(buffers)
 			, end(buffer_sequence_end(buffers)); i != end; ++i)
 		{
+			if (i->size() == 0) continue;
 			add_write_buffer(i->data(), int(i->size()));
-#if TORRENT_USE_ASSERTS
 			buf_size += i->size();
-#endif
 		}
 		std::size_t ret = write_some(true);
 		TORRENT_ASSERT(ret <= buf_size);
-		if(ret == 0)
+		if (ret == 0 && buf_size > 0)
 		{
 			ec = boost::asio::error::would_block;
 			return 0;
@@ -731,6 +728,10 @@ private:
 	packet_ptr acquire_packet(int const allocate);
 	void release_packet(packet_ptr p);
 
+	// insert the given packet at `m_seq_nr` in `m_outbuf`
+	// and release any packet that was there already
+	void insert_packet(packet_ptr p);
+
 	void set_state(state_t s);
 	state_t state() const { return static_cast<state_t>(m_state); }
 
@@ -1032,9 +1033,11 @@ private:
 	// packet for this connection with a correct ack_nr, confirming that the
 	// other end is not spoofing its source IP
 	bool m_confirmed:1;
+
+	// packets that need to be resent. Points to packets in m_outbuf
+	std::vector<packet*> m_needs_resend;
 };
 
-}
 }
 
 #endif

@@ -19,9 +19,11 @@ see LICENSE file.
 #include "libtorrent/announce_entry.hpp"
 #include "libtorrent/hex.hpp" // to_hex, from_hex
 #include "libtorrent/aux_/socket_io.hpp" // for print_endpoint
+#include "libtorrent/aux_/parse_url.hpp" // for is_valid_tracker_url
 
 namespace libtorrent {
 
+#if TORRENT_ABI_VERSION < 4
 	std::string make_magnet_uri(torrent_handle const& handle)
 	{
 		if (!handle.is_valid()) return "";
@@ -68,17 +70,15 @@ namespace libtorrent {
 		add_torrent_params atp;
 		atp.info_hashes = info.info_hashes();
 		atp.name = info.name();
-		atp.trackers.reserve(info.trackers().size());
-		for (auto const& tr : info.trackers())
+		atp.trackers.reserve(info.internal_trackers().size());
+		for (auto const& tr : info.internal_trackers())
 			atp.trackers.emplace_back(tr.url);
-		for (auto const& s : info.web_seeds())
-		{
-			if (s.type != web_seed_entry::url_seed) continue;
+		for (auto const& s : info.internal_web_seeds())
 			atp.url_seeds.emplace_back(s.url);
-		}
 
 		return make_magnet_uri(atp);
 	}
+#endif
 
 	std::string make_magnet_uri(add_torrent_params const& atp)
 	{
@@ -157,13 +157,13 @@ namespace libtorrent {
 			ret += "&dht=";
 			ret += escape_string(node.first);
 			ret += ':';
-			ret += to_string(node.second).data();
+			ret += aux::to_string(node.second).data();
 		}
 
 		for (auto const& p : atp.peers)
 		{
 			ret += "&x.pe=";
-			ret += print_endpoint(p);
+			ret += aux::print_endpoint(p);
 		}
 
 		// only include the "&so=" argument if there's at least one file
@@ -187,13 +187,13 @@ namespace libtorrent {
 					if (need_comma) ret += ',';
 					if (range_start == idx - 1)
 					{
-						ret += to_string(range_start).data();
+						ret += aux::to_string(range_start).data();
 					}
 					else
 					{
-						ret += to_string(range_start).data();
+						ret += aux::to_string(range_start).data();
 						ret += '-';
-						ret += to_string(idx - 1).data();
+						ret += aux::to_string(idx - 1).data();
 					}
 					need_comma = true;
 					range_start = -1;
@@ -206,13 +206,13 @@ namespace libtorrent {
 				if (need_comma) ret += ',';
 				if (range_start == idx - 1)
 				{
-					ret += to_string(range_start).data();
+					ret += aux::to_string(range_start).data();
 				}
 				else
 				{
-					ret += to_string(range_start).data();
+					ret += aux::to_string(range_start).data();
 					ret += '-';
-					ret += to_string(idx - 1).data();
+					ret += aux::to_string(idx - 1).data();
 				}
 			}
 		}
@@ -294,26 +294,24 @@ namespace libtorrent {
 		while (!sv.empty())
 		{
 			string_view name;
-			std::tie(name, sv) = split_string(sv, '=');
+			std::tie(name, sv) = aux::split_string(sv, '=');
 			string_view value;
-			std::tie(value, sv) = split_string(sv, '&');
+			std::tie(value, sv) = aux::split_string(sv, '&');
 
 			// parameter names are allowed to have a .<number>-suffix.
 			// the number has no meaning, just strip it
 			// if the characters after the period are not digits, don't strip
 			// anything
-			string_view number;
-			string_view stripped_name;
-			std::tie(stripped_name, number) = split_string(name, '.');
-			if (std::all_of(number.begin(), number.end(), [](char const c) { return is_digit(c); } ))
+			auto const [stripped_name, number] = aux::split_string(name, '.');
+			if (std::all_of(number.begin(), number.end(), [](char const c) { return aux::is_digit(c); } ))
 				name = stripped_name;
 
-			if (string_equal_no_case(name, "dn"_sv)) // display name
+			if (aux::string_equal_no_case(name, "dn"_sv)) // display name
 			{
 				error_code e;
 				display_name = unescape_string(value, e);
 			}
-			else if (string_equal_no_case(name, "tr"_sv)) // tracker
+			else if (aux::string_equal_no_case(name, "tr"_sv)) // tracker
 			{
 				// since we're about to assign tiers to the trackers, make sure the two
 				// vectors are aligned
@@ -321,10 +319,10 @@ namespace libtorrent {
 					p.tracker_tiers.resize(p.trackers.size(), 0);
 				error_code e;
 				std::string tracker = unescape_string(value, e);
-				if (!e && !tracker.empty())
+				if (!e && lt::aux::is_valid_tracker_url(tracker))
 				{
 #if TORRENT_USE_I2P
-					if (!(p.flags & torrent_flags::i2p_torrent) && is_i2p_url(tracker))
+					if (!(p.flags & torrent_flags::i2p_torrent) && aux::is_i2p_url(tracker))
 						p.flags |= torrent_flags::i2p_torrent;
 #endif
 
@@ -332,13 +330,13 @@ namespace libtorrent {
 					p.tracker_tiers.push_back(tier++);
 				}
 			}
-			else if (string_equal_no_case(name, "ws"_sv)) // web seed
+			else if (aux::string_equal_no_case(name, "ws"_sv)) // web seed
 			{
 				error_code e;
 				std::string webseed = unescape_string(value, e);
 				if (!e) p.url_seeds.push_back(std::move(webseed));
 			}
-			else if (string_equal_no_case(name, "xt"_sv))
+			else if (aux::string_equal_no_case(name, "xt"_sv))
 			{
 				std::string unescaped_btih;
 				if (value.find('%') != string_view::npos)
@@ -353,7 +351,14 @@ namespace libtorrent {
 					value = value.substr(9);
 
 					sha1_hash info_hash;
-					if (value.size() == 40) aux::from_hex(value, info_hash.data());
+					if (value.size() == 40)
+					{
+						if (!aux::from_hex(value, info_hash.data()))
+						{
+							ec = errors::invalid_info_hash;
+							return;
+						}
+					}
 					else if (value.size() == 32)
 					{
 						std::string const ih = base32decode(value);
@@ -390,15 +395,19 @@ namespace libtorrent {
 						ec = errors::invalid_info_hash;
 						return;
 					}
-					aux::from_hex(value, p.info_hashes.v2.data());
+					if (!aux::from_hex(value, p.info_hashes.v2.data()))
+					{
+						ec = errors::invalid_info_hash;
+						return;
+					}
 					has_ih[1] = true;
 				}
 			}
-			else if (string_equal_no_case(name, "so"_sv)) // select-only (files)
+			else if (aux::string_equal_no_case(name, "so"_sv)) // select-only (files)
 			{
 				// accept only digits, '-' and ','
 				if (std::any_of(value.begin(), value.end(), [](char c)
-					{ return !is_digit(c) && c != '-' && c != ','; }))
+					{ return !aux::is_digit(c) && c != '-' && c != ','; }))
 					continue;
 
 				// make sure all file priorities are set to 0, except the ones
@@ -408,7 +417,7 @@ namespace libtorrent {
 				do
 				{
 					string_view token;
-					std::tie(token, value) = split_string(value, ',');
+					std::tie(token, value) = aux::split_string(value, ',');
 
 					if (token.empty()) continue;
 
@@ -424,21 +433,24 @@ namespace libtorrent {
 						if (divider == token.size() - 1) // no end index
 							continue;
 
-						idx1 = std::atoi(token.substr(0, divider).to_string().c_str());
-						if (idx1 < 0 || idx1 > max_index) // invalid index
+						auto const first = aux::parse_decimal(token.substr(0, divider));
+						if (!first || *first < 0 || *first > max_index) // invalid index
 							continue;
-						idx2 = std::atoi(token.substr(divider + 1).to_string().c_str());
-						if (idx2 < 0 || idx2 > max_index) // invalid index
+						auto const last = aux::parse_decimal(token.substr(divider + 1));
+						if (!last || *last < 0 || *last > max_index) // invalid index
 							continue;
+						idx1 = *first;
+						idx2 = *last;
 
 						if (idx1 > idx2) // wrong range limits
 							continue;
 					}
 					else // it's an index
 					{
-						idx1 = std::atoi(token.to_string().c_str());
-						if (idx1 < 0 || idx1 > max_index) // invalid index
+						auto const idx = aux::parse_decimal(token);
+						if (!idx || *idx < 0 || *idx > max_index) // invalid index
 							continue;
+						idx1 = *idx;
 						idx2 = idx1;
 					}
 
@@ -450,21 +462,21 @@ namespace libtorrent {
 
 				} while (!value.empty());
 			}
-			else if (string_equal_no_case(name, "x.pe"_sv))
+			else if (aux::string_equal_no_case(name, "x.pe"_sv))
 			{
 				error_code e;
-				tcp::endpoint endp = parse_endpoint(value, e);
+				tcp::endpoint endp = aux::parse_endpoint(value, e);
 				if (!e) p.peers.push_back(std::move(endp));
 			}
 #ifndef TORRENT_DISABLE_DHT
-			else if (string_equal_no_case(name, "dht"_sv))
+			else if (aux::string_equal_no_case(name, "dht"_sv))
 			{
 				auto const divider = value.find_last_of(':');
 				if (divider != std::string::npos)
 				{
-					int const port = std::atoi(value.substr(divider + 1).to_string().c_str());
-					if (port > 0 && port < int(std::numeric_limits<std::uint16_t>::max()))
-						p.dht_nodes.emplace_back(value.substr(0, divider).to_string(), port);
+					auto const port = aux::parse_decimal(value.substr(divider + 1));
+					if (port && *port > 0 && *port < int(std::numeric_limits<std::uint16_t>::max()))
+						p.dht_nodes.emplace_back(value.substr(0, divider), *port);
 				}
 			}
 #endif

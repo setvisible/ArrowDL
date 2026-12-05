@@ -19,8 +19,7 @@ see LICENSE file.
 #include <memory> // for shared_ptr
 #endif
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
 
 	alert_manager::alert_manager(int const queue_limit, alert_category_t const alert_mask)
 		: m_alert_mask(alert_mask)
@@ -29,24 +28,20 @@ namespace aux {
 
 	alert_manager::~alert_manager() = default;
 
-	alert* alert_manager::wait_for_alert(time_duration max_wait)
+	bool alert_manager::wait_for_alert(time_duration max_wait)
 	{
 		std::unique_lock<std::recursive_mutex> lock(m_mutex);
 
-		if (!m_alerts[m_generation].empty())
-			return m_alerts[m_generation].front();
+		if (!m_alerts[m_generation & 1].empty()) return true;
 
 		// this call can be interrupted prematurely by other signals
 		m_condition.wait_for(lock, max_wait);
-		if (!m_alerts[m_generation].empty())
-			return m_alerts[m_generation].front();
-
-		return nullptr;
+		return !m_alerts[m_generation & 1].empty();
 	}
 
 	void alert_manager::maybe_notify(alert* a)
 	{
-		if (m_alerts[m_generation].size() == 1)
+		if (m_alerts[m_generation & 1].size() == 1)
 		{
 			// we just posted to an empty queue. If anyone is waiting for
 			// alerts, we need to notify them. Also (potentially) call the
@@ -71,7 +66,7 @@ namespace aux {
 	{
 		std::unique_lock<std::recursive_mutex> lock(m_mutex);
 		m_notify = fun;
-		if (!m_alerts[m_generation].empty())
+		if (!m_alerts[m_generation & 1].empty())
 		{
 			if (m_notify) m_notify();
 		}
@@ -88,7 +83,7 @@ namespace aux {
 	{
 		std::lock_guard<std::recursive_mutex> lock(m_mutex);
 
-		if (m_alerts[m_generation].empty())
+		if (m_alerts[m_generation & 1].empty())
 		{
 			alerts.clear();
 			return;
@@ -99,19 +94,19 @@ namespace aux {
 			m_dropped.reset();
 		}
 
-		m_alerts[m_generation].get_pointers(alerts);
+		m_alerts[m_generation & 1].get_pointers(alerts);
 
 		// swap buffers
-		m_generation = (m_generation + 1) & 1;
+		m_generation += 1;
 		// clear the one we will start writing to now
-		m_alerts[m_generation].clear();
-		m_allocations[m_generation].reset();
+		m_alerts[m_generation & 1].clear();
+		m_allocations[m_generation & 1].reset(m_generation);
 	}
 
 	bool alert_manager::pending() const
 	{
 		std::lock_guard<std::recursive_mutex> lock(m_mutex);
-		return !m_alerts[m_generation].empty();
+		return !m_alerts[m_generation & 1].empty();
 	}
 
 	int alert_manager::set_alert_queue_size_limit(int queue_size_limit_)
@@ -121,5 +116,4 @@ namespace aux {
 		std::swap(m_queue_size_limit, queue_size_limit_);
 		return queue_size_limit_;
 	}
-}
 }

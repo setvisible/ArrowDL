@@ -42,13 +42,16 @@ see LICENSE file.
 #include "libtorrent/index_range.hpp"
 
 namespace libtorrent {
-
-	struct torrent;
-	struct peer_connection;
 	template <typename Index>
 	struct typed_bitfield;
 	struct counters;
+}
+
+namespace libtorrent::aux {
+
+	struct torrent;
 	struct torrent_peer;
+	struct peer_connection;
 
 	using prio_index_t = aux::strong_typedef<int, struct prio_index_tag_t>;
 	using picker_options_t = flags::bitfield_flag<std::uint16_t, struct picker_options_tag>;
@@ -105,7 +108,7 @@ namespace libtorrent {
 			block_info(): num_peers(0), state(state_none) {}
 			// the peer this block was requested or
 			// downloaded from.
-			torrent_peer* peer = nullptr;
+			aux::torrent_peer* peer = nullptr;
 			// the number of peers that has this block in their
 			// download or request queues
 			unsigned num_peers:14;
@@ -115,36 +118,39 @@ namespace libtorrent {
 #if TORRENT_USE_ASSERTS
 			// to allow verifying the invariant of blocks belonging to the right piece
 			piece_index_t piece_index{-1};
-			std::set<torrent_peer*> peers;
+			std::set<aux::torrent_peer*> peers;
 #endif
 		};
 
 		// pick rarest first
-		static constexpr picker_options_t rarest_first = 0_bit;
+		static inline constexpr picker_options_t rarest_first = 0_bit;
 
 		// pick the most common first, or the last pieces if sequential
-		static constexpr picker_options_t reverse = 1_bit;
+		static inline constexpr picker_options_t reverse = 1_bit;
 
 		// only pick pieces exclusively requested from this peer
-		static constexpr picker_options_t on_parole = 2_bit;
+		static inline constexpr picker_options_t on_parole = 2_bit;
 
 		// always pick partial pieces before any other piece
-		static constexpr picker_options_t prioritize_partials = 3_bit;
+		static inline constexpr picker_options_t prioritize_partials = 3_bit;
 
 		// pick pieces in sequential order
-		static constexpr picker_options_t sequential = 4_bit;
+		static inline constexpr picker_options_t sequential = 4_bit;
 
-		// 5_bit is available
+		// don't fall back to completing partial pieces when there are too many
+		// of them. Used by peers that depend on large contiguous requests, such
+		// as web seeds
+		static inline constexpr picker_options_t ignore_partial_limit = 5_bit;
 
 		// only expands pieces (when prefer contiguous blocks is set)
 		// within properly aligned ranges, not the largest possible
 		// range of pieces.
-		static constexpr picker_options_t align_expanded_pieces = 6_bit;
+		static inline constexpr picker_options_t align_expanded_pieces = 6_bit;
 
 		// this will create an affinity to pick pieces in extents of 4 MiB, in an
 		// attempt to improve disk I/O by picking ranges of pieces (if pieces are
 		// small)
-		static constexpr picker_options_t piece_extent_affinity = 7_bit;
+		static inline constexpr picker_options_t piece_extent_affinity = 7_bit;
 
 		struct downloading_piece
 		{
@@ -217,23 +223,23 @@ namespace libtorrent {
 
 		// increases the peer count for the given piece
 		// (is used when a HAVE message is received)
-		void inc_refcount(piece_index_t, torrent_peer const*);
-		void dec_refcount(piece_index_t, torrent_peer const*);
+		void inc_refcount(piece_index_t, aux::torrent_peer const*);
+		void dec_refcount(piece_index_t, aux::torrent_peer const*);
 
 		// increases the peer count for the given piece
 		// (is used when a BITFIELD message is received)
 		void inc_refcount(typed_bitfield<piece_index_t> const& bitmask
-			, const torrent_peer* peer);
+			, const aux::torrent_peer* peer);
 		// decreases the peer count for the given piece
 		// (used when a peer disconnects)
 		void dec_refcount(typed_bitfield<piece_index_t> const& bitmask
-			, const torrent_peer* peer);
+			, const aux::torrent_peer* peer);
 
 		// these will increase and decrease the peer count
 		// of all pieces. They are used when seeds join
 		// or leave the swarm.
-		void inc_refcount_all(const torrent_peer* peer);
-		void dec_refcount_all(const torrent_peer* peer);
+		void inc_refcount_all(const aux::torrent_peer* peer);
+		void dec_refcount_all(const aux::torrent_peer* peer);
 
 		// we have every piece. This is used when creating a piece picker for a
 		// seed
@@ -310,7 +316,7 @@ namespace libtorrent {
 		// overhead per request).
 		picker_flags_t pick_pieces(typed_bitfield<piece_index_t> const& pieces
 			, std::vector<piece_block>& interesting_blocks, int num_blocks
-			, int prefer_contiguous_blocks, torrent_peer* peer
+			, int prefer_contiguous_blocks, aux::torrent_peer* peer
 			, picker_options_t options, std::vector<piece_index_t> const& suggested_pieces
 			, int num_peers
 			, counters& pc
@@ -324,15 +330,18 @@ namespace libtorrent {
 		// that are being downloaded
 		int add_blocks(piece_index_t piece, typed_bitfield<piece_index_t> const& pieces
 			, std::vector<piece_block>& interesting_blocks
-			, std::vector<piece_block>& backup_blocks
 			, std::vector<piece_block>& backup_blocks2
 			, int num_blocks, int prefer_contiguous_blocks
-			, torrent_peer* peer, std::vector<piece_index_t>& ignore
+			, aux::torrent_peer* peer, std::vector<piece_index_t>& ignore
 			, picker_options_t options) const;
 
 		// clears the peer pointer in all downloading pieces with this
 		// peer pointer
-		void clear_peer(torrent_peer* peer);
+		void clear_peer(aux::torrent_peer* peer);
+
+		// like clear_peer(), but unconditionally, avoiding a pointer match
+		// over m_block_info per peer when every torrent_peer is invalid at once
+		void clear_all_peers();
 
 #if TORRENT_USE_INVARIANT_CHECKS
 		// this is an invariant check
@@ -350,18 +359,18 @@ namespace libtorrent {
 
 		// marks this piece-block as queued for downloading
 		// options are flags from options_t.
-		bool mark_as_downloading(piece_block block, torrent_peer* peer
+		bool mark_as_downloading(piece_block block, aux::torrent_peer* peer
 			, picker_options_t options = {});
 
 		// returns true if the block was marked as writing,
 		// and false if the block is already finished or writing
-		bool mark_as_writing(piece_block block, torrent_peer* peer);
+		bool mark_as_writing(piece_block block, aux::torrent_peer* peer);
 
 		void started_hash_job(piece_index_t piece);
 		void completed_hash_job(piece_index_t piece);
 
-		void mark_as_canceled(piece_block block, torrent_peer* peer);
-		void mark_as_finished(piece_block block, torrent_peer* peer);
+		void mark_as_canceled(piece_block block, aux::torrent_peer* peer);
+		void mark_as_finished(piece_block block, aux::torrent_peer* peer);
 
 		void set_pad_bytes(piece_index_t p, int bytes);
 
@@ -381,7 +390,7 @@ namespace libtorrent {
 		{
 			int peer_count;
 			int priority;
-			bool have;
+			bool flushed;
 			bool downloading;
 		};
 
@@ -393,7 +402,7 @@ namespace libtorrent {
 
 		// clears the given piece's download flag
 		// this means that this piece-block can be picked again
-		void abort_download(piece_block block, torrent_peer* peer = nullptr);
+		void abort_download(piece_block block, aux::torrent_peer* peer = nullptr);
 
 		// returns true if all blocks in this piece are finished
 		// or if we have the piece
@@ -406,9 +415,13 @@ namespace libtorrent {
 		// returns the number of blocks there is in the given piece
 		int blocks_in_piece(piece_index_t) const;
 
+		// number of blocks in the given piece that carry real payload,
+		// i.e. excluding any trailing pad blocks
+		int payload_blocks_in_piece(piece_index_t) const;
+
 		// return the peer pointers to all peers that participated in
 		// this piece
-		std::vector<torrent_peer*> get_downloaders(piece_index_t) const;
+		std::vector<aux::torrent_peer*> get_downloaders(piece_index_t) const;
 
 		std::vector<piece_picker::downloading_piece> get_download_queue() const;
 		int get_download_queue_size() const;
@@ -416,7 +429,9 @@ namespace libtorrent {
 		void get_download_queue_sizes(int* partial
 			, int* full, int* finished, int* zero_prio) const;
 
-		torrent_peer* get_downloader(piece_block block) const;
+		aux::torrent_peer* get_downloader(piece_block block) const;
+
+		void set_sequential_range(piece_index_t first_piece, piece_index_t last_piece);
 
 
 		// piece states
@@ -449,7 +464,7 @@ namespace libtorrent {
 
 		piece_count all_pieces() const;
 
-		int pad_bytes_in_piece(piece_index_t const index) const;
+		int pad_bytes_in_piece(piece_index_t index) const;
 
 		// number of pieces whose hash has passed (but haven't necessarily
 		// been flushed to disk yet)
@@ -487,8 +502,8 @@ namespace libtorrent {
 			, typed_bitfield<piece_index_t> const& bits) const;
 
 		void check_peer_invariant(typed_bitfield<piece_index_t> const& have
-			, torrent_peer const* p) const;
-		void check_invariant(const torrent* t = nullptr) const;
+			, aux::torrent_peer const* p) const;
+		void check_invariant(const aux::torrent* t = nullptr) const;
 #endif
 
 		// functor that compares indices on downloading_pieces
@@ -517,7 +532,6 @@ namespace libtorrent {
 			, typed_bitfield<piece_index_t> const& pieces
 			, std::vector<piece_block>& interesting_blocks
 			, std::vector<piece_block>& backup_blocks
-			, std::vector<piece_block>& backup_blocks2
 			, int num_blocks, int prefer_contiguous_blocks
 			, torrent_peer* peer
 			, picker_options_t options) const;
@@ -545,7 +559,7 @@ namespace libtorrent {
 
 		std::tuple<bool, bool, int, int> requested_from(
 			piece_picker::downloading_piece const& p
-			, int num_blocks_in_piece, torrent_peer* peer) const;
+			, int num_blocks_in_piece, aux::torrent_peer* peer) const;
 
 		bool can_pick(piece_index_t piece, typed_bitfield<piece_index_t> const& bitmask) const;
 		bool is_piece_free(piece_index_t piece, typed_bitfield<piece_index_t> const& bitmask) const;
@@ -569,30 +583,30 @@ namespace libtorrent {
 			}
 
 			// the piece is partially downloaded or requested
-			static constexpr download_queue_t piece_downloading{0};
+			static inline constexpr download_queue_t piece_downloading{0};
 
 			// partial pieces where all blocks in the piece have been requested
-			static constexpr download_queue_t piece_full{1};
+			static inline constexpr download_queue_t piece_full{1};
 			// partial pieces where all blocks in the piece have been received
 			// and are either finished or writing
-			static constexpr download_queue_t piece_finished{2};
+			static inline constexpr download_queue_t piece_finished{2};
 			// partial pieces whose priority is 0
-			static constexpr download_queue_t piece_zero_prio{3};
+			static inline constexpr download_queue_t piece_zero_prio{3};
 
 			// the states up to this point indicate the piece is being
 			// downloaded (or at least has a partially downloaded piece
 			// in one of the m_downloads buckets).
-			static constexpr download_queue_t num_download_categories{4};
+			static inline constexpr download_queue_t num_download_categories{4};
 
 			// the piece is open to be picked
-			static constexpr download_queue_t piece_open{4};
+			static inline constexpr download_queue_t piece_open{4};
 
 			// this is not a new download category/download list bucket.
 			// it still goes into the piece_downloading bucket. However,
 			// it indicates that this piece only has outstanding requests
 			// from reverse peers. This is to de-prioritize it somewhat
-			static constexpr download_queue_t piece_downloading_reverse{5};
-			static constexpr download_queue_t piece_full_reverse{6};
+			static inline constexpr download_queue_t piece_downloading_reverse{5};
+			static inline constexpr download_queue_t piece_full_reverse{6};
 
 			// returns one of the valid download categories of state_t or
 			// piece_open if this piece is not being downloaded
@@ -661,13 +675,17 @@ namespace libtorrent {
 
 #ifdef TORRENT_DEBUG_REFCOUNTS
 			// all the peers that have this piece
-			std::set<const torrent_peer*> have_peers;
+			std::set<const aux::torrent_peer*> have_peers;
 #endif
 
-			// index is set to this to indicate that we have the
-			// piece. There is no entry for the piece in the
-			// buckets if this is the case.
-			static constexpr prio_index_t we_have_index{-1};
+			// index is set to this to indicate that this piece has been
+			// flushed (i.e. the picker has finalized accounting for it
+			// and removed it from the priority buckets). The flushed flag
+			// is the strict notion of "had": piece_picker::have_piece()
+			// is the loose notion (passed_hash_check OR flushed). Most
+			// internal code wants the strict notion (e.g. cursor advance
+			// is driven by piece_flushed()).
+			static inline constexpr prio_index_t flushed_index{-1};
 
 			// the priority value that means the piece is filtered
 			static constexpr std::uint32_t filter_priority = 0;
@@ -675,9 +693,9 @@ namespace libtorrent {
 			// the max number the peer count can hold
 			static constexpr std::uint32_t max_peer_count = 0xffff;
 
-			bool have() const { return index == we_have_index; }
-			void set_have() { index = we_have_index; TORRENT_ASSERT(have()); }
-			void set_not_have() { index = prio_index_t(0); TORRENT_ASSERT(!have()); }
+			bool flushed() const { return index == flushed_index; }
+			void set_flushed() { index = flushed_index; TORRENT_ASSERT(flushed()); }
+			void set_not_flushed() { index = prio_index_t(0); TORRENT_ASSERT(!flushed()); }
 			bool downloading() const { return state() != piece_open; }
 
 			bool filtered() const { return piece_priority == filter_priority; }
@@ -707,7 +725,7 @@ namespace libtorrent {
 				// filtered pieces (prio = 0), pieces we have or pieces with
 				// availability = 0 should not be present in the piece list
 				// returning -1 indicates that they shouldn't.
-				if (filtered() || have() || peer_count + picker->m_seeds == 0
+				if (filtered() || flushed() || peer_count + picker->m_seeds == 0
 					|| state() == piece_full
 					|| state() == piece_finished)
 					return -1;
@@ -794,8 +812,8 @@ namespace libtorrent {
 
 		// this maps indices to number of peers that has this piece and
 		// index into the m_piece_info vectors.
-		// piece_pos::we_have_index means that we have the piece, so it
-		// doesn't exist in the piece_info buckets
+		// piece_pos::flushed_index means the picker has finalized the
+		// piece, so it doesn't exist in the piece_info buckets
 		// pieces with the filtered flag set doesn't have entries in
 		// the m_piece_info buckets either
 		// TODO: should this be allocated lazily?
@@ -877,13 +895,24 @@ namespace libtorrent {
 		// the number of pieces we have that also are filtered
 		int m_num_have_filtered = 0;
 
-		// we have all pieces in the range [0, m_cursor)
-		// m_cursor is the first piece we don't have
+		// we have all pieces in the range [start_range, m_cursor)
+		// m_cursor is the first piece we don't have.
+		//
+		// "have" here is the strict notion: piece_pos::flushed(). The
+		// cursor is only advanced past a piece by piece_flushed() (and
+		// the cursor walks in set_piece_priority() when filtering, since
+		// filtered pieces are also out of the picker's working set). A
+		// piece that has only passed_hash_check but is not yet flushed
+		// will not move the cursor; the cursor lags until piece_flushed()
+		// runs (typically from mark_as_finished() once the last block
+		// completes). This avoids needing to walk the cursor backwards
+		// if write_failed() later clears passed_hash_check.
 		piece_index_t m_cursor{0};
 
-		// we have all pieces in the range [m_reverse_cursor, end)
+		// we have all pieces in the range [m_reverse_cursor, end_range)
 		// m_reverse_cursor is the first piece where we also have
-		// all the subsequent pieces
+		// all the subsequent pieces.
+		// Same strict-flushed semantics as m_cursor above.
 		piece_index_t m_reverse_cursor{0};
 
 		// the number of pieces we have (i.e. passed hash check).

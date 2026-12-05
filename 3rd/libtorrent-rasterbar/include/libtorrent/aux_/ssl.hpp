@@ -32,8 +32,8 @@ see LICENSE file.
 
 #ifdef TORRENT_USE_OPENSSL
 #include <openssl/opensslv.h> // for OPENSSL_VERSION_NUMBER
-#if OPENSSL_VERSION_NUMBER < 0x1000000fL
-#error OpenSSL too old, use a recent version with SNI support
+#if OPENSSL_VERSION_NUMBER < 0x1010100fL
+#error OpenSSL too old, libtorrent requires least OpenSSL 1.1.1 or later
 #endif
 #ifdef TORRENT_WINDOWS
 // because openssl includes winsock.h, we must include winsock2.h first
@@ -61,8 +61,7 @@ see LICENSE file.
 #include <functional>
 #include <exception>
 
-namespace libtorrent {
-namespace ssl {
+namespace libtorrent::aux::ssl {
 
 using error_code = boost::system::error_code;
 
@@ -90,6 +89,11 @@ using stream_handle_type = native_stream_type;
 
 typedef int (*server_name_callback_type)(SSL* s, int*, void* arg);
 
+// restrict negotiation to TLS 1.2 and later, disabling the deprecated and
+// insecure SSLv2, SSLv3, TLS 1.0 and TLS 1.1 protocol versions
+constexpr context::options no_legacy_tls_versions =
+	context::no_sslv2 | context::no_sslv3 | context::no_tlsv1 | context::no_tlsv1_1;
+
 #elif defined TORRENT_USE_GNUTLS
 using boost::asio::gnutls::context;
 using boost::asio::gnutls::stream_base;
@@ -103,6 +107,10 @@ using context_handle_type = context*;
 using stream_handle_type = stream_base*;
 
 typedef bool (*server_name_callback_type)(stream_handle_type handle, std::string const& name, void* arg);
+
+// GnuTLS only exposes options to disable SSLv2 and SSLv3, since it never
+// negotiates anything older than TLS 1.0 to begin with
+constexpr context::options no_legacy_tls_versions = context::no_sslv2 | context::no_sslv3;
 
 #endif
 
@@ -156,8 +164,7 @@ TORRENT_EXTRA_EXPORT void set_context(stream_handle_type s, context_handle_type 
 TORRENT_EXTRA_EXPORT bool has_context(stream_handle_type s, context_handle_type c);
 TORRENT_EXTRA_EXPORT context_handle_type get_context(stream_handle_type s);
 
-} // ssl
-} // libtorrent
+} // libtorrent::aux:ssl
 
 #endif // TORRENT_USE_SSL
 

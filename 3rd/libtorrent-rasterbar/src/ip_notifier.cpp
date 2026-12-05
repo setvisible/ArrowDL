@@ -17,7 +17,7 @@ see LICENSE file.
 #if defined TORRENT_BUILD_SIMULATOR
 // TODO: simulator support
 #elif TORRENT_USE_NETLINK
-#include "libtorrent/netlink.hpp"
+#include "libtorrent/aux_/netlink.hpp"
 #include "libtorrent/socket.hpp"
 #include <array>
 #include <unordered_map>
@@ -36,7 +36,7 @@ see LICENSE file.
 
 #include "libtorrent/aux_/netlink_utils.hpp"
 
-namespace libtorrent { namespace aux {
+namespace libtorrent::aux {
 
 namespace {
 
@@ -453,4 +453,4 @@ private:
 	{
 		return std::make_unique<ip_change_notifier_impl>(ios);
 	}
-}}
+}

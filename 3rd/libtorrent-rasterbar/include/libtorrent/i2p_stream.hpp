@@ -19,16 +19,17 @@ see LICENSE file.
 #include <string>
 #include <vector>
 #include <functional>
+#include <cstdarg>
+#include <cstdio>
 
 #include "libtorrent/aux_/proxy_base.hpp"
 #include "libtorrent/aux_/string_util.hpp"
 #include "libtorrent/aux_/vector.hpp"
 #include "libtorrent/aux_/proxy_settings.hpp"
-#include "libtorrent/aux_/noexcept_movable.hpp"
 #include "libtorrent/assert.hpp"
 #include "libtorrent/error_code.hpp"
 #include "libtorrent/settings_pack.hpp"
-#include "libtorrent/random.hpp"
+#include "libtorrent/aux_/random.hpp"
 #include "libtorrent/hex.hpp" // for to_hex
 #include "libtorrent/aux_/debug.hpp"
 
@@ -84,9 +85,11 @@ struct i2p_session_options
 	int m_outbound_quantity = 3;
 	int m_inbound_length = 3;
 	int m_outbound_length = 3;
+	int m_inbound_length_variance = 0;
+	int m_outbound_length_variance = 0;
 };
 
-struct i2p_stream : proxy_base
+struct TORRENT_EXTRA_EXPORT i2p_stream : aux::proxy_base
 {
 	explicit i2p_stream(io_context& io_context);
 	i2p_stream(i2p_stream&&) noexcept = default;
@@ -112,9 +115,9 @@ struct i2p_stream : proxy_base
 
 	void set_session_id(char const* id) { m_id = id; }
 
-	void set_local_i2p_endpoint(string_view d) { m_local = d.to_string(); }
+	void set_local_i2p_endpoint(string_view d) { m_local = d; }
 	std::string const& local_i2p_endpoint() const { return m_local; }
-	void set_destination(string_view d) { m_dest = d.to_string(); }
+	void set_destination(string_view d) { m_dest = d; }
 	std::string const& destination() const { return m_dest; }
 
 	template <class Handler>
@@ -128,7 +131,7 @@ struct i2p_stream : proxy_base
 		// 2. connect to SAM bridge
 		// 4 send command message (CONNECT/ACCEPT)
 
-		m_resolver.async_resolve(m_hostname, to_string(m_port).data(), wrap_allocator(
+		m_resolver.async_resolve(m_hostname, aux::to_string(m_port).data(), aux::wrap_allocator(
 			[this](error_code const& ec, tcp::resolver::results_type ips, Handler hn) {
 				do_connect(ec, std::move(ips), std::move(hn));
 			}, std::move(h)));
@@ -142,16 +145,49 @@ struct i2p_stream : proxy_base
 	{
 		TORRENT_ASSERT(m_magic == 0x1337);
 		m_state = read_name_lookup_response;
-		char cmd[1024];
-		int size = std::snprintf(cmd, sizeof(cmd), "NAMING LOOKUP NAME=%s\n", m_name_lookup.c_str());
+		if (!format_command("NAMING LOOKUP NAME=%s\n", m_name_lookup.c_str()))
+		{
+			handle_error(boost::asio::error::message_size, h);
+			return;
+		}
 		ADD_OUTSTANDING_ASYNC("i2p_stream::start_read_line");
-		async_write(m_sock, boost::asio::buffer(cmd, std::size_t(size)), wrap_allocator(
-			[this](error_code const& ec, std::size_t, Handler hn) {
-				start_read_line(ec, std::move(hn));
-			}, std::move(h)));
+		async_write(m_sock,
+			boost::asio::buffer(m_buffer),
+			aux::wrap_allocator(
+				[this](error_code const& ec, std::size_t, Handler hn) {
+					start_read_line(ec, std::move(hn));
+				},
+				std::move(h)));
 	}
 
 private:
+	// a NAMING REPLY or an incoming connection's destination line carries a
+	// whole destination, plus some protocol text
+	static constexpr int max_line_length = int(aux::max_i2p_destination_len) + 512;
+
+	// formats a SAM command into m_buffer, ready to be handed to async_write().
+	// The command has to live in a member, and not in a local buffer, since it
+	// must stay valid until the asynchronous write completes, which is after
+	// the function starting it has returned. Returns false if the command
+	// doesn't fit, in which case it would have been truncated into something
+	// the SAM bridge can't parse.
+	bool format_command(char const* fmt, ...) TORRENT_FORMAT(2, 3)
+	{
+		// fits STREAM CONNECT with the longest destination we accept
+		int const capacity = int(aux::max_i2p_destination_len) + 512;
+		m_buffer.resize(capacity);
+		std::va_list args;
+		va_start(args, fmt);
+		int const size = std::vsnprintf(m_buffer.data(), std::size_t(capacity), fmt, args);
+		va_end(args);
+		if (size < 0 || size >= capacity)
+		{
+			m_buffer.clear();
+			return false;
+		}
+		m_buffer.resize(size);
+		return true;
+	}
 
 	template <typename Handler>
 	void do_connect(error_code const& e, tcp::resolver::results_type ips, Handler h)
@@ -167,7 +203,7 @@ private:
 
 		auto i = ips.begin();
 		ADD_OUTSTANDING_ASYNC("i2p_stream::connected");
-		m_sock.async_connect(i->endpoint(), wrap_allocator(
+		m_sock.async_connect(i->endpoint(), aux::wrap_allocator(
 			[this](error_code const& ec, Handler hn) {
 				connected(ec, std::move(hn));
 			}, std::move(h)));
@@ -185,7 +221,7 @@ private:
 		static const char cmd[] = "HELLO VERSION MIN=3.1 MAX=3.1\n";
 
 		ADD_OUTSTANDING_ASYNC("i2p_stream::start_read_line");
-		async_write(m_sock, boost::asio::buffer(cmd, sizeof(cmd) - 1), wrap_allocator(
+		async_write(m_sock, boost::asio::buffer(cmd, sizeof(cmd) - 1), aux::wrap_allocator(
 			[this](error_code const& ec, std::size_t, Handler hn) {
 				start_read_line(ec, std::move(hn));
 			}, std::move(h)));
@@ -200,7 +236,7 @@ private:
 
 		ADD_OUTSTANDING_ASYNC("i2p_stream::read_line");
 		m_buffer.resize(1);
-		async_read(m_sock, boost::asio::buffer(m_buffer), wrap_allocator(
+		async_read(m_sock, boost::asio::buffer(m_buffer), aux::wrap_allocator(
 			[this](error_code const& ec, std::size_t, Handler hn) {
 				read_line(ec, std::move(hn));
 			}, std::move(h)));
@@ -218,10 +254,15 @@ private:
 		// look for \n which means end of the response
 		if (m_buffer[read_pos - 1] != '\n')
 		{
+			if (read_pos >= max_line_length)
+			{
+				handle_error(error_code(i2p_error::parse_failed, i2p_category()), h);
+				return;
+			}
 			ADD_OUTSTANDING_ASYNC("i2p_stream::read_line");
 			// read another byte from the socket
 			m_buffer.resize(read_pos + 1);
-			async_read(m_sock, boost::asio::buffer(&m_buffer[read_pos], 1), wrap_allocator(
+			async_read(m_sock, boost::asio::buffer(&m_buffer[read_pos], 1), aux::wrap_allocator(
 			[this](error_code const& ec, std::size_t, Handler hn) {
 				read_line(ec, std::move(hn));
 			}, std::move(h)));
@@ -234,8 +275,9 @@ private:
 			// this is the line containing the destination
 			// of the incoming connection in an accept call
 			m_dest = &m_buffer[0];
-			h(e);
+			// the handler may issue the next command into m_buffer
 			std::vector<char>().swap(m_buffer);
+			h(e);
 			return;
 		}
 
@@ -270,33 +312,31 @@ private:
 		string_view remaining(m_buffer.data(), m_buffer.size() - 1);
 		string_view token;
 
-		std::tie(token, remaining) = split_string(remaining, ' ');
+		std::tie(token, remaining) = aux::split_string(remaining, ' ');
 		if (expect1.empty() || expect1 != token)
 		{ handle_error(invalid_response, h); return; }
 
-		std::tie(token, remaining) = split_string(remaining, ' ');
+		std::tie(token, remaining) = aux::split_string(remaining, ' ');
 		if (expect2.empty() || expect2 != token)
 		{ handle_error(invalid_response, h); return; }
 
 		int result = 0;
+		bool has_value = false;
 
 		for(;;)
 		{
 			string_view name;
-			std::tie(name, remaining) = split_string(remaining, '=');
+			std::tie(name, remaining) = aux::split_string(remaining, '=');
 			if (name.empty()) break;
 			string_view value;
-			if (remaining[0] == '"')
+			if (!remaining.empty() && remaining[0] == '"')
 			{
-				std::tie(value, remaining) = split_string(remaining.substr(1), '"');
-				if (value.empty()) { handle_error(invalid_response, h); return; }
-				value.remove_suffix(1);
+				std::tie(value, remaining) = aux::split_string(remaining.substr(1), '"');
 			}
 			else
 			{
-				std::tie(value, remaining) = split_string(remaining, ' ');
+				std::tie(value, remaining) = aux::split_string(remaining, ' ');
 			}
-			if (value.empty()) { handle_error(invalid_response, h); return; }
 
 			if ("RESULT"_sv == name)
 			{
@@ -327,11 +367,12 @@ private:
 			}*/
 			else if ("VALUE"_sv == name)
 			{
-				m_name_lookup = value.to_string();
+				m_name_lookup = value;
+				has_value = !value.empty();
 			}
 			else if ("DESTINATION"_sv == name)
 			{
-				m_dest = value.to_string();
+				m_dest = value;
 			}
 		}
 
@@ -339,6 +380,14 @@ private:
 		if (ec)
 		{
 			std::forward<Handler>(h)(ec);
+			return;
+		}
+
+		// m_name_lookup still holds the name that was looked up, it must not be
+		// mistaken for the destination
+		if (m_state == read_name_lookup_response && !has_value)
+		{
+			handle_error(invalid_response, h);
 			return;
 		}
 
@@ -359,15 +408,15 @@ private:
 				case cmd_none:
 				case cmd_name_lookup:
 				case cmd_incoming:
-					std::forward<Handler>(h)(ec);
 					std::vector<char>().swap(m_buffer);
+					std::forward<Handler>(h)(ec);
 			}
 			break;
 		case read_connect_response:
 		case read_session_create_response:
 		case read_name_lookup_response:
-			std::forward<Handler>(h)(ec);
 			std::vector<char>().swap(m_buffer);
+			std::forward<Handler>(h)(ec);
 			break;
 		case read_accept_response:
 			// the SAM bridge is waiting for an incoming
@@ -377,7 +426,7 @@ private:
 			m_command = cmd_incoming;
 			m_buffer.resize(1);
 			ADD_OUTSTANDING_ASYNC("i2p_stream::read_line");
-			async_read(m_sock, boost::asio::buffer(m_buffer), wrap_allocator(
+			async_read(m_sock, boost::asio::buffer(m_buffer), aux::wrap_allocator(
 				[this](error_code const& err, std::size_t, Handler hn) {
 					read_line(err, std::move(hn));
 				}, std::move(h)));
@@ -390,14 +439,24 @@ private:
 	{
 		TORRENT_ASSERT(m_magic == 0x1337);
 		m_state = read_connect_response;
-		char cmd[1024];
-		int size = std::snprintf(cmd, sizeof(cmd), "STREAM CONNECT ID=%s DESTINATION=%s\n"
-			, m_id, m_dest.c_str());
+		if (m_dest.size() > aux::max_i2p_destination_len || !aux::is_valid_i2p_name(m_dest))
+		{
+			handle_error(i2p_error::invalid_key, h);
+			return;
+		}
+		if (!format_command("STREAM CONNECT ID=%s DESTINATION=%s\n", m_id, m_dest.c_str()))
+		{
+			handle_error(boost::asio::error::message_size, h);
+			return;
+		}
 		ADD_OUTSTANDING_ASYNC("i2p_stream::start_read_line");
-		async_write(m_sock, boost::asio::buffer(cmd, std::size_t(size)), wrap_allocator(
-			[this](error_code const& ec, std::size_t, Handler hn) {
-				start_read_line(ec, std::move(hn));
-			}, std::move(h)));
+		async_write(m_sock,
+			boost::asio::buffer(m_buffer),
+			aux::wrap_allocator(
+				[this](error_code const& ec, std::size_t, Handler hn) {
+					start_read_line(ec, std::move(hn));
+				},
+				std::move(h)));
 	}
 
 	template <typename Handler>
@@ -405,13 +464,19 @@ private:
 	{
 		TORRENT_ASSERT(m_magic == 0x1337);
 		m_state = read_accept_response;
-		char cmd[400];
-		int size = std::snprintf(cmd, sizeof(cmd), "STREAM ACCEPT ID=%s\n", m_id);
+		if (!format_command("STREAM ACCEPT ID=%s\n", m_id))
+		{
+			handle_error(boost::asio::error::message_size, h);
+			return;
+		}
 		ADD_OUTSTANDING_ASYNC("i2p_stream::start_read_line");
-		async_write(m_sock, boost::asio::buffer(cmd, std::size_t(size)), wrap_allocator(
-			[this](error_code const& ec, std::size_t, Handler hn) {
-				start_read_line(ec, std::move(hn));
-			}, std::move(h)));
+		async_write(m_sock,
+			boost::asio::buffer(m_buffer),
+			aux::wrap_allocator(
+				[this](error_code const& ec, std::size_t, Handler hn) {
+					start_read_line(ec, std::move(hn));
+				},
+				std::move(h)));
 	}
 
 	template <typename Handler>
@@ -419,22 +484,34 @@ private:
 	{
 		TORRENT_ASSERT(m_magic == 0x1337);
 		m_state = read_session_create_response;
-		char cmd[400];
-		int size = std::snprintf(cmd, sizeof(cmd),
-			"SESSION CREATE STYLE=STREAM ID=%s "
-			"DESTINATION=TRANSIENT SIGNATURE_TYPE=7 i2cp.leaseSetEncType=4,0 "
-			"inbound.quantity=%d outbound.quantity=%d inbound.length=%d outbound.length=%d\n",
-			m_id, m_session_options.m_inbound_quantity, m_session_options.m_outbound_quantity,
-			m_session_options.m_inbound_length, m_session_options.m_outbound_length);
+		if (!format_command(
+				"SESSION CREATE STYLE=STREAM ID=%s "
+				"DESTINATION=TRANSIENT SIGNATURE_TYPE=7 i2cp.leaseSetEncType=4,0 "
+				"inbound.quantity=%d outbound.quantity=%d inbound.length=%d outbound.length=%d "
+				"inbound.lengthVariance=%d outbound.lengthVariance=%d\n",
+				m_id,
+				m_session_options.m_inbound_quantity,
+				m_session_options.m_outbound_quantity,
+				m_session_options.m_inbound_length,
+				m_session_options.m_outbound_length,
+				m_session_options.m_inbound_length_variance,
+				m_session_options.m_outbound_length_variance))
+		{
+			handle_error(boost::asio::error::message_size, h);
+			return;
+		}
 		ADD_OUTSTANDING_ASYNC("i2p_stream::start_read_line");
-		async_write(m_sock, boost::asio::buffer(cmd, std::size_t(size)), wrap_allocator(
-			[this](error_code const& ec, std::size_t, Handler hn) {
-				start_read_line(ec, std::move(hn));
-			}, std::move(h)));
+		async_write(m_sock,
+			boost::asio::buffer(m_buffer),
+			aux::wrap_allocator(
+				[this](error_code const& ec, std::size_t, Handler hn) {
+					start_read_line(ec, std::move(hn));
+				},
+				std::move(h)));
 	}
 
 	// send and receive buffer
-	aux::noexcept_movable<aux::vector<char>> m_buffer;
+	aux::vector<char> m_buffer;
 	char const* m_id = nullptr;
 	std::string m_dest;
 	std::string m_local;
@@ -455,7 +532,7 @@ private:
 	state_t m_state;
 };
 
-class i2p_connection
+class TORRENT_EXTRA_EXPORT i2p_connection
 {
 public:
 	explicit i2p_connection(io_context& ios);
@@ -486,6 +563,13 @@ public:
 
 		if (m_hostname.empty()) return;
 
+		// late completions of the replaced session must not affect the new one
+		if (m_sam_socket)
+		{
+			error_code ignore;
+			m_sam_socket->close(ignore);
+		}
+
 		m_state = sam_connecting;
 
 		char tmp[20];
@@ -500,7 +584,7 @@ public:
 		m_sam_socket->set_session_options(session_options);
 
 		ADD_OUTSTANDING_ASYNC("i2p_stream::on_sam_connect");
-		m_sam_socket->async_connect(tcp::endpoint(), wrap_allocator(
+		m_sam_socket->async_connect(tcp::endpoint(), aux::wrap_allocator(
 			[this,s=m_sam_socket](error_code const& ec, Handler hn) {
 				on_sam_connect(ec, s, std::move(hn));
 			}, std::move(handler)));
@@ -514,6 +598,24 @@ public:
 	template <typename Handler>
 	void async_name_lookup(char const* name, Handler handler)
 	{
+		// without a SAM session nothing would ever drain the queue
+		if (!m_sam_socket)
+		{
+			post(m_io_service, [h = std::move(handler)]() mutable {
+				h(error_code(errors::no_i2p_router), nullptr);
+			});
+			return;
+		}
+		// lookups share the session's SAM control socket, failing them there
+		// would tear down the whole i2p session
+		string_view const n(name);
+		if (n.size() > aux::max_i2p_name_len || !aux::is_valid_i2p_name(n))
+		{
+			post(m_io_service, [h = std::move(handler)]() mutable {
+				h(error_code(i2p_error::invalid_key), nullptr);
+			});
+			return;
+		}
 		if (m_state == sam_idle && m_name_lookup.empty() && is_open())
 			do_name_lookup(name, std::move(handler));
 		else
@@ -522,20 +624,30 @@ public:
 	}
 
 private:
-
 	template <typename Handler>
-	void on_sam_connect(error_code const& ec, std::shared_ptr<i2p_stream>, Handler h)
+	void on_sam_connect(error_code const& ec, std::shared_ptr<i2p_stream> const& s, Handler h)
 	{
 		COMPLETE_ASYNC("i2p_stream::on_sam_connect");
+
+		// this SAM session was closed or replaced
+		if (s != m_sam_socket)
+		{
+			h(error_code(boost::asio::error::operation_aborted));
+			return;
+		}
+
 		m_state = sam_idle;
 
 		if (ec)
 		{
+			// a SAM error reply leaves the socket open, the session must not be
+			// reused for lookups or prevent open() from reconnecting
+			drop_session(ec);
 			h(ec);
 			return;
 		}
 
-		do_name_lookup("ME", wrap_allocator(
+		do_name_lookup("ME", aux::wrap_allocator(
 			[this](error_code const& e, char const* dst, Handler hn) {
 				set_local_endpoint(e, dst, std::move(hn));
 			}, std::move(h)));
@@ -543,50 +655,81 @@ private:
 
 	using name_lookup_handler = std::function<void(error_code const&, char const*)>;
 
+	void abort_name_lookups(error_code const& ec);
+	void drop_session(error_code const& ec);
+
 	template <typename Handler>
 	void do_name_lookup(std::string const& name, Handler handler)
 	{
 		TORRENT_ASSERT(m_state == sam_idle);
 		m_state = sam_name_lookup;
 		m_sam_socket->set_name_lookup(name.c_str());
-		m_sam_socket->send_name_lookup(wrap_allocator(
+		m_sam_socket->send_name_lookup(aux::wrap_allocator(
 			[this,s=m_sam_socket](error_code const& ec, Handler hn) {
 				on_name_lookup(ec, s, std::move(hn));
 			}, std::move(handler)));
 	}
 
 	template <typename Handler>
-	void on_name_lookup(error_code const& ec, std::shared_ptr<i2p_stream>, Handler handler)
+	void on_name_lookup(error_code const& ec, std::shared_ptr<i2p_stream> const& s, Handler handler)
 	{
-		m_state = sam_idle;
-
-		std::string name = m_sam_socket->name_lookup();
-		if (!m_name_lookup.empty())
+		// this SAM session was closed or replaced
+		if (s != m_sam_socket)
 		{
-			std::pair<std::string, name_lookup_handler>& nl = m_name_lookup.front();
-			do_name_lookup(nl.first, std::move(nl.second));
-			m_name_lookup.pop_front();
-		}
-
-		if (ec)
-		{
-			handler(ec, nullptr);
+			handler(error_code(boost::asio::error::operation_aborted), nullptr);
 			return;
 		}
 
-		handler(ec, name.c_str());
+		m_state = sam_idle;
+
+		std::string const name = m_sam_socket->name_lookup();
+
+		// a transport error closes the SAM socket, nothing would answer the
+		// queued lookups
+		if (ec && !s->is_open())
+			drop_session(ec);
+
+		if (ec)
+			handler(ec, nullptr);
+		else
+			handler(ec, name.c_str());
+
+		// the handler may have dropped the session, failing the queued lookups
+		// with its error, or started a lookup of its own
+		if (s != m_sam_socket || m_state != sam_idle || m_name_lookup.empty())
+			return;
+
+		// do_name_lookup() may complete synchronously and re-enter, the entry
+		// must not be left in the queue
+		auto nl = std::move(m_name_lookup.front());
+		m_name_lookup.pop_front();
+		do_name_lookup(nl.first, std::move(nl.second));
 	}
 
 
 	template <typename Handler>
 	void set_local_endpoint(error_code const& ec, char const* dest, Handler h)
 	{
-		if (!ec && dest != nullptr)
-			m_i2p_local_endpoint = dest;
-		else
-			m_i2p_local_endpoint.clear();
+		// the endpoint and queue belong to the session that replaced this one
+		if (ec == boost::asio::error::operation_aborted)
+		{
+			h(ec);
+			return;
+		}
 
-		h(ec);
+		error_code const e = (!ec && (dest == nullptr || *dest == '\0'))
+			? error_code(i2p_error::parse_failed, i2p_category())
+			: ec;
+
+		if (e || dest == nullptr)
+		{
+			m_i2p_local_endpoint.clear();
+			drop_session(e);
+		}
+		else
+			m_i2p_local_endpoint = dest;
+
+		h(e);
 	}
 
 	// to talk to i2p SAM bridge

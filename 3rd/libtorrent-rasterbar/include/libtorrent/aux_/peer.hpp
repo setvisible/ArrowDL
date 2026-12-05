@@ -16,7 +16,7 @@ see LICENSE file.
 #include "libtorrent/peer_id.hpp"
 #include "libtorrent/address.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	struct TORRENT_EXTRA_EXPORT peer_entry
 	{
@@ -44,6 +44,7 @@ namespace libtorrent {
 	};
 
 #if TORRENT_USE_I2P
+	// TODO: it seems unnecessary to wrap this i2p address in a struct
 	struct i2p_peer_entry
 	{
 		sha256_hash destination;

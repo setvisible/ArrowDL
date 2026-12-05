@@ -18,6 +18,7 @@ see LICENSE file.
 #include "libtorrent/aux_/vector.hpp"
 #include "libtorrent/sha1_hash.hpp"
 #include "libtorrent/download_priority.hpp"
+#include "libtorrent/string_view.hpp"
 #include <functional>
 #include <string>
 
@@ -26,49 +27,25 @@ namespace libtorrent {
 	using storage_index_t = aux::strong_typedef<std::uint32_t, struct storage_index_tag_t>;
 
 	// types of storage allocation used for add_torrent_params::storage_mode.
-	enum storage_mode_t
+	enum storage_mode_t : std::uint8_t
 	{
 		// All pieces will be written to their final position, all files will be
 		// allocated in full when the torrent is first started. This mode minimizes
 		// fragmentation but could be a costly operation.
+		//
+		// On copy-on-write filesystems (e.g. btrfs, zfs, bcachefs, or
+		// log-structured filesystems such as nilfs2 and f2fs) this mode has no
+		// benefit and should be avoided. Those filesystems never overwrite a
+		// block in place, so a preallocated block is simply abandoned once the
+		// real piece data is written; the preallocation pass is pure wasted
+		// I/O and leaves extra garbage for the filesystem to reclaim. Use
+		// storage_mode_sparse there instead.
 		storage_mode_allocate,
 
 		// All pieces will be written to the place where they belong and sparse files
 		// will be used. This is the recommended, and default mode.
 		storage_mode_sparse
 	};
-
-	// return values from check_fastresume, and move_storage
-	enum class status_t : std::uint8_t
-	{
-		no_error,
-		fatal_disk_error,
-		need_full_check,
-		file_exist,
-
-		// hidden
-		mask = 0xf,
-
-		// this is not an enum value, but a flag that can be set in the return
-		// from async_check_files, in case an existing file was found larger than
-		// specified in the torrent. i.e. it has garbage at the end
-		// the status_t field is used for this to preserve ABI.
-		oversized_file = 0x10,
-	};
-
-	// internal
-	inline status_t operator|(status_t lhs, status_t rhs)
-	{
-		return status_t(static_cast<std::uint8_t>(lhs) | static_cast<std::uint8_t>(rhs));
-	}
-	inline status_t operator&(status_t lhs, status_t rhs)
-	{
-		return status_t(static_cast<std::uint8_t>(lhs) & static_cast<std::uint8_t>(rhs));
-	}
-	inline status_t operator~(status_t lhs)
-	{
-		return status_t(~static_cast<std::uint8_t>(lhs));
-	}
 
 	// flags for async_move_storage
 	enum class move_flags_t : std::uint8_t
@@ -113,23 +90,56 @@ namespace libtorrent {
 	// disk_interface
 	struct TORRENT_EXPORT storage_params
 	{
-		storage_params(file_storage const& f, file_storage const* mf
-			, std::string const& sp, storage_mode_t const sm
+		// constructs a parameter pack from the layout, save path, mode,
+		// per-file priorities, info-hash and protocol-version flags.
+		// ``v1`` indicates that the torrent has v1 metadata (a SHA-1
+		// info-hash); ``v2`` that it has v2 metadata (BEP 52). A hybrid
+		// torrent has both set.
+		storage_params(file_storage const& f, lt::renamed_files const& mf
+			, string_view sp, string_view pfd, storage_mode_t const sm
 			, aux::vector<download_priority_t, file_index_t> const& prio
-			, sha1_hash const& ih)
+			, sha1_hash const& ih, bool v1_torrent, bool v2_torrent)
 			: files(f)
-			, mapped_files(mf)
+			, renamed_files(mf)
 			, path(sp)
+			, part_file_dir(pfd)
 			, mode(sm)
 			, priorities(prio)
 			, info_hash(ih)
+			, v1(v1_torrent)
+			, v2(v2_torrent)
 		{}
+		// the file layout (sizes, paths, flags) of the torrent
 		file_storage const& files;
-		file_storage const* mapped_files = nullptr; // optional
-		std::string const& path;
+
+		// rename overlay applied on top of ``files``; on-disk paths
+		// resolved through this object take precedence over the
+		// originals
+		lt::renamed_files const& renamed_files;
+
+		// the directory where the torrent's files are stored
+		string_view path;
+
+		// directory in which the part file is created. If empty, the
+		// part file is placed under ``path``.
+		string_view part_file_dir;
+
+		// the storage allocation mode (sparse vs. pre-allocated)
 		storage_mode_t mode{storage_mode_sparse};
+
+		// per-file download priorities, indexed by file index
 		aux::vector<download_priority_t, file_index_t> const& priorities;
+
+		// the SHA-1 info-hash of the torrent (zero for v2-only
+		// torrents)
 		sha1_hash info_hash;
+
+		// indicates which BitTorrent protocol version(s) this storage
+		// is for. ``v1`` is true if the torrent has v1 metadata;
+		// ``v2`` is true if the torrent has v2 metadata (BEP 52). A
+		// hybrid torrent has both flags set.
+		bool v1;
+		bool v2;
 	};
 }
 

@@ -23,7 +23,6 @@ see LICENSE file.
 #include "libtorrent/aux_/request_blocks.hpp" // for source_rank
 
 #include "libtorrent/aux_/torrent_peer.hpp"
-#include "libtorrent/aux_/piece_picker.hpp"
 #include "libtorrent/socket.hpp"
 #include "libtorrent/address.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
@@ -36,7 +35,7 @@ see LICENSE file.
 #include "libtorrent/string_view.hpp"
 #include "libtorrent/pex_flags.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	struct torrent_peer_allocator_interface;
 
@@ -62,7 +61,7 @@ namespace libtorrent {
 		// these are used only by find_connect_candidates in order
 		// to implement peer ranking. See:
 		// http://blog.libtorrent.org/2012/12/swarm-connectivity/
-		external_ip ip;
+		aux::external_ip ip;
 		int port = 0;
 
 		// the number of times a peer must fail before it's no longer considered
@@ -95,6 +94,12 @@ namespace libtorrent {
 			, torrent_state* state);
 #endif
 
+#if TORRENT_USE_RTC
+        torrent_peer* add_rtc_peer(tcp::endpoint const& remote
+            , peer_source_flags_t src, pex_flags_t flags
+            , torrent_state* state);
+#endif
+
 		// this is called once for every torrent_peer we get from
 		// the tracker, pex, lsd or dht.
 		torrent_peer* add_peer(tcp::endpoint const& remote
@@ -124,6 +129,7 @@ namespace libtorrent {
 			, std::vector<tcp::endpoint>& banned);
 
 		void set_seed(torrent_peer* p, bool s);
+		void set_upload_only(torrent_peer* p, bool s);
 
 		// this clears all cached peer priorities. It's called when
 		// our external IP changes
@@ -194,7 +200,7 @@ namespace libtorrent {
 		bool is_force_erase_candidate(torrent_peer const& pe) const;
 		bool should_erase_immediately(torrent_peer const& p) const;
 
-		static constexpr erase_peer_flags_t force_erase = 1_bit;
+		static inline constexpr erase_peer_flags_t force_erase = 1_bit;
 		void erase_peers(torrent_state* state, erase_peer_flags_t flags = {});
 
 		peers_t m_peers;

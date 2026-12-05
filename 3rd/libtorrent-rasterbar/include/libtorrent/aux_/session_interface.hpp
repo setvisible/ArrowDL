@@ -36,25 +36,25 @@ see LICENSE file.
 
 namespace libtorrent {
 
-	struct peer_connection;
-	struct torrent;
-	struct peer_class_set;
 	struct peer_class_pool;
 	struct disk_observer;
-	struct torrent_peer;
 	struct disk_interface;
-	struct tracker_request;
-	struct request_callback;
-	struct external_ip;
-	struct torrent_peer_allocator_interface;
 	struct counters;
 
 namespace aux {
+	struct peer_class_set;
+	struct tracker_request;
+	struct request_callback;
+	struct peer_connection;
 	struct utp_socket_manager;
 	struct bandwidth_channel;
 	struct bandwidth_manager;
 	struct resolver_interface;
 	struct alert_manager;
+	struct torrent;
+	struct torrent_peer;
+	struct torrent_peer_allocator_interface;
+	struct external_ip;
 }
 
 	// hidden
@@ -71,8 +71,7 @@ namespace dht {
 #endif
 }
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
 
 	struct proxy_settings;
 	struct session_settings;
@@ -92,8 +91,8 @@ namespace aux {
 
 #if TORRENT_USE_ASSERTS
 		virtual bool is_single_thread() const = 0;
-		virtual bool has_peer(peer_connection const* p) const = 0;
-		virtual bool any_torrent_has_peer(peer_connection const* p) const = 0;
+		virtual bool has_peer(aux::peer_connection const* p) const = 0;
+		virtual bool any_torrent_has_peer(aux::peer_connection const* p) const = 0;
 		virtual bool is_posting_torrent_updates() const = 0;
 #endif
 	protected:
@@ -116,15 +115,15 @@ namespace aux {
 
 		// the logic in ip_voter relies on more reliable sources are represented
 		// by more significant bits
-		static constexpr ip_source_t source_dht = 1_bit;
-		static constexpr ip_source_t source_peer = 2_bit;
-		static constexpr ip_source_t source_tracker = 3_bit;
-		static constexpr ip_source_t source_router = 4_bit;
+		static inline constexpr ip_source_t source_dht = 1_bit;
+		static inline constexpr ip_source_t source_peer = 2_bit;
+		static inline constexpr ip_source_t source_tracker = 3_bit;
+		static inline constexpr ip_source_t source_router = 4_bit;
 
 		virtual void set_external_address(tcp::endpoint const& local_endpoint
 			, address const& ip
 			, ip_source_t source_type, address const& source) = 0;
-		virtual external_ip external_address() const = 0;
+		virtual aux::external_ip external_address() const = 0;
 
 		virtual disk_interface& disk_thread() = 0;
 
@@ -171,15 +170,15 @@ namespace aux {
 		virtual std::uint16_t listen_port() const = 0;
 		virtual std::uint16_t ssl_listen_port() const = 0;
 
-		virtual int listen_port(aux::transport ssl, address const& local_addr) = 0;
+		virtual int listen_port(aux::transport ssl, address const& local_addr) const = 0;
 
-		virtual void for_each_listen_socket(std::function<void(aux::listen_socket_handle const&)> f) = 0;
+		virtual std::uint32_t listen_socket_version() const = 0;
+		virtual void for_each_listen_socket(std::function<void(aux::listen_socket_handle const&)> f) const = 0;
 
 		// ask for which interface and port to bind outgoing peer connections on
 		virtual tcp::endpoint bind_outgoing_socket(socket_type& s, address const&
 			remote_address, error_code& ec) const = 0;
-		virtual bool verify_bound_address(address const& addr, bool utp
-			, error_code& ec) = 0;
+		virtual bool verify_bound_address(address const& addr, bool utp) = 0;
 
 #ifndef TORRENT_DISABLE_MUTABLE_TORRENTS
 		virtual std::vector<std::shared_ptr<torrent>> find_collection(
@@ -190,6 +189,7 @@ namespace aux {
 		virtual proxy_settings proxy() const = 0;
 
 #if TORRENT_USE_I2P
+		virtual i2p_connection& i2p_conn() = 0;
 		virtual char const* i2p_session() const = 0;
 		virtual std::string const& local_i2p_endpoint() const = 0;
 #endif
@@ -201,8 +201,8 @@ namespace aux {
 		virtual void apply_settings_pack(std::shared_ptr<settings_pack> pack) = 0;
 		virtual session_settings const& settings() const = 0;
 
-		virtual void queue_tracker_request(tracker_request req
-			, std::weak_ptr<request_callback> c) = 0;
+		virtual void queue_tracker_request(aux::tracker_request req
+			, std::weak_ptr<aux::request_callback> c) = 0;
 
 		// peer-classes
 		virtual void set_peer_classes(peer_class_set* s, address const& a, socket_type_t st) = 0;
@@ -211,7 +211,7 @@ namespace aux {
 		virtual bool ignore_unchoke_slots_set(peer_class_set const& set) const = 0;
 		virtual int copy_pertinent_channels(peer_class_set const& set
 			, int channel, bandwidth_channel** dst, int m) = 0;
-		virtual int use_quota_overhead(peer_class_set& set, int amount_down, int amount_up) = 0;
+		virtual std::uint8_t use_quota_overhead(peer_class_set& set, int amount_down, int amount_up) = 0;
 
 		virtual bandwidth_manager* get_bandwidth_manager(int channel) = 0;
 
@@ -223,29 +223,29 @@ namespace aux {
 
 		// this is the set of (subscribed) torrents that have changed
 		// their states since the last time the user requested updates.
-		static constexpr torrent_list_index_t torrent_state_updates{0};
+		static inline constexpr torrent_list_index_t torrent_state_updates{0};
 
 			// all torrents that want to be ticked every second
-		static constexpr torrent_list_index_t torrent_want_tick{1};
+		static inline constexpr torrent_list_index_t torrent_want_tick{1};
 
 			// all torrents that want more peers and are still downloading
 			// these typically have higher priority when connecting peers
-		static constexpr torrent_list_index_t torrent_want_peers_download{2};
+		static inline constexpr torrent_list_index_t torrent_want_peers_download{2};
 
 			// all torrents that want more peers and are finished downloading
-		static constexpr torrent_list_index_t torrent_want_peers_finished{3};
+		static inline constexpr torrent_list_index_t torrent_want_peers_finished{3};
 
 			// torrents that want auto-scrape (only paused auto-managed ones)
-		static constexpr torrent_list_index_t torrent_want_scrape{4};
+		static inline constexpr torrent_list_index_t torrent_want_scrape{4};
 
 			// auto-managed torrents by state. Only these torrents are considered
 			// when recalculating auto-managed torrents. started auto managed
 			// torrents that are inactive are not part of these lists, because they
 			// are not considered for auto managing (they are left started
 			// unconditionally)
-		static constexpr torrent_list_index_t torrent_downloading_auto_managed{5};
-		static constexpr torrent_list_index_t torrent_seeding_auto_managed{6};
-		static constexpr torrent_list_index_t torrent_checking_auto_managed{7};
+		static inline constexpr torrent_list_index_t torrent_downloading_auto_managed{5};
+		static inline constexpr torrent_list_index_t torrent_seeding_auto_managed{6};
+		static inline constexpr torrent_list_index_t torrent_checking_auto_managed{7};
 
 		static constexpr std::size_t num_torrent_lists = 8;
 
@@ -253,6 +253,7 @@ namespace aux {
 
 		virtual bool has_lsd() const = 0;
 		virtual void announce_lsd(sha1_hash const& ih, int port) = 0;
+		virtual void prioritize_lsd(std::weak_ptr<torrent> t) = 0;
 		virtual libtorrent::aux::utp_socket_manager* utp_socket_manager() = 0;
 		virtual void inc_boost_connections() = 0;
 		virtual std::vector<block_info>& block_info_storage() = 0;
@@ -288,6 +289,6 @@ namespace aux {
 
 		virtual ~session_interface() {}
 	};
-}}
+}
 
 #endif

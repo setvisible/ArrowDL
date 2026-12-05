@@ -30,52 +30,20 @@ using libtorrent::aux::session_impl;
 
 namespace libtorrent {
 
-	constexpr peer_class_t session_handle::global_peer_class_id;
-	constexpr peer_class_t session_handle::tcp_peer_class_id;
-	constexpr peer_class_t session_handle::local_peer_class_id;
-
-	constexpr save_state_flags_t session_handle::save_settings;
-#if TORRENT_ABI_VERSION <= 2
-	constexpr save_state_flags_t session_handle::save_dht_settings TORRENT_DEPRECATED;
-#endif
-	constexpr save_state_flags_t session_handle::save_dht_state;
-#if TORRENT_ABI_VERSION == 1
-	constexpr save_state_flags_t session_handle::save_encryption_settings;
-	constexpr save_state_flags_t session_handle::save_as_map TORRENT_DEPRECATED_ENUM;
-	constexpr save_state_flags_t session_handle::save_proxy TORRENT_DEPRECATED_ENUM;
-	constexpr save_state_flags_t session_handle::save_i2p_proxy TORRENT_DEPRECATED_ENUM;
-	constexpr save_state_flags_t session_handle::save_dht_proxy TORRENT_DEPRECATED_ENUM;
-	constexpr save_state_flags_t session_handle::save_peer_proxy TORRENT_DEPRECATED_ENUM;
-	constexpr save_state_flags_t session_handle::save_web_proxy TORRENT_DEPRECATED_ENUM;
-	constexpr save_state_flags_t session_handle::save_tracker_proxy TORRENT_DEPRECATED_ENUM;
-#endif
-	constexpr save_state_flags_t session_handle::save_extension_state;
-	constexpr save_state_flags_t session_handle::save_ip_filter;
-
-#if TORRENT_ABI_VERSION <= 2
-	constexpr session_flags_t session_handle::add_default_plugins;
-#endif
-#if TORRENT_ABI_VERSION == 1
-	constexpr session_flags_t session_handle::start_default_features;
-#endif
-	constexpr session_flags_t session_handle::paused;
-
-	constexpr remove_flags_t session_handle::delete_files;
-	constexpr remove_flags_t session_handle::delete_partfile;
-
-	constexpr reopen_network_flags_t session_handle::reopen_map_ports;
-
 	template <typename Fun, typename... Args>
 	void session_handle::async_call(Fun f, Args&&... a) const
 	{
 		std::shared_ptr<session_impl> s = m_impl.lock();
 		if (!s) aux::throw_ex<system_error>(errors::invalid_session_handle);
-		dispatch(s->get_context(), [=]() mutable
+		dispatch(s->get_context(), [s, f, packed_args = std::make_tuple(std::forward<Args>(a)...)]() mutable
 		{
 #ifndef BOOST_NO_EXCEPTIONS
 			try {
 #endif
-				(s.get()->*f)(std::forward<Args>(a)...);
+				std::apply([&](auto&&... args)
+				{
+					(s.get()->*f)(std::forward<Args>(args)...);
+				}, packed_args);
 #ifndef BOOST_NO_EXCEPTIONS
 			} catch (system_error const& e) {
 				s->alerts().emplace_alert<session_error_alert>(e.code(), e.what());
@@ -100,12 +68,15 @@ namespace libtorrent {
 		bool done = false;
 
 		std::exception_ptr ex;
-		dispatch(s->get_context(), [=, &done, &ex]() mutable
+		dispatch(s->get_context(), [s, f, &done, &ex, packed_args = std::make_tuple(std::forward<Args>(a)...)]() mutable
 		{
 #ifndef BOOST_NO_EXCEPTIONS
 			try {
 #endif
-				(s.get()->*f)(std::forward<Args>(a)...);
+				std::apply([&](auto&&... args)
+				{
+					(s.get()->*f)(std::forward<Args>(args)...);
+				}, packed_args);
 #ifndef BOOST_NO_EXCEPTIONS
 			} catch (...) {
 				ex = std::current_exception();
@@ -132,12 +103,15 @@ namespace libtorrent {
 		bool done = false;
 		Ret r;
 		std::exception_ptr ex;
-		dispatch(s->get_context(), [=, &r, &done, &ex]() mutable
+		dispatch(s->get_context(), [s, f, &r, &done, &ex, packed_args = std::make_tuple(std::forward<Args>(a)...)]() mutable
 		{
 #ifndef BOOST_NO_EXCEPTIONS
 			try {
 #endif
-				r = (s.get()->*f)(std::forward<Args>(a)...);
+				std::apply([&](auto&&... args)
+				{
+					r = (s.get()->*f)(std::forward<Args>(args)...);
+				}, packed_args);
 #ifndef BOOST_NO_EXCEPTIONS
 			} catch (...) {
 				ex = std::current_exception();
@@ -240,7 +214,12 @@ namespace libtorrent {
 
 	torrent_handle session_handle::find_torrent(sha1_hash const& info_hash) const
 	{
-		return sync_call_ret<torrent_handle>(&session_impl::find_torrent_handle, info_hash);
+		return sync_call_ret<torrent_handle>(&session_impl::find_torrent_handle, info_hash_t(info_hash));
+	}
+
+	torrent_handle session_handle::find_torrent(sha256_hash const& info_hash) const
+	{
+		return sync_call_ret<torrent_handle>(&session_impl::find_torrent_handle, info_hash_t(info_hash));
 	}
 
 	std::vector<torrent_handle> session_handle::get_torrents() const
@@ -368,7 +347,7 @@ namespace {
 		}
 
 		if (atp.info_hash.is_all_zeros()
-			&& string_begins_no_case("magnet:", atp.url.c_str()))
+			&& aux::string_begins_no_case("magnet:", atp.url))
 		{
 			error_code err;
 			parse_magnet_uri(atp.url, atp, err);
@@ -383,29 +362,29 @@ namespace {
 #ifndef BOOST_NO_EXCEPTIONS
 	torrent_handle session_handle::add_torrent(add_torrent_params&& params)
 	{
-#ifndef BOOST_NO_EXCEPTIONS
 		if (params.save_path.empty())
 			aux::throw_ex<system_error>(error_code(errors::invalid_save_path));
-#else
-		TORRENT_ASSERT_PRECOND(!params.save_path.empty());
-#endif
+
+		TORRENT_ASSERT_PRECOND(!is_complete(params.part_file_dir));
 
 #if TORRENT_ABI_VERSION < 3
 		if (!params.info_hashes.has_v1() && !params.info_hashes.has_v2() && !params.ti)
 			params.info_hashes.v1 = params.info_hash;
 #endif
 
+#if TORRENT_ABI_VERSION < 4
 		// the internal torrent object keeps and mutates state in the
 		// torrent_info object. We can't let that leak back to the client
+		// in ABI version 4, torrent_info is immutable, and we don't need to copy it
 		if (params.ti)
 			params.ti = std::make_shared<torrent_info>(*params.ti);
+#endif
 
 #if TORRENT_ABI_VERSION == 1
 		handle_backwards_compatible_resume_data(params);
 #endif
 		error_code ec;
-		auto ecr = std::ref(ec);
-		torrent_handle r = sync_call_ret<torrent_handle>(&session_impl::add_torrent, std::move(params), ecr);
+		auto r = sync_call_ret<torrent_handle>(&session_impl::add_torrent, std::move(params), std::ref(ec));
 		if (ec) aux::throw_ex<system_error>(ec);
 		return r;
 	}
@@ -418,6 +397,8 @@ namespace {
 
 	torrent_handle session_handle::add_torrent(add_torrent_params&& params, error_code& ec)
 	{
+		TORRENT_ASSERT_PRECOND(!is_complete(params.part_file_dir));
+
 		if (params.save_path.empty())
 		{
 			ec = error_code(errors::invalid_save_path);
@@ -438,8 +419,7 @@ namespace {
 #if TORRENT_ABI_VERSION == 1
 		handle_backwards_compatible_resume_data(params);
 #endif
-		auto ecr = std::ref(ec);
-		return sync_call_ret<torrent_handle>(&session_impl::add_torrent, std::move(params), ecr);
+		return sync_call_ret<torrent_handle>(&session_impl::add_torrent, std::move(params), std::ref(ec));
 	}
 
 	torrent_handle session_handle::add_torrent(add_torrent_params const& params, error_code& ec)
@@ -471,20 +451,14 @@ namespace {
 		if (params.ti)
 			params.ti = std::make_shared<torrent_info>(*params.ti);
 
-		// we cannot capture a unique_ptr into a lambda in c++11, so we use a raw
-		// pointer for now. async_call uses a lambda expression to post the call
-		// to the main thread
-		// TODO: in C++14, use unique_ptr and move it into the lambda
-		auto* p = new add_torrent_params(std::move(params));
-		auto guard = aux::scope_end([p]{ delete p; });
+		auto p = std::make_unique<add_torrent_params>(std::move(params));
 		p->save_path = complete(p->save_path);
 
 #if TORRENT_ABI_VERSION == 1
 		handle_backwards_compatible_resume_data(*p);
 #endif
 
-		async_call(&session_impl::async_add_torrent, p);
-		guard.disarm();
+		async_call(&session_impl::async_add_torrent, std::move(p));
 	}
 
 #ifndef BOOST_NO_EXCEPTIONS
@@ -809,7 +783,7 @@ namespace {
 	entry session_handle::state() const
 	{
 		entry ret;
-		auto retp = &ret;
+		auto* const retp = &ret;
 		sync_call(&session_impl::save_state, retp, save_state_flags_t::all());
 		return ret;
 	}
@@ -926,7 +900,7 @@ namespace {
 		if (net_interface == nullptr || strlen(net_interface) == 0)
 			net_interface = "0.0.0.0";
 
-		interfaces_str = print_endpoint(tcp::endpoint(make_address(net_interface, ec), std::uint16_t(port_range.first)));
+		interfaces_str = aux::print_endpoint(tcp::endpoint(make_address(net_interface, ec), std::uint16_t(port_range.first)));
 		if (ec) return;
 
 		p.set_str(settings_pack::listen_interfaces, interfaces_str);
@@ -1179,12 +1153,21 @@ namespace {
 		s->pop_alerts(alerts);
 	}
 
+#if TORRENT_ABI_VERSION < 4
 	alert* session_handle::wait_for_alert(time_duration max_wait)
+	{
+		std::shared_ptr<session_impl> s = m_impl.lock();
+		if (!s) aux::throw_ex<system_error>(errors::invalid_session_handle);
+		return s->wait_for_alert(max_wait) ? &s->m_legacy_dummy_alert : nullptr;
+	}
+#else
+	bool session_handle::wait_for_alert(time_duration max_wait)
 	{
 		std::shared_ptr<session_impl> s = m_impl.lock();
 		if (!s) aux::throw_ex<system_error>(errors::invalid_session_handle);
 		return s->wait_for_alert(max_wait);
 	}
+#endif
 
 	void session_handle::set_alert_notify(std::function<void()> const& fun)
 	{

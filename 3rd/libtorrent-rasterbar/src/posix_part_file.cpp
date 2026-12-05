@@ -43,11 +43,12 @@ see LICENSE file.
 
 #include "libtorrent/aux_/posix_part_file.hpp"
 #include "libtorrent/aux_/numeric_cast.hpp"
-#include "libtorrent/io.hpp"
+#include "libtorrent/aux_/io_bytes.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
 #include "libtorrent/assert.hpp"
 #include "libtorrent/aux_/vector.hpp"
 #include "libtorrent/aux_/path.hpp"
-#include "libtorrent/aux_/storage_utils.hpp" // for iovec_t
+#include "libtorrent/aux_/storage_utils.hpp" // for copy_file
 
 #include <functional> // for std::function
 #include <cstdint>
@@ -55,8 +56,7 @@ see LICENSE file.
 namespace {
 
 	// round up to even kilobyte
-	int round_up(int n)
-	{ return (n + 1023) & ~0x3ff; }
+	int round_up(int n) { return (n + 1023) & ~0x3ff; }
 }
 
 namespace libtorrent {
@@ -104,7 +104,7 @@ namespace aux {
 		aux::vector<bool, slot_index_t> free_slots;
 		free_slots.resize(num_pieces, true);
 
-		for (piece_index_t i = piece_index_t(0); i < piece_index_t(num_pieces); ++i)
+		for (auto i = piece_index_t(0); i < piece_index_t(num_pieces); ++i)
 		{
 			slot_index_t const slot(read_int32(ptr));
 			if (static_cast<int>(slot) < 0) continue;
@@ -153,7 +153,7 @@ namespace aux {
 		return slot;
 	}
 
-	int posix_part_file::write(span<char> buf, piece_index_t const piece
+	int posix_part_file::write(span<char const> buf, piece_index_t const piece
 		, int const offset, error_code& ec)
 	{
 		TORRENT_ASSERT(offset >= 0);
@@ -190,7 +190,7 @@ namespace aux {
 		auto const i = m_piece_map.find(piece);
 		if (i == m_piece_map.end())
 		{
-			ec = make_error_code(boost::system::errc::no_such_file_or_directory);
+			ec.assign(errors::partfile_missing_piece, libtorrent_category());
 			return -1;
 		}
 
@@ -243,8 +243,7 @@ namespace aux {
 		auto const i = m_piece_map.find(piece);
 		if (i == m_piece_map.end())
 		{
-			ec = error_code(boost::system::errc::no_such_file_or_directory
-				, boost::system::generic_category());
+			ec.assign(errors::partfile_missing_piece, libtorrent_category());
 			return -1;
 		}
 
@@ -262,7 +261,10 @@ namespace aux {
 		auto const ret = std::fread(buffer.data(), 1, buffer.size(), f.file());
 		if (ret != buffer.size())
 		{
-			ec.assign(errno, generic_category());
+			if (std::ferror(f.file()))
+				ec.assign(errno, generic_category());
+			else
+				ec.assign(errors::file_too_short, libtorrent_category());
 			return -1;
 		}
 		ph.update(buffer);
@@ -338,7 +340,8 @@ namespace aux {
 			if (ec)
 			{
 				storage_error se;
-				aux::copy_file(old_path, new_path, se);
+				aux::copy_file_buffer buf;
+				aux::copy_file(old_path, new_path, se, buf);
 				ec = se.ec;
 				if (ec) return;
 				remove(old_path, ec);
@@ -354,7 +357,8 @@ namespace aux {
 		if (m_piece_map.empty()) return;
 
 		piece_index_t piece(int(offset / m_piece_size));
-		piece_index_t const end = piece_index_t(int(((offset + size) + m_piece_size - 1) / m_piece_size));
+		piece_index_t const end = piece_index_t(
+			static_cast<int>(aux::ceil_div(offset + size, std::int64_t(m_piece_size))));
 
 		std::unique_ptr<char[]> buf;
 
@@ -381,7 +385,12 @@ namespace aux {
 				}
 				auto bytes_read = std::fread(buf.get(), 1, std::size_t(block_to_copy), file.file());
 				if (int(bytes_read) != block_to_copy)
-					ec.assign(errno, generic_category());
+				{
+					if (std::ferror(file.file()))
+						ec.assign(errno, generic_category());
+					else
+						ec.assign(errors::file_too_short, libtorrent_category());
+				}
 
 				if (ec) return;
 

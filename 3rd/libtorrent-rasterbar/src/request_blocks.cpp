@@ -19,9 +19,10 @@ see LICENSE file.
 #include "libtorrent/aux_/alert_manager.hpp"
 #include "libtorrent/aux_/has_block.hpp"
 
+#include <cstdint>
 #include <vector>
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	int source_rank(peer_source_flags_t const source_bitmask)
 	{
@@ -72,7 +73,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (c.should_log(peer_log_alert::info))
 		{
-			c.peer_log(peer_log_alert::info, "PIECE_PICKER"
+			c.peer_log(peer_log_alert::info, peer_log_alert::piece_picker
 				, "dlq: %d rqq: %d target: %d req: %d endgame: %d"
 				, int(c.download_queue().size()), int(c.request_queue().size())
 				, desired_queue_size, num_requests, c.endgame());
@@ -91,28 +92,31 @@ namespace libtorrent {
 
 		int prefer_contiguous_blocks = c.prefer_contiguous_blocks();
 
-		if (prefer_contiguous_blocks == 0
-			&& !time_critical_mode
-			&& t.settings().get_int(settings_pack::whole_pieces_threshold) > 0)
+		if (prefer_contiguous_blocks == 0 && !time_critical_mode)
 		{
-			// if our download rate lets us download a whole piece in
-			// "whole_pieces_threshold" seconds, we prefer to pick an entire piece.
-			// If we can download multiple whole pieces, we prefer to download that
-			// many contiguous pieces.
+			int const whole_pieces_threshold =
+				t.settings().get_int(settings_pack::whole_pieces_threshold);
+			if (whole_pieces_threshold > 0)
+			{
+				// if our download rate lets us download a whole piece in
+				// "whole_pieces_threshold" seconds, we prefer to pick an entire piece.
+				// If we can download multiple whole pieces, we prefer to download that
+				// many contiguous pieces.
 
-			// download_rate times the whole piece threshold (seconds) gives the
-			// number of bytes downloaded in one window of that threshold, divided
-			// by the piece size give us the number of (whole) pieces downloaded
-			// in the window.
-			int const contiguous_pieces =
-				std::min(c.statistics().download_payload_rate()
-				* t.settings().get_int(settings_pack::whole_pieces_threshold)
-				, 8 * 1024 * 1024)
-				/ t.torrent_file().piece_length();
+				// download_rate times the whole piece threshold (seconds) gives the
+				// number of bytes downloaded in one window of that threshold, divided
+				// by the piece size give us the number of (whole) pieces downloaded
+				// in the window.
+				std::int64_t const download_window =
+					std::int64_t(c.statistics().download_payload_rate()) * whole_pieces_threshold;
+				int const contiguous_pieces =
+					int(std::min(download_window, std::int64_t(8 * 1024 * 1024))
+						/ t.torrent_file().piece_length());
 
-			int const blocks_per_piece = t.torrent_file().piece_length() / t.block_size();
+				int const blocks_per_piece = t.torrent_file().piece_length() / t.block_size();
 
-			prefer_contiguous_blocks = contiguous_pieces * blocks_per_piece;
+				prefer_contiguous_blocks = contiguous_pieces * blocks_per_piece;
+			}
 		}
 
 		// if we prefer whole pieces, the piece picker will pick at least
@@ -161,10 +165,10 @@ namespace libtorrent {
 		if (t.alerts().should_post<picker_log_alert>()
 			&& !interesting_pieces.empty())
 		{
-			t.alerts().emplace_alert<picker_log_alert>(t.get_handle(), c.remote()
-				, c.pid(), flags, interesting_pieces);
+			t.alerts().emplace_alert<picker_log_alert>(
+				t.get_handle(), c.remote_endpoint(), c.pid(), flags, interesting_pieces);
 		}
-		c.peer_log(peer_log_alert::info, "PIECE_PICKER"
+		c.peer_log(peer_log_alert::info, peer_log_alert::piece_picker
 			, "prefer_contiguous: %d picked: %d"
 			, prefer_contiguous_blocks, int(interesting_pieces.size()));
 #else
@@ -222,7 +226,7 @@ namespace libtorrent {
 				if (j != dq.end()) TORRENT_ASSERT(j->timed_out || j->not_wanted);
 #endif
 #ifndef TORRENT_DISABLE_LOGGING
-				c.peer_log(peer_log_alert::info, "PIECE_PICKER"
+				c.peer_log(peer_log_alert::info, peer_log_alert::piece_picker
 					, "not_picking: %d,%d already in queue"
 					, static_cast<int>(pb.piece_index), pb.block_index);
 #endif

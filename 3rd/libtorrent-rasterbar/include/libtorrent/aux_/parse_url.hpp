@@ -16,15 +16,16 @@ see LICENSE file.
 #include <tuple>
 #include <string>
 
+#include "libtorrent/string_view.hpp"
 #include "libtorrent/error_code.hpp"
 #include "libtorrent/string_view.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	// returns protocol, auth, hostname, port, path
 	TORRENT_EXTRA_EXPORT std::tuple<std::string, std::string
 		, std::string, int, std::string>
-		parse_url_components(std::string url, error_code& ec);
+		parse_url_components(string_view url, error_code& ec);
 
 	// split a URL in its base and path parts
 	TORRENT_EXTRA_EXPORT std::tuple<std::string, std::string>
@@ -39,6 +40,17 @@ namespace libtorrent {
 	// arguments are "info_hash", "port", "key", "event", "uploaded",
 	// "downloaded", "left" or "corrupt".
 	TORRENT_EXTRA_EXPORT bool has_tracker_query_string(string_view query_string);
+
+	// returns true if the url is a valid tracker url (http, https, udp, ws, wss)
+	TORRENT_EXTRA_EXPORT bool is_valid_tracker_url(string_view url);
+
+	// returns true if the two URLs have the same origin, i.e. the same scheme,
+	// host and (effective) port. Scheme and host are compared
+	// case-insensitively. This helper is intended for http/https URLs: a
+	// missing port is treated as 443 for "https" and 80 otherwise. Returns
+	// false if either URL fails to parse. Used to decide whether credentials
+	// may be forwarded across an HTTP redirect.
+	TORRENT_EXTRA_EXPORT bool same_origin(std::string const& a, std::string const& b);
 }
 
 #endif

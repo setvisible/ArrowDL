@@ -24,7 +24,7 @@ see LICENSE file.
 #include <libtorrent/aux_/pool.hpp>
 
 namespace libtorrent {
-class entry;
+struct entry;
 namespace aux {
 	struct session_settings;
 }

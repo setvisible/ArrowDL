@@ -14,8 +14,7 @@ see LICENSE file.
 
 #include "libtorrent/aux_/bandwidth_queue_entry.hpp"
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
 
 	bw_request::bw_request(std::shared_ptr<bandwidth_socket> pe
 		, int blk, int prio)
@@ -36,7 +35,7 @@ namespace aux {
 		--ttl;
 		if (quota == 0) return quota;
 
-		for (int j = 0; j < 5 && channel[j]; ++j)
+		for (int j = 0; j < max_bandwidth_channels && channel[j]; ++j)
 		{
 			if (channel[j]->throttle() == 0) continue;
 			if (channel[j]->tmp == 0) continue;
@@ -44,7 +43,7 @@ namespace aux {
 				* priority / channel[j]->tmp), quota);
 		}
 		assigned += quota;
-		for (int j = 0; j < 5 && channel[j]; ++j)
+		for (int j = 0; j < max_bandwidth_channels && channel[j]; ++j)
 			channel[j]->use_quota(quota);
 		TORRENT_ASSERT(assigned <= request_size);
 		return quota;
@@ -54,5 +53,4 @@ namespace aux {
 		, "should be nothrow move constructible");
 	static_assert(std::is_nothrow_move_assignable<bw_request>::value
 		, "should be nothrow move assignable");
-}
 }

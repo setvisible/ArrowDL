@@ -13,8 +13,8 @@ see LICENSE file.
 */
 
 #include <libtorrent/config.hpp>
-#include <libtorrent/io.hpp>
-#include <libtorrent/random.hpp>
+#include <libtorrent/aux_/io_bytes.hpp>
+#include <libtorrent/aux_/random.hpp>
 #include <libtorrent/aux_/invariant_check.hpp>
 #include <libtorrent/kademlia/rpc_manager.hpp>
 #include <libtorrent/kademlia/routing_table.hpp>
@@ -30,7 +30,6 @@ see LICENSE file.
 
 #include <libtorrent/aux_/socket_io.hpp> // for print_endpoint
 #include <libtorrent/aux_/time.hpp> // for aux::time_now
-#include <libtorrent/aux_/aligned_union.hpp>
 #include <libtorrent/aux_/ip_helpers.hpp> // for is_v6
 
 #include <type_traits>
@@ -42,18 +41,7 @@ see LICENSE file.
 
 using namespace std::placeholders;
 
-namespace libtorrent { namespace dht {
-
-// TODO: 3 move this into it's own .cpp file
-
-constexpr observer_flags_t observer::flag_queried;
-constexpr observer_flags_t observer::flag_initial;
-constexpr observer_flags_t observer::flag_no_id;
-constexpr observer_flags_t observer::flag_short_timeout;
-constexpr observer_flags_t observer::flag_failed;
-constexpr observer_flags_t observer::flag_ipv6_address;
-constexpr observer_flags_t observer::flag_alive;
-constexpr observer_flags_t observer::flag_done;
+namespace libtorrent::dht {
 
 dht_observer* observer::get_observer() const
 {
@@ -108,6 +96,7 @@ void observer::done()
 void observer::short_timeout()
 {
 	if (flags & flag_short_timeout) return;
+	flags |= flag_short_timeout;
 	m_algorithm->failed(self(), traversal_algorithm::short_timeout);
 }
 
@@ -125,17 +114,20 @@ void observer::set_id(node_id const& id)
 	if (m_algorithm) m_algorithm->resort_result(this);
 }
 
-using observer_storage = aux::aligned_union<1
-	, find_data_observer
-	, announce_observer
-	, put_data_observer
-	, direct_observer
-	, get_item_observer
-	, get_peers_observer
-	, obfuscated_get_peers_observer
-	, sample_infohashes_observer
-	, null_observer
-	, traversal_observer>::type;
+namespace {
+
+	std::size_t const observer_storage_size = std::max(
+	{sizeof(find_data_observer)
+	, sizeof(announce_observer)
+	, sizeof(put_data_observer)
+	, sizeof(direct_observer)
+	, sizeof(get_item_observer)
+	, sizeof(get_peers_observer)
+	, sizeof(obfuscated_get_peers_observer)
+	, sizeof(sample_infohashes_observer)
+	, sizeof(null_observer)
+	, sizeof(traversal_observer)});
+}
 
 rpc_manager::rpc_manager(node_id const& our_id
 	, aux::session_settings const& settings
@@ -143,7 +135,7 @@ rpc_manager::rpc_manager(node_id const& our_id
 	, aux::listen_socket_handle sock
 	, socket_manager* sock_man
 	, dht_logger* log)
-	: m_pool_allocator(sizeof(observer_storage), 10)
+	: m_pool_allocator(observer_storage_size, 10)
 	, m_sock(std::move(sock))
 	, m_sock_man(sock_man)
 #ifndef TORRENT_DISABLE_LOGGING
@@ -187,7 +179,7 @@ void rpc_manager::free_observer(void* ptr)
 #if TORRENT_USE_ASSERTS
 size_t rpc_manager::allocation_size() const
 {
-	return sizeof(observer_storage);
+	return observer_storage_size;
 }
 #endif
 #if TORRENT_USE_INVARIANT_CHECKS
@@ -210,7 +202,7 @@ void rpc_manager::unreachable(udp::endpoint const& ep)
 	if (m_log->should_log(dht_logger::rpc_manager))
 	{
 		m_log->log(dht_logger::rpc_manager, "PORT_UNREACHABLE [ ip: %s ]"
-			, print_endpoint(ep).c_str());
+			, aux::print_endpoint(ep).c_str());
 	}
 #endif
 
@@ -242,17 +234,17 @@ bool rpc_manager::incoming(msg const& m, node_id* id)
 	// if we don't have the transaction id in our
 	// request list, ignore the packet
 
-	auto transaction_id = m.message.dict_find_string_value("t");
+	auto const transaction_id = m.message.dict_find_string_value("t");
 	if (transaction_id.empty()) return false;
 
-	auto ptr = transaction_id.begin();
+	auto const* ptr = transaction_id.data();
 	std::uint16_t const tid = transaction_id.size() != 2 ? std::uint64_t(0xffff) : aux::read_uint16(ptr);
 
 	observer_ptr o;
 	auto range = m_transactions.equal_range(tid);
 	for (auto i = range.first; i != range.second; ++i)
 	{
-		if (m.addr.address() != i->second->target_addr()) continue;
+		if (m.addr != i->second->target_ep()) continue;
 		o = i->second;
 		i = m_transactions.erase(i);
 		break;
@@ -264,7 +256,7 @@ bool rpc_manager::incoming(msg const& m, node_id* id)
 		if (m_table.native_endpoint(m.addr) && m_log->should_log(dht_logger::rpc_manager))
 		{
 			m_log->log(dht_logger::rpc_manager, "reply with unknown transaction id size: %d from %s"
-				, int(transaction_id.size()), print_endpoint(m.addr).c_str());
+				, int(transaction_id.size()), aux::print_endpoint(m.addr).c_str());
 		}
 #endif
 		// this isn't necessarily because the other end is doing
@@ -285,7 +277,7 @@ bool rpc_manager::incoming(msg const& m, node_id* id)
 	{
 		m_log->log(dht_logger::rpc_manager, "[%u] round trip time(ms): %" PRId64 " from %s"
 			, o->algorithm()->id(), total_milliseconds(now - o->sent())
-			, print_endpoint(m.addr).c_str());
+			, aux::print_endpoint(m.addr).c_str());
 	}
 #endif
 
@@ -302,14 +294,14 @@ bool rpc_manager::incoming(msg const& m, node_id* id)
 			{
 				m_log->log(dht_logger::rpc_manager, "[%u] reply with error from %s: (%" PRId64 ") %s"
 					, o->algorithm()->id()
-					, print_endpoint(m.addr).c_str()
+					, aux::print_endpoint(m.addr).c_str()
 					, err.list_int_value_at(0)
-					, err.list_string_value_at(1).to_string().c_str());
+					, std::string(err.list_string_value_at(1)).c_str());
 			}
 			else
 			{
 				m_log->log(dht_logger::rpc_manager, "[%u] reply with (malformed) error from %s"
-					, o->algorithm()->id(), print_endpoint(m.addr).c_str());
+					, o->algorithm()->id(), aux::print_endpoint(m.addr).c_str());
 			}
 		}
 #endif
@@ -352,7 +344,7 @@ bool rpc_manager::incoming(msg const& m, node_id* id)
 	{
 		m_log->log(dht_logger::rpc_manager, "[%u] reply with transaction id: %d from %s"
 			, o->algorithm()->id(), int(transaction_id.size())
-			, print_endpoint(m.addr).c_str());
+			, aux::print_endpoint(m.addr).c_str());
 	}
 #endif
 	o->reply(m);
@@ -401,7 +393,7 @@ time_duration rpc_manager::tick()
 			{
 				m_log->log(dht_logger::rpc_manager, "[%u] timing out transaction id: %d from: %s"
 					, o->algorithm()->id(), i->first
-					, print_endpoint(o->target_ep()).c_str());
+					, aux::print_endpoint(o->target_ep()).c_str());
 			}
 #endif
 			i = m_transactions.erase(i);
@@ -418,7 +410,7 @@ time_duration rpc_manager::tick()
 			{
 				m_log->log(dht_logger::rpc_manager, "[%u] short-timing out transaction id: %d from: %s"
 					, o->algorithm()->id(), i->first
-					, print_endpoint(o->target_ep()).c_str());
+					, aux::print_endpoint(o->target_ep()).c_str());
 			}
 #endif
 			++i;
@@ -456,7 +448,7 @@ bool rpc_manager::invoke(entry& e, udp::endpoint const& target_addr
 	std::string transaction_id;
 	transaction_id.resize(2);
 	char* out = &transaction_id[0];
-	std::uint16_t const tid = std::uint16_t(random(0xffff));
+	auto const tid = std::uint16_t(aux::random(0xffff));
 	aux::write_uint16(tid, out);
 	e["t"] = transaction_id;
 
@@ -477,7 +469,7 @@ bool rpc_manager::invoke(entry& e, udp::endpoint const& target_addr
 	{
 		m_log->log(dht_logger::rpc_manager, "[%u] invoking %s -> %s"
 			, o->algorithm()->id(), e["q"].string().c_str()
-			, print_endpoint(target_addr).c_str());
+			, aux::print_endpoint(target_addr).c_str());
 	}
 #endif
 
@@ -507,4 +499,4 @@ observer::~observer()
 #endif
 }
 
-} } // namespace libtorrent::dht
+} // namespace libtorrent::dht

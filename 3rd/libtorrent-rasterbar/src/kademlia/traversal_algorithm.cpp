@@ -20,6 +20,7 @@ see LICENSE file.
 #include <libtorrent/aux_/socket_io.hpp> // for read_*_endpoint
 #include <libtorrent/alert_types.hpp> // for dht_lookup
 #include <libtorrent/aux_/time.hpp>
+#include <libtorrent/ip_filter.hpp>
 
 #ifndef TORRENT_DISABLE_LOGGING
 #include <libtorrent/hex.hpp> // to_hex
@@ -27,10 +28,7 @@ see LICENSE file.
 
 using namespace std::placeholders;
 
-namespace libtorrent {
-namespace dht {
-
-constexpr traversal_flags_t traversal_algorithm::short_timeout;
+namespace libtorrent::dht {
 
 #if TORRENT_USE_ASSERTS
 template <class It, class Cmp>
@@ -113,6 +111,10 @@ void traversal_algorithm::add_entry(node_id const& id
 	INVARIANT_CHECK;
 	if (m_done) return;
 
+	// don't send requests to ourself
+	if (id == m_node.nid())
+		return;
+
 	TORRENT_ASSERT(m_node.m_rpc.allocation_size() >= sizeof(find_data_observer));
 	auto o = new_observer(addr, id);
 	if (!o)
@@ -143,7 +145,7 @@ void traversal_algorithm::add_entry(node_id const& id
 		{
 			logger->log(dht_logger::traversal
 				, "[%u] ADD (no-id) id: %s addr: %s distance: %d invoke-count: %d type: %s"
-				, m_id, aux::to_hex(id).c_str(), print_endpoint(addr).c_str()
+				, m_id, aux::to_hex(id).c_str(), aux::print_endpoint(addr).c_str()
 				, distance_exp(m_target, id), m_invoke_count, name());
 		}
 #endif
@@ -196,7 +198,7 @@ void traversal_algorithm::add_entry(node_id const& id
 				{
 					logger->log(dht_logger::traversal
 						, "[%u] traversal DUPLICATE node. id: %s addr: %s type: %s"
-						, m_id, aux::to_hex(o->id()).c_str(), print_address(o->target_addr()).c_str(), name());
+						, m_id, aux::to_hex(o->id()).c_str(), aux::print_address(o->target_addr()).c_str(), name());
 				}
 #endif
 				return;
@@ -214,7 +216,7 @@ void traversal_algorithm::add_entry(node_id const& id
 			{
 				logger->log(dht_logger::traversal
 					, "[%u] ADD id: %s addr: %s distance: %d invoke-count: %d type: %s"
-					, m_id, aux::to_hex(id).c_str(), print_endpoint(addr).c_str()
+					, m_id, aux::to_hex(id).c_str(), aux::print_endpoint(addr).c_str()
 					, distance_exp(m_target, id), m_invoke_count, name());
 			}
 #endif
@@ -244,10 +246,7 @@ void traversal_algorithm::add_entry(node_id const& id
 				--m_invoke_count;
 
 				if (ptr->flags & observer::flag_short_timeout)
-				{
-					TORRENT_ASSERT(m_branch_factor > 0);
-					--m_branch_factor;
-				}
+					restore_branch_factor();
 			}
 
 #if TORRENT_USE_ASSERTS
@@ -290,10 +289,23 @@ void traversal_algorithm::traverse(node_id const& id, udp::endpoint const& addr)
 	}
 #endif
 
+	if (filtered(addr))
+		return;
+
 	// let the routing table know this node may exist
 	m_node.m_table.heard_about(id, addr);
 
 	add_entry(id, addr, {});
+}
+
+bool traversal_algorithm::filtered(udp::endpoint const& addr) const
+{
+	if (m_node.observer() == nullptr)
+		return false;
+	if (!m_node.settings().get_bool(settings_pack::apply_filter_to_dht))
+		return false;
+	ip_filter const* filter = m_node.observer()->get_dht_ip_filter();
+	return filter != nullptr && filter->access(addr.address()) == ip_filter::blocked;
 }
 
 void traversal_algorithm::finished(observer_ptr o)
@@ -306,10 +318,7 @@ void traversal_algorithm::finished(observer_ptr o)
 	// if this flag is set, it means we increased the
 	// branch factor for it, and we should restore it
 	if (o->flags & observer::flag_short_timeout)
-	{
-		TORRENT_ASSERT(m_branch_factor > 0);
-		--m_branch_factor;
-	}
+		restore_branch_factor();
 
 	TORRENT_ASSERT((o->flags & (observer::flag_queried
 		| observer::flag_alive
@@ -329,9 +338,10 @@ void traversal_algorithm::finished(observer_ptr o)
 // So, if this is true, don't make another request
 void traversal_algorithm::failed(observer_ptr o, traversal_flags_t const flags)
 {
-	// don't tell the routing table about
-	// node ids that we just generated ourself
-	if (!(o->flags & observer::flag_no_id))
+	// only the final timeout counts as a failure, the short timeout just
+	// opens up the slot. Don't tell the routing table about node ids that we
+	// just generated ourself
+	if (!(flags & short_timeout) && !(o->flags & observer::flag_no_id))
 		m_node.m_table.node_failed(o->id(), o->target_ep());
 
 	if (m_results.empty()) return;
@@ -347,12 +357,11 @@ void traversal_algorithm::failed(observer_ptr o, traversal_flags_t const flags)
 		// we do get a late response, keep the handler
 		// around for some more, but open up the slot
 		// by increasing the branch factor
-		if (!(o->flags & observer::flag_short_timeout)
-			&& m_branch_factor < std::numeric_limits<std::int8_t>::max())
-		{
+		TORRENT_ASSERT(o->flags & observer::flag_short_timeout);
+		// saturating, the flag stays set either way so the short timeout is
+		// not reported again
+		if (m_branch_factor < std::numeric_limits<std::int8_t>::max())
 			++m_branch_factor;
-			o->flags |= observer::flag_short_timeout;
-		}
 #ifndef TORRENT_DISABLE_LOGGING
 		log_timeout(o, "1ST_");
 #endif
@@ -374,14 +383,17 @@ void traversal_algorithm::failed(observer_ptr o, traversal_flags_t const flags)
 	}
 
 	if (decrement_branch_factor)
-	{
-		TORRENT_ASSERT(m_branch_factor > 1);
-		--m_branch_factor;
-		if (m_branch_factor <= 0) m_branch_factor = 1;
-	}
+		restore_branch_factor();
 
 	bool const is_done = add_requests();
 	if (is_done) done();
+}
+
+void traversal_algorithm::restore_branch_factor()
+{
+	TORRENT_ASSERT(m_branch_factor > 0);
+	if (m_branch_factor > m_node.branch_factor())
+		--m_branch_factor;
 }
 
 #ifndef TORRENT_DISABLE_LOGGING
@@ -394,7 +406,7 @@ void traversal_algorithm::log_timeout(observer_ptr const& o, char const* prefix)
 			, "[%u] %sTIMEOUT id: %s distance: %d addr: %s branch-factor: %d "
 			"invoke-count: %d type: %s"
 			, m_id, prefix, aux::to_hex(o->id()).c_str(), distance_exp(m_target, o->id())
-			, print_address(o->target_addr()).c_str(), m_branch_factor
+			, aux::print_address(o->target_addr()).c_str(), m_branch_factor
 			, m_invoke_count, name());
 	}
 
@@ -420,8 +432,7 @@ void traversal_algorithm::done()
 			| observer::flag_short_timeout))
 			== (observer::flag_queried | observer::flag_short_timeout))
 		{
-			TORRENT_ASSERT(m_branch_factor > 0);
-			--m_branch_factor;
+			restore_branch_factor();
 		}
 
 		if ((o->flags & (observer::flag_queried | observer::flag_failed)) == observer::flag_queried)
@@ -441,7 +452,7 @@ void traversal_algorithm::done()
 			logger->log(dht_logger::traversal
 				, "[%u] id: %s distance: %d addr: %s"
 				, m_id, aux::to_hex(o->id()).c_str(), closest_target
-				, print_endpoint(o->target_ep()).c_str());
+				, aux::print_endpoint(o->target_ep()).c_str());
 
 			--results_target;
 			int const dist = distance_exp(m_target, o->id());
@@ -527,7 +538,7 @@ bool traversal_algorithm::add_requests()
 				"distance: %d id: %s addr: %s type: %s"
 				, m_id, int(m_results.end() - i), outstanding, int(m_invoke_count)
 				, int(m_branch_factor), distance_exp(m_target, o->id()), aux::to_hex(o->id()).c_str()
-				, print_address(o->target_addr()).c_str(), name());
+				, aux::print_address(o->target_addr()).c_str(), name());
 		}
 #endif
 
@@ -568,6 +579,9 @@ void traversal_algorithm::add_router_entries()
 			, m_id, int(std::distance(m_node.m_table.begin(), m_node.m_table.end())));
 	}
 #endif
+	// router nodes are explicitly configured, trusted bootstrap endpoints;
+	// like add_router_node(), they are intentionally exempt from the DHT IP
+	// filter
 	for (auto const& n : m_node.m_table)
 		add_entry(node_id(), n, observer::flag_initial);
 }
@@ -656,7 +670,8 @@ void traversal_algorithm::check_invariant() const
 	if (m_initialized)
 	{
 		int const default_branch_factor = aux::numeric_cast<std::int8_t>(m_node.branch_factor());
-		TORRENT_ASSERT(outstanding_short_timeout + default_branch_factor == m_branch_factor);
+		// the branch factor saturates, so it may fall behind the count
+		TORRENT_ASSERT(outstanding_short_timeout + default_branch_factor >= m_branch_factor);
 	}
 	TORRENT_ASSERT(outstanding_requests == m_invoke_count);
 }
@@ -706,7 +721,7 @@ void traversal_observer::reply(msg const& m)
 		logger->log(dht_logger::traversal
 			, "[%u] RESPONSE id: %s invoke-count: %d addr: %s type: %s"
 			, algorithm()->id(), hex_id, algorithm()->invoke_count()
-			, print_endpoint(target_ep()).c_str(), algorithm()->name());
+			, aux::print_endpoint(target_ep()).c_str(), algorithm()->name());
 	}
 #endif
 
@@ -731,4 +746,4 @@ void traversal_observer::reply(msg const& m)
 	set_id(node_id(id.string_ptr()));
 }
 
-} } // namespace libtorrent::dht
+} // namespace libtorrent::dht

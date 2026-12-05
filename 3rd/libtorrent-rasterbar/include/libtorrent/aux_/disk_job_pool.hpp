@@ -12,23 +12,57 @@ see LICENSE file.
 #define TORRENT_DISK_JOB_POOL
 
 #include "libtorrent/config.hpp"
-#include "libtorrent/aux_/mmap_disk_job.hpp" // for job_action_t
 #include "libtorrent/aux_/pool.hpp"
+#include "libtorrent/aux_/disk_job.hpp"
 #include <mutex>
+#include <new> // for placement new
 
 namespace libtorrent {
 namespace aux {
 
-	struct mmap_disk_job;
-
-	struct TORRENT_EXTRA_EXPORT disk_job_pool
+	template <typename T>
+	struct disk_job_pool
 	{
 		disk_job_pool();
 		~disk_job_pool();
 
-		mmap_disk_job* allocate_job(job_action_t type);
-		void free_job(mmap_disk_job* j);
-		void free_jobs(mmap_disk_job** j, int num);
+		template <typename JobType, typename Storage, typename... Args>
+		T* allocate_job(
+			disk_job_flags_t const flags
+			, Storage stor
+			, Args&&... args)
+		{
+			std::lock_guard<std::mutex> l(m_job_mutex);
+			void* storage = m_job_pool.malloc();
+			disk_job j{
+				tailqueue_node<disk_job>{},
+				flags,
+				status_t{},
+				storage_error{},
+				JobType{std::forward<Args>(args)...},
+#if TORRENT_DISK_LATENCY_STATS
+				{}, // start_time (stamped later in add_job, on the network thread)
+#endif
+#if TORRENT_USE_ASSERTS
+				true, // in_use
+				false, // job_posted
+				false, // callback_called
+				false, // blocked
+#endif
+			};
+			T* const ptr = new (storage) T{std::move(j), std::move(stor)};
+			m_job_pool.set_next_size(100);
+			++m_jobs_in_use;
+			if constexpr (std::is_same_v<JobType, job::read>)
+				++m_read_jobs;
+			else if constexpr (std::is_same_v<JobType, job::write>)
+				++m_write_jobs;
+
+			return ptr;
+		}
+
+		void free_job(T* j);
+		void free_jobs(T** j, int num);
 
 		int jobs_in_use() const { return m_jobs_in_use; }
 		int read_jobs_in_use() const { return m_read_jobs; }
@@ -44,8 +78,13 @@ namespace aux {
 		int m_write_jobs;
 
 		std::mutex m_job_mutex;
-		aux::object_pool<mmap_disk_job> m_job_pool;
+		aux::pool m_job_pool;
 	};
+
+	struct mmap_disk_job;
+	struct pread_disk_job;
+	extern template struct disk_job_pool<aux::mmap_disk_job>;
+	extern template struct disk_job_pool<aux::pread_disk_job>;
 }
 }
 

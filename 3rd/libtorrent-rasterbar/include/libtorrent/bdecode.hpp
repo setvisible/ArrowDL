@@ -25,7 +25,6 @@ see LICENSE file.
 #include "libtorrent/assert.hpp"
 #include "libtorrent/span.hpp"
 #include "libtorrent/string_view.hpp"
-#include "libtorrent/aux_/noexcept_movable.hpp"
 
 /*
 
@@ -81,7 +80,10 @@ example layout:
 
 namespace libtorrent {
 
-TORRENT_EXPORT boost::system::error_category& bdecode_category();
+	// returns the ``boost::system::error_category`` used for the
+	// ``bdecode_errors::error_code_enum`` errors. ``error_code`` objects
+	// produced by ``bdecode()`` use this category.
+	TORRENT_EXPORT boost::system::error_category& bdecode_category();
 
 #if TORRENT_ABI_VERSION == 1
 TORRENT_DEPRECATED
@@ -311,7 +313,11 @@ struct TORRENT_EXPORT bdecode_node
 	// functions with the ``list_`` prefix operate on lists. These functions are
 	// only valid if ``type()`` == ``list_t``. ``list_at()`` returns the item
 	// in the list at index ``i``. ``i`` may not be greater than or equal to the
-	// size of the list. ``size()`` returns the size of the list.
+	// size of the list. ``list_size()`` returns the size of the list.
+	// ``list_int_value_at()`` and ``list_string_value_at()`` return the
+	// integer or string value of the item at index ``i`` directly. If that
+	// item is not of the requested type, the provided ``default_val`` is
+	// returned instead.
 	bdecode_node list_at(int i) const;
 	string_view list_string_value_at(int i
 		, string_view default_val = string_view()) const;
@@ -391,7 +397,7 @@ private:
 	// if this is the root node, that owns all the tokens, they live in this
 	// vector. If this is a sub-node, this field is not used, instead the
 	// m_root_tokens pointer points to the root node's token.
-	aux::noexcept_movable<std::vector<aux::bdecode_token>> m_tokens;
+	std::vector<aux::bdecode_token> m_tokens;
 
 	// this points to the root nodes token vector
 	// for the root node, this points to its own m_tokens member

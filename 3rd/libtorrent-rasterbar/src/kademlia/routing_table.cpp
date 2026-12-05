@@ -36,12 +36,11 @@ see LICENSE file.
 #include "libtorrent/aux_/invariant_check.hpp"
 #include "libtorrent/address.hpp"
 #include "libtorrent/aux_/array.hpp"
+#include "libtorrent/ip_filter.hpp"
 
 using namespace std::placeholders;
 
-namespace libtorrent { namespace dht {
-
-constexpr find_nodes_flags_t routing_table::include_failed;
+namespace libtorrent::dht {
 
 namespace {
 
@@ -215,7 +214,7 @@ routing_table::add_node_status_t replace_node_impl(node_entry const& e
 		if (log != nullptr && log->should_log(dht_logger::routing_table))
 		{
 			log->log(dht_logger::routing_table, "replacing node with better one: %s %s [%s %dms %d] vs. [%s %dms %d]"
-				, aux::to_hex(e.id).c_str(), print_address(e.addr()).c_str()
+				, aux::to_hex(e.id).c_str(), aux::print_address(e.addr()).c_str()
 				, e.verified ? "verified" : "not-verified", e.rtt
 				, classify_prefix(bucket_index, last_bucket, bucket_size_limit, e.id)
 				, j->verified ? "verified" : "not-verified", j->rtt
@@ -231,14 +230,13 @@ routing_table::add_node_status_t replace_node_impl(node_entry const& e
 	return routing_table::need_bucket_split;
 }
 
-routing_table::routing_table(node_id const& id, udp const proto, int const bucket_size
-	, aux::session_settings const& settings
-	, dht_logger* log)
-	:
-#ifndef TORRENT_DISABLE_LOGGING
-	m_log(log),
-#endif
-	m_settings(settings)
+routing_table::routing_table(node_id const& id,
+	udp const proto,
+	int const bucket_size,
+	aux::session_settings const& settings,
+	dht_observer* log)
+	: m_log(log)
+	, m_settings(settings)
 	, m_id(id)
 	, m_protocol(proto)
 	, m_depth(0)
@@ -282,10 +280,7 @@ void routing_table::status(std::vector<dht_routing_bucket>& s) const
 // TODO: 2 use the non deprecated function instead of this one
 void routing_table::status(session_status& s) const
 {
-	int dht_nodes;
-	int dht_node_cache;
-	int ignore;
-	std::tie(dht_nodes, dht_node_cache, ignore) = size();
+	auto const [dht_nodes, dht_node_cache, ignore] = size();
 	s.dht_nodes += dht_nodes;
 	s.dht_node_cache += dht_node_cache;
 	// TODO: arvidn note
@@ -300,9 +295,7 @@ void routing_table::status(session_status& s) const
 		dht_routing_bucket b;
 		b.num_nodes = int(i.live_nodes.size());
 		b.num_replacements = int(i.replacements.size());
-#if TORRENT_ABI_VERSION == 1
 		b.last_active = 0;
-#endif
 		s.dht_routing_table.push_back(b);
 	}
 }
@@ -344,10 +337,11 @@ std::int64_t routing_table::num_global_nodes() const
 
 int routing_table::depth() const
 {
+	if (m_buckets.empty())
+		return -1;
+
 	if (m_depth >= int(m_buckets.size()))
 		m_depth = int(m_buckets.size()) - 1;
-
-	if (m_depth < 0) return m_depth;
 
 	// maybe the table is deeper now?
 	while (m_depth < int(m_buckets.size()) - 1
@@ -569,7 +563,7 @@ bool routing_table::add_node(node_entry const& e)
 		// we just split the last bucket and tried to insert a new node. If none
 		// of the nodes in the split bucket, nor the new node ended up in the new
 		// bucket, erase it
-		if (m_buckets.back().live_nodes.empty())
+		if (m_buckets.back().live_nodes.empty() && m_buckets.back().replacements.empty())
 		{
 			m_buckets.erase(m_buckets.end() - 1);
 			// we just split, trying to add the node again should not request
@@ -608,6 +602,13 @@ routing_table::add_node_status_t routing_table::add_node_impl(node_entry e)
 	if (!native_endpoint(e.ep()))
 		return failed_to_add;
 
+	if (m_log != nullptr && m_settings.get_bool(settings_pack::apply_filter_to_dht))
+	{
+		ip_filter const* filter = m_log->get_dht_ip_filter();
+		if (filter && filter->access(e.addr()) == ip_filter::blocked)
+			return failed_to_add;
+	}
+
 	// if we already have this (IP,port), don't do anything
 	if (m_router_nodes.find(e.ep()) != m_router_nodes.end())
 		return failed_to_add;
@@ -622,10 +623,7 @@ routing_table::add_node_status_t routing_table::add_node_impl(node_entry e)
 		// a response with a correct transaction ID, i.e. it is verified to not
 		// be the result of a poisoned routing table
 
-		node_entry * existing;
-		routing_table::table_t::iterator existing_bucket;
-		bucket_t* bucket;
-		std::tie(existing, existing_bucket, bucket) = find_node(e.ep());
+		auto const [existing, existing_bucket, bucket] = find_node(e.ep());
 		if (existing == nullptr)
 		{
 			// the node we're trying to add is not a match with an existing node. we
@@ -639,7 +637,7 @@ routing_table::add_node_status_t routing_table::add_node_impl(node_entry e)
 				if (m_log != nullptr && m_log->should_log(dht_logger::routing_table))
 				{
 					m_log->log(dht_logger::routing_table, "ignoring node (duplicate IP): %s %s"
-						, aux::to_hex(e.id).c_str(), print_address(e.addr()).c_str());
+						, aux::to_hex(e.id).c_str(), aux::print_address(e.addr()).c_str());
 				}
 #endif
 				return failed_to_add;
@@ -684,7 +682,7 @@ routing_table::add_node_status_t routing_table::add_node_impl(node_entry e)
 			if (m_log != nullptr && m_log->should_log(dht_logger::routing_table))
 			{
 				m_log->log(dht_logger::routing_table, "evicting node (changed ID): old: %s new: %s %s"
-					, aux::to_hex(existing->id).c_str(), aux::to_hex(e.id).c_str(), print_address(e.addr()).c_str());
+					, aux::to_hex(existing->id).c_str(), aux::to_hex(e.id).c_str(), aux::print_address(e.addr()).c_str());
 			}
 #endif
 
@@ -777,8 +775,8 @@ routing_table::add_node_status_t routing_table::add_node_impl(node_entry e)
 		if (m_log != nullptr && m_log->should_log(dht_logger::routing_table))
 		{
 			m_log->log(dht_logger::routing_table, "ignoring node: %s %s existing node: %s %s"
-				, aux::to_hex(e.id).c_str(), print_address(e.addr()).c_str()
-				, aux::to_hex(j->id).c_str(), print_address(j->addr()).c_str());
+				, aux::to_hex(e.id).c_str(), aux::print_address(e.addr()).c_str()
+				, aux::to_hex(j->id).c_str(), aux::print_address(j->addr()).c_str());
 		}
 #endif
 		return failed_to_add;
@@ -1109,8 +1107,8 @@ std::vector<node_entry> routing_table::find_node(node_id const& target
 
 		if (int(l.size()) > count)
 		{
-			// sort the nodes by how close they are to the target
-			std::sort(l.begin() + unsorted_start_idx, l.end()
+			// get the k nodes closest to the target
+			std::nth_element(l.begin() + unsorted_start_idx, l.begin() + count, l.end()
 				, [&target](node_entry const& lhs, node_entry const& rhs)
 				{ return compare_ref(lhs.id, rhs.id, target); });
 
@@ -1148,8 +1146,8 @@ std::vector<node_entry> routing_table::find_node(node_id const& target
 
 		if (int(l.size()) > count)
 		{
-			// sort the nodes by how close they are to the target
-			std::sort(l.begin() + unsorted_start_idx, l.end()
+			// get the k nodes closest to the target
+			std::nth_element(l.begin() + unsorted_start_idx, l.begin() + count, l.end()
 				, [&target](node_entry const& lhs, node_entry const& rhs)
 				{ return compare_ref(lhs.id, rhs.id, target); });
 
@@ -1205,7 +1203,7 @@ void routing_table::log_node_failed(node_id const& nid, node_entry const& ne) co
 	if (m_log != nullptr && m_log->should_log(dht_logger::routing_table))
 	{
 		m_log->log(dht_logger::routing_table, "NODE FAILED id: %s ip: %s fails: %d pinged: %d up-time: %d"
-			, aux::to_hex(nid).c_str(), print_endpoint(ne.ep()).c_str()
+			, aux::to_hex(nid).c_str(), aux::print_endpoint(ne.ep()).c_str()
 			, ne.fail_count()
 			, int(ne.pinged())
 			, int(total_seconds(aux::time_now() - ne.first_seen)));
@@ -1213,4 +1211,4 @@ void routing_table::log_node_failed(node_id const& nid, node_entry const& ne) co
 }
 #endif
 
-} } // namespace libtorrent::dht
+} // namespace libtorrent::dht

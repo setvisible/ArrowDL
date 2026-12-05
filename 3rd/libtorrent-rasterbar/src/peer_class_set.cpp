@@ -12,13 +12,13 @@ see LICENSE file.
 
 #include <algorithm> // for find
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	void peer_class_set::add_class(peer_class_pool& pool, peer_class_t c)
 	{
 		if (std::find(m_class.begin(), m_class.begin() + m_size, c)
 			!= m_class.begin() + m_size) return;
-		if (m_size >= int(m_class.size()) - 1)
+		if (m_size >= int(m_class.size()))
 		{
 			TORRENT_ASSERT_FAIL();
 			return;

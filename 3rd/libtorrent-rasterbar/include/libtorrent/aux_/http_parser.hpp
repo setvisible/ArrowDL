@@ -18,15 +18,15 @@ see LICENSE file.
 #include <vector>
 #include <cstdint>
 #include <tuple>
+#include <optional>
 
 #include "libtorrent/config.hpp"
 #include "libtorrent/span.hpp"
 #include "libtorrent/string_view.hpp"
 #include "libtorrent/time.hpp" // for seconds32
-#include "libtorrent/aux_/optional.hpp"
 #include "libtorrent/aux_/strview_less.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	// return true if the status code is 200, 206, or in the 300-400 range
 	TORRENT_EXTRA_EXPORT bool is_ok_status(int http_status);
@@ -44,7 +44,7 @@ namespace libtorrent {
 		explicit http_parser(int flags = 0);
 		~http_parser();
 		std::string const& header(string_view key) const;
-		boost::optional<seconds32> header_duration(string_view key) const;
+		std::optional<seconds32> header_duration(string_view key) const;
 		std::string const& protocol() const { return m_protocol; }
 		int status_code() const { return m_status_code; }
 		std::string const& method() const { return m_method; }

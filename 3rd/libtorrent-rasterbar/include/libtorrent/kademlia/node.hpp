@@ -61,7 +61,7 @@ public:
 	void reply(msg const&) override { flags |= flag_done; }
 };
 
-struct socket_manager
+struct TORRENT_EXTRA_EXPORT socket_manager
 {
 	virtual bool has_quota() = 0;
 	virtual bool send_packet(aux::listen_socket_handle const& s, entry& e, udp::endpoint const& addr) = 0;
@@ -70,7 +70,7 @@ protected:
 };
 
 // get the closest node to the id with the given family_name
-using get_foreign_node_t = std::function<node*(node_id const&, std::string const&)>;
+using get_foreign_node_t = std::function<node*(node_id const&, string_view)>;
 
 struct dht_status
 {

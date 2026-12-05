@@ -14,10 +14,10 @@ see LICENSE file.
 
 #include "libtorrent/file_storage.hpp"
 #include "libtorrent/aux_/string_util.hpp" // for allocate_string_copy
-#include "libtorrent/aux_/utf8.hpp"
 #include "libtorrent/index_range.hpp"
 #include "libtorrent/aux_/path.hpp"
 #include "libtorrent/aux_/numeric_cast.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
 #include "libtorrent/disk_interface.hpp" // for default_block_size
 #include "libtorrent/aux_/merkle.hpp"
 #include "libtorrent/aux_/throw.hpp"
@@ -28,6 +28,7 @@ see LICENSE file.
 
 #include <cstdio>
 #include <cinttypes>
+#include <cstring>
 #include <algorithm>
 #include <functional>
 #include <set>
@@ -43,17 +44,17 @@ using namespace std::placeholders;
 
 namespace libtorrent {
 
-	constexpr file_flags_t file_storage::flag_pad_file;
-	constexpr file_flags_t file_storage::flag_hidden;
-	constexpr file_flags_t file_storage::flag_executable;
-	constexpr file_flags_t file_storage::flag_symlink;
+namespace {
 
-#if TORRENT_ABI_VERSION == 1
-	constexpr file_flags_t file_storage::pad_file;
-	constexpr file_flags_t file_storage::attribute_hidden;
-	constexpr file_flags_t file_storage::attribute_executable;
-	constexpr file_flags_t file_storage::attribute_symlink;
-#endif
+	bool compare_file_offset(aux::file_entry const& lhs
+		, aux::file_entry const& rhs)
+	{
+		return lhs.offset < rhs.offset;
+	}
+
+}
+
+TORRENT_VERSION_NAMESPACE_4
 
 	file_storage::file_storage() = default;
 	file_storage::~file_storage() = default;
@@ -88,19 +89,6 @@ namespace libtorrent {
 			return piece_length();
 	}
 
-constexpr aux::path_index_t aux::file_entry::no_path;
-constexpr aux::path_index_t aux::file_entry::path_is_absolute;
-
-namespace {
-
-	bool compare_file_offset(aux::file_entry const& lhs
-		, aux::file_entry const& rhs)
-	{
-		return lhs.offset < rhs.offset;
-	}
-
-}
-
 	int file_storage::piece_size2(piece_index_t const index) const
 	{
 		TORRENT_ASSERT_PRECOND(index >= piece_index_t{} && index < end_piece());
@@ -126,12 +114,12 @@ namespace {
 	int file_storage::blocks_in_piece2(piece_index_t const index) const
 	{
 		// the number of default_block_size in a piece size, rounding up
-		return (piece_size2(index) + default_block_size - 1) / default_block_size;
+		return aux::ceil_div(piece_size2(index), default_block_size);
 	}
 
 	int file_storage::blocks_per_piece() const
 	{
-		return (m_piece_length + default_block_size - 1) / default_block_size;
+		return aux::ceil_div(m_piece_length, default_block_size);
 	}
 
 	// path is supposed to include the name of the torrent itself.
@@ -139,6 +127,7 @@ namespace {
 	void file_storage::update_path_index(aux::file_entry& e
 		, std::string const& path, bool const set_name)
 	{
+		// TODO: at appears set_name is always true
 		if (is_complete(path))
 		{
 			TORRENT_ASSERT(set_name);
@@ -151,9 +140,7 @@ namespace {
 
 		// split the string into the leaf filename
 		// and the branch path
-		string_view leaf;
-		string_view branch_path;
-		std::tie(branch_path, leaf) = rsplit_path(path);
+		auto [branch_path, leaf] = rsplit_path(path);
 
 		if (branch_path.empty())
 		{
@@ -203,6 +190,132 @@ namespace {
 			// yes we do. use it
 			return aux::path_index_t{aux::numeric_cast<std::uint32_t>(
 				p.base() - m_paths.begin() - 1)};
+		}
+	}
+
+TORRENT_VERSION_NAMESPACE_4_END
+
+	std::string renamed_files::file_path(
+		file_storage const& fs
+		, file_index_t const index
+		, std::string const& save_path) const
+	{
+		auto i = m_renamed_files.find(index);
+		if (i == m_renamed_files.end()) return fs.file_path(index, save_path);
+
+		TORRENT_ASSERT_PRECOND(index >= file_index_t(0) && index < fs.end_file());
+		aux::rename_entry const& re = i->second;
+
+		std::string ret;
+
+		switch (re.mode)
+		{
+			case aux::rename_entry::full_path:
+			{
+				ret.reserve(save_path.size() + fs.name().size() + re.path.size() + 2);
+				ret.assign(save_path);
+				append_path(ret, fs.name());
+				append_path(ret, re.path);
+				break;
+			}
+			case aux::rename_entry::no_root_path:
+			{
+				ret.reserve(save_path.size() + re.path.size() + 1);
+				ret.assign(save_path);
+				append_path(ret, re.path);
+				break;
+			}
+			case aux::rename_entry::absolute_path:
+				ret.assign(re.path);
+				break;
+		}
+		return ret;
+	}
+
+	string_view renamed_files::file_name(
+		file_storage const& fs
+		, file_index_t const index) const
+	{
+		auto i = m_renamed_files.find(index);
+		if (i == m_renamed_files.end()) return fs.file_name(index);
+
+		TORRENT_ASSERT_PRECOND(index >= file_index_t(0) && index < fs.end_file());
+		aux::rename_entry const& re = i->second;
+		return rsplit_path(re.path).second;
+	}
+
+	bool renamed_files::file_absolute_path(file_storage const& fs, file_index_t const index) const
+	{
+		auto i = m_renamed_files.find(index);
+		if (i == m_renamed_files.end()) return fs.file_absolute_path(index);
+		return i->second.mode == aux::rename_entry::absolute_path;
+	}
+
+	void renamed_files::rename_file(file_storage const& fs, file_index_t index, std::string const& new_filename)
+	{
+		TORRENT_ASSERT(new_filename.size() > 0);
+		if (new_filename.size() == 0)
+			return;
+
+		if (is_complete(new_filename))
+		{
+			auto& entry = m_renamed_files[index];
+			entry.path = new_filename;
+			entry.mode = aux::rename_entry::absolute_path;
+			return;
+		}
+
+		TORRENT_ASSERT(new_filename[0] != '/');
+
+		// split the string into the leaf filename
+		// and the branch path
+		auto [root_path, path] = lsplit_path(new_filename);
+
+		// if the new filename doesn't contain the name of the torrent itself,
+		// we either moved the file out of the root path, or it's a single file
+		// torrent anyway. This makes it only relative to the save path, and
+		// not include the name of the torrent.
+		if (root_path != fs.name())
+		{
+			auto& entry = m_renamed_files[index];
+			entry.path = new_filename;
+			entry.mode = aux::rename_entry::no_root_path;
+			return;
+		}
+
+		auto& entry = m_renamed_files[index];
+		entry.path = path;
+		entry.mode = aux::rename_entry::full_path;
+	}
+
+	std::map<file_index_t, std::string> renamed_files::export_filenames(file_storage const& fs) const
+	{
+		std::map<file_index_t, std::string> ret;
+		for (auto const& [idx, ent] : m_renamed_files)
+		{
+			if (ent.mode == aux::rename_entry::full_path)
+			{
+				// The stored path is the portion after the torrent name. Reconstruct
+				// the full user-facing path so import_filenames() can round-trip it
+				// correctly via rename_file().
+				std::string p(fs.name());
+				append_path(p, ent.path);
+				ret.emplace(idx, std::move(p));
+			}
+			else
+			{
+				ret.emplace(idx, ent.path);
+			}
+		}
+		return ret;
+	}
+
+	void renamed_files::import_filenames(file_storage const& fs, std::map<file_index_t, std::string> const& renamed_files)
+	{
+		for (auto const& f : renamed_files)
+		{
+			if (f.first < file_index_t(0) || f.first >= fs.end_file()) continue;
+			rename_file(fs, file_index_t(f.first), f.second);
 		}
 	}
 
@@ -340,7 +453,7 @@ namespace aux {
 		}
 		else
 		{
-			name = allocate_string_copy(n);
+			name = aux::allocate_string_copy(n);
 			name_len = name_is_owned;
 		}
 	}
@@ -352,6 +465,8 @@ namespace aux {
 	}
 
 } // aux namespace
+
+TORRENT_VERSION_NAMESPACE_4
 
 #if TORRENT_ABI_VERSION == 1
 
@@ -377,12 +492,20 @@ namespace aux {
 	}
 #endif // TORRENT_ABI_VERSION
 
+#if TORRENT_ABI_VERSION < 4
 	void file_storage::rename_file(file_index_t const index
+		, std::string const& new_filename)
+	{
+		rename_file_impl(index, new_filename);
+	}
+
+	void file_storage::rename_file_impl(file_index_t const index
 		, std::string const& new_filename)
 	{
 		TORRENT_ASSERT_PRECOND(index >= file_index_t(0) && index < end_file());
 		update_path_index(m_files[index], new_filename);
 	}
+#endif // TORRENT_ABI_VERSION
 
 #if TORRENT_ABI_VERSION == 1
 	file_storage::iterator file_storage::file_at_offset_deprecated(std::int64_t offset) const
@@ -430,6 +553,11 @@ namespace aux {
 		return file_index_at_offset(static_cast<int>(piece) * std::int64_t(piece_length()));
 	}
 
+	file_index_t file_storage::last_file_index_at_piece(piece_index_t const piece) const
+	{
+		return file_index_at_offset(static_cast<int>(piece) * std::int64_t(piece_length()) + piece_size(piece) - 1);
+	}
+
 	file_index_t file_storage::file_index_for_root(sha256_hash const& root_hash) const
 	{
 		// TODO: maybe it would be nice to have a better index here
@@ -443,6 +571,11 @@ namespace aux {
 	piece_index_t file_storage::piece_index_at_file(file_index_t f) const
 	{
 		return piece_index_t{aux::numeric_cast<int>(file_offset(f) / piece_length())};
+	}
+
+	piece_index_t file_storage::last_piece_index_at_file(file_index_t f) const
+	{
+		return piece_index_t{aux::numeric_cast<int>((file_offset(f) + file_size(f) - 1) / piece_length())};
 	}
 
 #if TORRENT_ABI_VERSION <= 2
@@ -597,11 +730,15 @@ namespace aux {
 		, char const* root_hash)
 	{
 		error_code ec;
-		add_file_borrow(ec, {}, path, file_size, file_flags, nullptr, mtime
-			, symlink_path, root_hash);
+		add_file_borrow_impl(ec, {}, path, file_size, file_flags
+#if TORRENT_ABI_VERSION < 4
+			, nullptr
+#endif
+			, mtime, symlink_path, root_hash);
 		if (ec) aux::throw_ex<system_error>(ec);
 	}
 
+#if TORRENT_ABI_VERSION < 4
 	void file_storage::add_file_borrow(string_view filename
 		, std::string const& path, std::int64_t const file_size
 		, file_flags_t const file_flags, char const* filehash
@@ -609,8 +746,26 @@ namespace aux {
 		, char const* root_hash)
 	{
 		error_code ec;
-		add_file_borrow(ec, filename, path, file_size
-			, file_flags, filehash, mtime, symlink_path, root_hash);
+		add_file_borrow_impl(ec, filename, path, file_size
+			, file_flags
+			, filehash
+			, mtime
+			, symlink_path, root_hash);
+		if (ec) aux::throw_ex<system_error>(ec);
+	}
+#endif
+	void file_storage::add_file_borrow(string_view filename
+		, std::string const& path, std::int64_t const file_size
+		, file_flags_t const file_flags, std::int64_t const mtime
+		, string_view const symlink_path, char const* root_hash)
+	{
+		error_code ec;
+		add_file_borrow_impl(ec, filename, path, file_size
+			, file_flags
+#if TORRENT_ABI_VERSION < 4
+			, nullptr
+#endif
+			, mtime, symlink_path, root_hash);
 		if (ec) aux::throw_ex<system_error>(ec);
 	}
 #endif // BOOST_NO_EXCEPTIONS
@@ -619,13 +774,43 @@ namespace aux {
 		, std::int64_t const file_size, file_flags_t const file_flags, std::time_t const mtime
 		, string_view symlink_path, char const* root_hash)
 	{
-		add_file_borrow(ec, {}, path, file_size, file_flags, nullptr, mtime
-			, symlink_path, root_hash);
+		add_file_borrow_impl(ec, {}, path, file_size, file_flags
+#if TORRENT_ABI_VERSION < 4
+			, nullptr
+#endif
+			, mtime, symlink_path, root_hash);
 	}
 
+#if TORRENT_ABI_VERSION < 4
 	void file_storage::add_file_borrow(error_code& ec, string_view filename
 		, std::string const& path, std::int64_t const file_size
 		, file_flags_t const file_flags, char const* filehash
+		, std::int64_t const mtime, string_view const symlink_path
+		, char const* root_hash)
+	{
+		add_file_borrow_impl(ec, filename, path, file_size, file_flags
+			, filehash, mtime, symlink_path, root_hash);
+	}
+#endif
+
+	void file_storage::add_file_borrow(error_code& ec, string_view filename
+		, std::string const& path, std::int64_t const file_size
+		, file_flags_t const file_flags, std::int64_t const mtime
+		, string_view const symlink_path, char const* root_hash)
+	{
+		add_file_borrow_impl(ec, filename, path, file_size, file_flags
+#if TORRENT_ABI_VERSION < 4
+			, nullptr
+#endif
+			, mtime, symlink_path, root_hash);
+	}
+
+	void file_storage::add_file_borrow_impl(error_code& ec, string_view filename
+		, std::string const& path, std::int64_t const file_size
+		, file_flags_t const file_flags
+#if TORRENT_ABI_VERSION < 4
+		, char const* filehash
+#endif
 		, std::int64_t const mtime, string_view const symlink_path
 		, char const* root_hash)
 	{
@@ -670,7 +855,7 @@ namespace aux {
 		else
 		{
 			if (m_files.empty())
-				m_name = lsplit_path(path).first.to_string();
+				m_name = lsplit_path(path).first;
 		}
 
 		// files without a root_hash are assumed to be v1, except symlinks. They
@@ -718,16 +903,18 @@ namespace aux {
 		e.symlink_attribute = bool(file_flags & file_storage::flag_symlink);
 		e.root = root_hash;
 
+#if TORRENT_ABI_VERSION < 4
 		if (filehash)
 		{
 			if (m_file_hashes.size() < m_files.size()) m_file_hashes.resize(m_files.size());
 			m_file_hashes[last_file()] = filehash;
 		}
+#endif
 		if (!symlink_path.empty()
 			&& m_symlinks.size() < aux::file_entry::not_a_symlink - 1)
 		{
 			e.symlink_index = m_symlinks.size();
-			m_symlinks.emplace_back(symlink_path.to_string());
+			m_symlinks.emplace_back(symlink_path);
 		}
 		else
 		{
@@ -740,6 +927,11 @@ namespace aux {
 		}
 
 		m_total_size += e.size;
+
+		if (!(file_flags & file_storage::flag_pad_file))
+			m_size_on_disk += e.size;
+
+		TORRENT_ASSERT(m_total_size >= m_size_on_disk);
 
 		// when making v2 torrents, pad the end of each file (if necessary) to
 		// ensure it ends on a piece boundary.
@@ -800,17 +992,19 @@ namespace aux {
 		// nothing found
 	}
 
+#if TORRENT_ABI_VERSION < 4
 	sha1_hash file_storage::hash(file_index_t const index) const
 	{
 		TORRENT_ASSERT_PRECOND(index >= file_index_t{} && index < end_file());
-		if (index >= m_file_hashes.end_index()) return sha1_hash();
+		if (index >= m_file_hashes.end_index()) return {};
 		return sha1_hash(m_file_hashes[index]);
 	}
+#endif
 
 	sha256_hash file_storage::root(file_index_t const index) const
 	{
 		TORRENT_ASSERT_PRECOND(index >= file_index_t{} && index < end_file());
-		if (m_files[index].root == nullptr) return sha256_hash();
+		if (m_files[index].root == nullptr) return {};
 		return sha256_hash(m_files[index].root);
 	}
 
@@ -860,7 +1054,7 @@ namespace {
 		void process_string_lowercase(CRC& crc, string_view str)
 		{
 			for (char const c : str)
-				crc.process_byte(to_lower(c) & 0xff);
+				crc.process_byte(aux::to_lower(c) & 0xff);
 		}
 
 		template <class CRC>
@@ -873,14 +1067,13 @@ namespace {
 			{
 				if (c == TORRENT_SEPARATOR)
 					table.insert(crc.checksum());
-				crc.process_byte(to_lower(c) & 0xff);
+				crc.process_byte(aux::to_lower(c) & 0xff);
 			}
 			table.insert(crc.checksum());
 		}
 	}
 
-	void file_storage::all_path_hashes(
-		std::unordered_set<std::uint32_t>& table) const
+	void file_storage::all_path_hashes(std::unordered_set<std::uint32_t>& table) const
 	{
 		boost::crc_optimal<32, 0x1EDC6F41, 0xFFFFFFFF, 0xFFFFFFFF, true, true> crc;
 
@@ -895,8 +1088,8 @@ namespace {
 			process_path_lowercase(table, crc, p);
 	}
 
-	std::uint32_t file_storage::file_path_hash(file_index_t const index
-		, std::string const& save_path) const
+	std::uint32_t file_storage::file_path_hash(
+		file_index_t const index, std::string const& save_path) const
 	{
 		TORRENT_ASSERT_PRECOND(index >= file_index_t(0) && index < end_file());
 		aux::file_entry const& fe = m_files[index];
@@ -970,7 +1163,8 @@ namespace {
 
 		if (fe.path_index == aux::file_entry::path_is_absolute)
 		{
-			ret = fe.filename().to_string();
+			// TODO: do we still need this case?
+			ret = fe.filename();
 		}
 		else if (fe.path_index == aux::file_entry::no_path)
 		{
@@ -1019,7 +1213,7 @@ namespace {
 		}
 		else
 		{
-			return fe.filename().to_string();
+			return std::string(fe.filename());
 		}
 	}
 
@@ -1061,7 +1255,7 @@ namespace {
 		TORRENT_ASSERT(f.pad_file == false);
 		TORRENT_ASSERT((static_cast<std::int64_t>(f.offset) % m_piece_length) == 0);
 		return aux::numeric_cast<int>(
-			(static_cast<std::int64_t>(f.size) + m_piece_length - 1) / m_piece_length);
+			aux::ceil_div(static_cast<std::int64_t>(f.size), std::int64_t(m_piece_length)));
 	}
 
 	index_range<piece_index_t::diff_type> file_storage::file_piece_range(file_index_t const file) const
@@ -1081,7 +1275,8 @@ namespace {
 		// be aligned to pieces
 		TORRENT_ASSERT(f.pad_file == false);
 		TORRENT_ASSERT((static_cast<std::int64_t>(f.offset) % m_piece_length) == 0);
-		return int((f.size + default_block_size - 1) / default_block_size);
+		return static_cast<int>(
+			aux::ceil_div(static_cast<std::int64_t>(f.size), std::int64_t(default_block_size)));
 	}
 
 	int file_storage::file_first_piece_node(file_index_t index) const
@@ -1110,6 +1305,7 @@ namespace {
 			| (fe.symlink_attribute ? file_storage::flag_symlink : file_flags_t{});
 	}
 
+	// TODO: deprecated this. Do we need file_storage to support absolute paths?
 	bool file_storage::file_absolute_path(file_index_t const index) const
 	{
 		TORRENT_ASSERT_PRECOND(index >= file_index_t(0) && index < end_file());
@@ -1157,7 +1353,7 @@ namespace {
 
 	std::string file_storage::file_name(aux::file_entry const& fe) const
 	{
-		return fe.filename().to_string();
+		return std::string(fe.filename());
 	}
 
 	std::int64_t file_storage::file_size(aux::file_entry const& fe) const
@@ -1183,17 +1379,23 @@ namespace {
 	{
 		using std::swap;
 		swap(ti.m_files, m_files);
+#if TORRENT_ABI_VERSION < 4
 		swap(ti.m_file_hashes, m_file_hashes);
+#endif
 		swap(ti.m_symlinks, m_symlinks);
 		swap(ti.m_mtime, m_mtime);
 		swap(ti.m_paths, m_paths);
 		swap(ti.m_name, m_name);
 		swap(ti.m_total_size, m_total_size);
+		swap(ti.m_size_on_disk, m_size_on_disk);
 		swap(ti.m_num_pieces, m_num_pieces);
 		swap(ti.m_piece_length, m_piece_length);
 		swap(ti.m_v2, m_v2);
 	}
 
+#if TORRENT_ABI_VERSION < 4
+	// using file_storage when creating torrents is deprecated. Use a vector of
+	// create_file_entry with create_torrent instead.
 	void file_storage::canonicalize()
 	{
 		canonicalize_impl(false);
@@ -1249,6 +1451,7 @@ namespace {
 
 		// re-compute offsets and insert pad files as necessary
 		std::int64_t off = 0;
+		std::int64_t on_disk = 0;
 
 		auto add_pad_file = [&](file_index_t const i) {
 			if ((off % piece_length()) != 0 && m_files[i].size > 0)
@@ -1296,6 +1499,7 @@ namespace {
 			TORRENT_ASSERT(off < max_file_offset - static_cast<std::int64_t>(file.size));
 			file.offset = static_cast<std::uint64_t>(off);
 			off += file.size;
+			on_disk += file.size;
 
 			// we don't pad single-file torrents. That would make it impossible
 			// to have single-file hybrid torrents.
@@ -1308,7 +1512,10 @@ namespace {
 		m_mtime = std::move(new_mtime);
 
 		m_total_size = off;
+		m_size_on_disk = on_disk;
+		TORRENT_ASSERT(m_total_size >= m_size_on_disk);
 	}
+#endif
 
 	void file_storage::sanitize_symlinks()
 	{
@@ -1319,10 +1526,40 @@ namespace {
 		std::unordered_map<std::string, file_index_t> file_map;
 		bool file_map_initialized = false;
 
-		// lazily instantiated set of all valid directories a symlink may point to
-		// TODO: in C++17 this could be string_view
-		std::unordered_set<std::string> dir_map;
-		bool dir_map_initialized = false;
+		// sorted view of m_paths for is_directory()
+		std::vector<char const*> sorted_paths;
+		bool sorted_paths_initialized = false;
+
+		auto is_directory = [&](std::string const& target) -> bool {
+			if (!sorted_paths_initialized)
+			{
+				sorted_paths.reserve(m_paths.size());
+				for (auto const& p : m_paths)
+					sorted_paths.emplace_back(p.c_str());
+				std::sort(
+					sorted_paths.begin(),
+					sorted_paths.end(),
+					[](char const* a, char const* b) { return std::strcmp(a, b) < 0; }
+				);
+				sorted_paths_initialized = true;
+			}
+
+			auto const path_lt = [](char const* a, std::string const& b) {
+				return std::strcmp(a, b.c_str()) < 0;
+			};
+
+			auto it = std::lower_bound(sorted_paths.begin(), sorted_paths.end(), target, path_lt);
+			if (it != sorted_paths.end() && std::strcmp(*it, target.c_str()) == 0) return true;
+
+			// a separate search is needed: characters such as '.' (0x2E) sort
+			// before '/' (0x2F), so paths like "a.foo" appear between "a" and
+			// "a/" — we can't conclude from `*it` alone.
+			std::string prefix = target;
+			prefix += TORRENT_SEPARATOR;
+			auto it2 = std::lower_bound(it, sorted_paths.end(), prefix, path_lt);
+			return it2 != sorted_paths.end()
+				&& std::strncmp(*it2, prefix.c_str(), prefix.size()) == 0;
+		};
 
 		// symbolic links that points to directories
 		std::unordered_map<std::string, std::string> dir_links;
@@ -1348,7 +1585,7 @@ namespace {
 			// symlink targets are only allowed to point to files or directories in
 			// this torrent.
 			{
-				std::string target = m_symlinks[fe.symlink_index];
+				std::string const& target = m_symlinks[fe.symlink_index];
 
 				if (is_complete(target))
 				{
@@ -1361,7 +1598,6 @@ namespace {
 				auto const iter = file_map.find(target);
 				if (iter != file_map.end())
 				{
-					m_symlinks[fe.symlink_index] = target;
 					if (file_flags(iter->second) & file_storage::flag_symlink)
 					{
 						// we don't know whether this symlink is a file or a
@@ -1374,18 +1610,9 @@ namespace {
 
 				// it may point to a directory that doesn't have any files (but only
 				// other directories), in which case it won't show up in m_paths
-				if (!dir_map_initialized)
-				{
-					for (auto const& p : m_paths)
-						for (string_view pv = p; !pv.empty(); pv = rsplit_path(pv).first)
-							dir_map.insert(pv.to_string());
-					dir_map_initialized = true;
-				}
-
-				if (dir_map.count(target))
+				if (is_directory(target))
 				{
 					// it points to a sub directory within the torrent, that's OK
-					m_symlinks[fe.symlink_index] = target;
 					dir_links[internal_file_path(i)] = target;
 					continue;
 				}
@@ -1407,7 +1634,7 @@ namespace {
 					continue;
 				}
 
-				if (dir_map.count(target))
+				if (is_directory(target))
 				{
 					// it points to a sub directory within the torrent, that's OK
 					m_symlinks[fe.symlink_index] = target;
@@ -1459,9 +1686,10 @@ namespace {
 				branch.size() < target.size();
 				branch = lsplit_path(target, branch.size() + 1).first)
 			{
-				auto branch_temp = branch.to_string();
+				std::string const branch_temp(branch);
+
 				// this is a concrete directory
-				if (dir_map.count(branch_temp)) continue;
+				if (is_directory(branch_temp)) continue;
 
 				auto const iter = dir_links.find(branch_temp);
 				if (iter == dir_links.end()) goto failed;
@@ -1470,7 +1698,7 @@ namespace {
 
 				// this path element is a symlink. substitute the branch so far by
 				// the link target
-				target = combine_path(iter->second, target.substr(branch.size() + 1));
+				target = combine_path(iter->second, string_view(target).substr(branch.size() + 1));
 
 				// start over with the new (concrete) path
 				branch = {};
@@ -1478,8 +1706,7 @@ namespace {
 
 			// the final (resolved) target must be a valid file
 			// or directory
-			if (file_map.count(target) == 0
-				&& dir_map.count(target) == 0) goto failed;
+			if (file_map.count(target) == 0 && !is_directory(target)) goto failed;
 
 			// this is OK
 			continue;
@@ -1490,6 +1717,8 @@ failed:
 			m_symlinks[fe.symlink_index] = internal_file_path(i);
 		}
 	}
+
+TORRENT_VERSION_NAMESPACE_4_END
 
 namespace aux {
 
@@ -1535,8 +1764,9 @@ namespace aux {
 		return true;
 	}
 
-	std::tuple<piece_index_t, piece_index_t>
-	file_piece_range_exclusive(file_storage const& fs, file_index_t const file)
+	template <typename FileStorage>
+	index_range<piece_index_t> file_piece_range_exclusive(
+		FileStorage const& fs, file_index_t const file)
 	{
 		peer_request const range = fs.map_file(file, 0, 1);
 		std::int64_t const file_size = fs.file_size(file);
@@ -1546,38 +1776,42 @@ namespace aux {
 		// generic logic doesn't really work. If this file is the last file, the
 		// last piece doesn't overlap with any other file and it's entirely
 		// contained within the last file.
+		// a file that starts mid-piece and doesn't reach that piece's end
+		// owns no piece exclusively; clamp rather than let end fall below
+		// begin, which would otherwise describe a backwards range.
 		piece_index_t const end_piece = (file == file_index_t(fs.num_files() - 1))
 			? piece_index_t(fs.num_pieces())
-			: piece_index_t(int((static_cast<int>(range.piece) * piece_size + range.start + file_size + 1) / piece_size));
-		return std::make_tuple(begin_piece, end_piece);
+			: std::max(begin_piece,
+				  piece_index_t(
+					  int((static_cast<int>(range.piece) * piece_size + range.start + file_size + 1)
+						  / piece_size)));
+		return {begin_piece, end_piece};
 	}
 
-	std::tuple<piece_index_t, piece_index_t>
-	file_piece_range_inclusive(file_storage const& fs, file_index_t const file)
+	template <typename FileStorage>
+	index_range<piece_index_t> file_piece_range_inclusive(
+		FileStorage const& fs, file_index_t const file)
 	{
 		peer_request const range = fs.map_file(file, 0, 1);
 		std::int64_t const file_size = fs.file_size(file);
 		std::int64_t const piece_size = fs.piece_length();
 		piece_index_t const end_piece = piece_index_t(int((static_cast<int>(range.piece)
 			* piece_size + range.start + file_size - 1) / piece_size + 1));
-		return std::make_tuple(range.piece, end_piece);
+		return {range.piece, end_piece};
 	}
+
+	// explicit instantiations for the file-layout types these are used with
+	template TORRENT_EXTRA_EXPORT index_range<piece_index_t> file_piece_range_exclusive(
+		file_storage const&, file_index_t);
+	template TORRENT_EXTRA_EXPORT index_range<piece_index_t> file_piece_range_inclusive(
+		file_storage const&, file_index_t);
+	template TORRENT_EXTRA_EXPORT index_range<piece_index_t> file_piece_range_inclusive(
+		filenames const&, file_index_t);
 
 	int calc_num_pieces(file_storage const& fs)
 	{
 		return aux::numeric_cast<int>(
-			(fs.total_size() + fs.piece_length() - 1) / fs.piece_length());
-	}
-
-	std::int64_t size_on_disk(file_storage const& fs)
-	{
-		std::int64_t ret = 0;
-		for (file_index_t i : fs.file_range())
-		{
-			if (fs.pad_file_at(i)) continue;
-			ret += fs.file_size(i);
-		}
-		return ret;
+			aux::ceil_div(fs.total_size(), std::int64_t(fs.piece_length())));
 	}
 
 	} // namespace aux

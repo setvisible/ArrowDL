@@ -13,16 +13,16 @@ see LICENSE file.
 #ifndef TORRENT_PROXY_BASE_HPP_INCLUDED
 #define TORRENT_PROXY_BASE_HPP_INCLUDED
 
-#include "libtorrent/io.hpp"
+#include "libtorrent/aux_/io_bytes.hpp"
 #include "libtorrent/io_context.hpp"
 #include "libtorrent/socket.hpp"
 #include "libtorrent/address.hpp"
 #include "libtorrent/error_code.hpp"
 #include "libtorrent/aux_/noexcept_movable.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
-struct proxy_base
+struct TORRENT_EXTRA_EXPORT proxy_base
 {
 	using next_layer_type = tcp::socket;
 	using lowest_layer_type = tcp::socket::lowest_layer_type;
@@ -289,9 +289,10 @@ protected:
 	{
 		TORRENT_ASSERT(m_magic == 0x1337);
 		if (!e) return false;
-		std::forward<Handler>(h)(e);
 		error_code ec;
-		close(ec);
+		// prevent lifetime management use-after-free
+		close(ec); // close first
+		std::move(h)(e); // consume
 		return true;
 	}
 

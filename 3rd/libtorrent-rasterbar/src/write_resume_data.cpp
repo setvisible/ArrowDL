@@ -11,6 +11,7 @@ see LICENSE file.
 */
 
 #include <cstdint>
+#include <algorithm>
 
 #include "libtorrent/bdecode.hpp"
 #include "libtorrent/write_resume_data.hpp"
@@ -21,6 +22,7 @@ see LICENSE file.
 #include "libtorrent/aux_/torrent.hpp" // for default_piece_priority
 #include "libtorrent/aux_/numeric_cast.hpp" // for clamp
 #include "libtorrent/aux_/merkle.hpp" // for merkle_
+#include "libtorrent/aux_/ip_helpers.hpp" // for is_v6
 
 namespace libtorrent {
 namespace {
@@ -37,14 +39,19 @@ namespace {
 		for (std::string const& tr : trackers)
 		{
 			if (tier_it != tracker_tiers.end())
-				tier = aux::clamp(std::size_t(*tier_it++), std::size_t{0}, std::size_t{1024});
+				tier = std::clamp(std::size_t(*tier_it++), std::size_t{0}, std::size_t{1024});
 
 			if (tr_list.size() <= tier)
-				tr_list.resize(tier + 1);
+				tr_list.resize(tier + 1, entry(entry::list_t));
 
 			tr_list[tier].list().emplace_back(tr);
 		}
 		return ret;
+	}
+
+	std::string to_string(bitfield const& b)
+	{
+		return {b.data(), std::size_t(b.num_bytes())};
 	}
 }
 
@@ -54,7 +61,7 @@ namespace {
 
 		using namespace libtorrent::aux; // for write_*_endpoint()
 		ret["file-format"] = "libtorrent resume file";
-		ret["file-version"] = 1;
+		ret["file-version"] = 2;
 		ret["libtorrent-version"] = lt::version_str;
 		ret["allocation"] = atp.storage_mode == storage_mode_allocate
 			? "allocate" : "sparse";
@@ -93,11 +100,14 @@ namespace {
 		ret["disable_dht"] = bool(atp.flags & torrent_flags::disable_dht);
 		ret["disable_lsd"] = bool(atp.flags & torrent_flags::disable_lsd);
 		ret["disable_pex"] = bool(atp.flags & torrent_flags::disable_pex);
+		ret["disable_v1_hashes"] = bool(atp.flags & torrent_flags::disable_v1_hashes);
 
 		ret["added_time"] = atp.added_time;
 		ret["completed_time"] = atp.completed_time;
 
 		ret["save_path"] = atp.save_path;
+		ret["part_file_dir"] = atp.part_file_dir;
+		ret["root_certificate"] = atp.root_certificate;
 
 		if (!atp.name.empty()) ret["name"] = atp.name;
 
@@ -113,20 +123,21 @@ namespace {
 		{
 			auto const info = atp.ti->info_section();
 			ret["info"].preformatted().assign(info.data(), info.data() + info.size());
-			if (!atp.ti->comment().empty())
-				ret["comment"] = atp.ti->comment();
-			if (atp.ti->creation_date() != 0)
-				ret["creation date"] = atp.ti->creation_date();
-			if (!atp.ti->creator().empty())
-				ret["created by"] = atp.ti->creator();
 		}
+
+		if (!atp.comment.empty())
+			ret["comment"] = atp.comment;
+		if (atp.creation_date != 0)
+			ret["creation date"] = atp.creation_date;
+		if (!atp.created_by.empty())
+			ret["created by"] = atp.created_by;
 
 		if (!atp.merkle_trees.empty())
 		{
-			auto& trees = atp.merkle_trees;
+			auto const& trees = atp.merkle_trees;
 			auto& ret_trees = ret["trees"].list();
 			ret_trees.reserve(atp.merkle_trees.size());
-			for (file_index_t f(0); f < file_index_t{int(atp.merkle_trees.size())}; ++f)
+			for (file_index_t f : atp.merkle_trees.range())
 			{
 				auto const& tree = trees[f];
 				ret_trees.emplace_back(entry::dictionary_t);
@@ -141,24 +152,13 @@ namespace {
 				{
 					auto const& verified = atp.verified_leaf_hashes[f];
 					if (!verified.empty())
-					{
-						auto& ret_verified = ret_dict["verified"].string();
-						ret_verified.reserve(verified.size());
-						for (auto const bit : verified)
-							ret_verified.push_back(bit ? '1' : '0');
-					}
+						ret_dict["verified"] = to_string(verified);
 				}
 
 				if (f < atp.merkle_tree_mask.end_index())
 				{
 					auto const& mask = atp.merkle_tree_mask[f];
-					if (!mask.empty())
-					{
-						auto& ret_mask = ret_dict["mask"].string();
-						ret_mask.reserve(mask.size());
-						for (auto const bit : mask)
-							ret_mask.push_back(bit ? '1' : '0');
-					}
+					if (!mask.empty()) ret_dict["mask"] = to_string(mask);
 				}
 			}
 		}
@@ -190,26 +190,15 @@ namespace {
 		entry::list_type& url_list = ret["url-list"].list();
 		std::copy(atp.url_seeds.begin(), atp.url_seeds.end(), std::back_inserter(url_list));
 
-		entry::list_type& httpseeds_list = ret["httpseeds"].list();
-		std::copy(atp.http_seeds.begin(), atp.http_seeds.end(), std::back_inserter(httpseeds_list));
-
 		// write have bitmask
-		entry::string_type& pieces = ret["pieces"].string();
-		pieces.resize(aux::numeric_cast<std::size_t>(std::max(
-			atp.have_pieces.size(), atp.verified_pieces.size())));
-
-		std::size_t piece(0);
-		for (auto const bit : atp.have_pieces)
+		if (!atp.have_pieces.empty())
 		{
-			pieces[piece] = bit ? 1 : 0;
-			++piece;
+			ret["pieces"] = to_string(atp.have_pieces);
 		}
 
-		piece = 0;
-		for (auto const bit : atp.verified_pieces)
+		if (!atp.verified_pieces.empty() && !atp.verified_pieces.none_set())
 		{
-			pieces[piece] |= bit ? 2 : 0;
-			++piece;
+			ret["verified"] = to_string(atp.verified_pieces);
 		}
 
 		// write renamed files
@@ -290,30 +279,43 @@ namespace {
 
 		auto const info = atp.ti->info_section();
 		ret["info"].preformatted().assign(info.data(), info.data() + info.size());
-		if (!atp.ti->comment().empty())
-			ret["comment"] = atp.ti->comment();
-		if (atp.ti->creation_date() != 0)
-			ret["creation date"] = atp.ti->creation_date();
-		if (!atp.ti->creator().empty())
-			ret["created by"] = atp.ti->creator();
+
+		if (!atp.comment.empty())
+			ret["comment"] = atp.comment;
+		if (atp.creation_date != 0)
+			ret["creation date"] = atp.creation_date;
+		if (!atp.created_by.empty())
+			ret["created by"] = atp.created_by;
 
 		if (!atp.merkle_trees.empty())
 		{
-			file_storage const& fs = atp.ti->files();
+			file_storage const& fs = atp.ti->layout();
 			auto& trees = atp.merkle_trees;
 			if (int(trees.size()) != fs.num_files())
 				aux::throw_ex<system_error>(errors::torrent_missing_piece_layer);
 
 			auto& piece_layers = ret["piece layers"].dict();
-			std::vector<bool> const empty_verified;
+			bitfield const empty_verified;
 			for (file_index_t f : fs.file_range())
 			{
 				if (fs.pad_file_at(f) || fs.file_size(f) <= fs.piece_length())
 					continue;
 
+				// files with identical content have the same root, and share a
+				// single entry in "piece layers". torrent_info rejects files of
+				// different sizes sharing a root
+				std::string const root = fs.root(f).to_string();
+				auto const written = piece_layers.find(root);
+				if (written != piece_layers.end())
+				{
+					TORRENT_ASSERT(int(written->second.string().size())
+						== fs.file_num_pieces(f) * int(sha256_hash::size()));
+					continue;
+				}
+
 				aux::merkle_tree t(fs.file_num_blocks(f), fs.blocks_per_piece(), fs.root_ptr(f));
 
-				std::vector<bool> const& verified = (f >= atp.verified_leaf_hashes.end_index())
+				bitfield const& verified = (f >= atp.verified_leaf_hashes.end_index())
 					? empty_verified : atp.verified_leaf_hashes[f];
 
 				auto const& tree = trees[f];
@@ -328,9 +330,13 @@ namespace {
 
 				auto const piece_layer = t.get_piece_layer();
 				if (int(piece_layer.size()) != fs.file_num_pieces(f))
-					aux::throw_ex<system_error>(errors::torrent_invalid_piece_layer);
+				{
+					if (!(flags & write_flags::allow_missing_piece_layer))
+						aux::throw_ex<system_error>(errors::torrent_invalid_piece_layer);
+					continue;
+				}
 
-				auto& layer = piece_layers[t.root().to_string()].string();
+				auto& layer = piece_layers[root].string();
 
 				for (auto const& h : piece_layer)
 					layer += h.to_string();
@@ -351,12 +357,14 @@ namespace {
 			std::copy(atp.url_seeds.begin(), atp.url_seeds.end(), std::back_inserter(url_list));
 		}
 
+#if TORRENT_ABI_VERSION < 4
 		if (!atp.http_seeds.empty() && !(flags & write_flags::no_http_seeds))
 		{
 			auto& httpseeds_list = ret["httpseeds"].list();
 			httpseeds_list.reserve(atp.http_seeds.size());
 			std::copy(atp.http_seeds.begin(), atp.http_seeds.end(), std::back_inserter(httpseeds_list));
 		}
+#endif
 
 		// save DHT nodes
 		if (!atp.dht_nodes.empty() && (flags & write_flags::include_dht_nodes))
@@ -372,7 +380,15 @@ namespace {
 			}
 		}
 
-		if (!atp.ti->similar_torrents().empty() && !atp.ti->info("similar"))
+		bdecode_node info_dict;
+		if (!atp.ti->similar_torrents().empty() || !atp.ti->collections().empty())
+		{
+			auto const sec = atp.ti->info_section();
+			error_code ec;
+			bdecode(sec.data(), sec.data() + sec.size(), info_dict, ec);
+		}
+
+		if (!atp.ti->similar_torrents().empty() && !info_dict.dict_find("similar"))
 		{
 			auto& l = ret["similar"].list();
 			l.reserve(atp.ti->similar_torrents().size());
@@ -380,7 +396,7 @@ namespace {
 				l.emplace_back(n.to_string());
 		}
 
-		if (!atp.ti->collections().empty() && !atp.ti->info("collections"))
+		if (!atp.ti->collections().empty() && !info_dict.dict_find("collections"))
 		{
 			auto& l = ret["collections"].list();
 			l.reserve(atp.ti->collections().size());

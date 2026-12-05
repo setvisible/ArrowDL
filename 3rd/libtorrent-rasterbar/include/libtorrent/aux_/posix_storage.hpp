@@ -16,7 +16,6 @@ see LICENSE file.
 #include "libtorrent/aux_/stat_cache.hpp"
 #include "libtorrent/file_storage.hpp"
 #include "libtorrent/storage_defs.hpp"
-#include "libtorrent/aux_/storage_utils.hpp" // for iovec_t
 #include "libtorrent/hex.hpp" // to_hex
 #include "libtorrent/aux_/open_mode.hpp" // for aux::open_mode_t
 #include "libtorrent/aux_/file_pointer.hpp"
@@ -31,17 +30,19 @@ namespace aux {
 
 	struct TORRENT_EXTRA_EXPORT posix_storage
 	{
-		explicit posix_storage(storage_params const& p);
-		file_storage const& files() const;
+		explicit posix_storage(storage_params const& p, bool disable_hash_checks = false);
+		file_storage const& files() const { return m_files; }
+		bool disable_hash_checks() const { return m_disable_hash_checks; }
+		filenames names() const;
 		~posix_storage();
 
 		int read(settings_interface const& sett
-			, span<char> bufs
+			, span<char> buffer
 			, piece_index_t const piece, int const offset
 			, storage_error& error);
 
 		int write(settings_interface const& sett
-			, span<char> bufs
+			, span<char const> buffer
 			, piece_index_t const piece, int const offset
 			, storage_error& error);
 
@@ -65,6 +66,9 @@ namespace aux {
 		status_t initialize(settings_interface const&, storage_error& ec);
 
 	private:
+		// latched for the lifetime of the storage, it must agree with the
+		// torrent's view of the setting
+		bool m_disable_hash_checks;
 
 		file_pointer open_file(file_index_t idx, open_mode_t mode, std::int64_t offset
 			, storage_error& ec);
@@ -74,8 +78,9 @@ namespace aux {
 		void use_partfile(file_index_t index, bool b);
 
 		file_storage const& m_files;
-		std::unique_ptr<file_storage> m_mapped_files;
+		renamed_files m_renamed_files;
 		std::string m_save_path;
+		std::string m_part_file_dir;
 		stat_cache m_stat_cache;
 
 		aux::vector<download_priority_t, file_index_t> m_file_priority;

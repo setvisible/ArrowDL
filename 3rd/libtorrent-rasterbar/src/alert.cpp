@@ -37,47 +37,18 @@ see LICENSE file.
 #include "libtorrent/session_stats.hpp"
 #include "libtorrent/socket_type.hpp"
 #include "libtorrent/peer_info.hpp"
+#include "libtorrent/span.hpp"
 #include "libtorrent/aux_/ip_helpers.hpp" // for is_v4
+
+#ifndef TORRENT_DISABLE_ALERT_MSG
+#include "libtorrent/info_hash.hpp"
+#endif
 
 #if TORRENT_ABI_VERSION == 1
 #include "libtorrent/write_resume_data.hpp"
 #endif
 
-#include "libtorrent/aux_/escape_string.hpp" // for convert_from_native
-
 namespace libtorrent {
-
-	constexpr alert_category_t alert::error_notification;
-	constexpr alert_category_t alert::peer_notification;
-	constexpr alert_category_t alert::port_mapping_notification;
-	constexpr alert_category_t alert::storage_notification;
-	constexpr alert_category_t alert::tracker_notification;
-	constexpr alert_category_t alert::connect_notification;
-	constexpr alert_category_t alert::status_notification;
-#if TORRENT_ABI_VERSION == 1
-	constexpr alert_category_t alert::debug_notification;
-	constexpr alert_category_t alert::progress_notification;
-#endif
-	constexpr alert_category_t alert::ip_block_notification;
-	constexpr alert_category_t alert::performance_warning;
-	constexpr alert_category_t alert::dht_notification;
-#if TORRENT_ABI_VERSION <= 2
-	constexpr alert_category_t alert::stats_notification;
-#endif
-	constexpr alert_category_t alert::session_log_notification;
-	constexpr alert_category_t alert::torrent_log_notification;
-	constexpr alert_category_t alert::peer_log_notification;
-	constexpr alert_category_t alert::incoming_request_notification;
-	constexpr alert_category_t alert::dht_log_notification;
-	constexpr alert_category_t alert::dht_operation_notification;
-	constexpr alert_category_t alert::port_mapping_log_notification;
-	constexpr alert_category_t alert::picker_log_notification;
-	constexpr alert_category_t alert::file_progress_notification;
-	constexpr alert_category_t alert::piece_progress_notification;
-	constexpr alert_category_t alert::upload_notification;
-	constexpr alert_category_t alert::block_progress_notification;
-
-	constexpr alert_category_t alert::all_categories;
 
 	alert::alert() : m_timestamp(clock_type::now()) {}
 	alert::~alert() = default;
@@ -88,74 +59,95 @@ namespace libtorrent {
 		: handle(h)
 		, m_alloc(alloc)
 	{
-		std::shared_ptr<torrent> t = h.native_handle();
+#if TORRENT_ABI_VERSION < 4
+		auto t = h.native_handle();
 		if (t)
-		{
-			std::string name_str = t->name();
-			if (!name_str.empty())
-			{
-				m_name_idx = alloc.copy_string(name_str);
-			}
-			else
-			{
-				if (t->info_hash().has_v2())
-					m_name_idx = alloc.copy_string(aux::to_hex(t->info_hash().v2));
-				else
-					m_name_idx = alloc.copy_string(aux::to_hex(t->info_hash().v1));
-			}
-		}
-		else
-		{
-			m_name_idx = alloc.copy_string("");
-		}
+			m_name_idx = t->name_idx(alloc);
+#endif
 
 #if TORRENT_ABI_VERSION == 1
 		name = m_alloc.get().ptr(m_name_idx);
 #endif
 	}
 
+#if TORRENT_ABI_VERSION < 4
 	char const* torrent_alert::torrent_name() const
 	{
 		return m_alloc.get().ptr(m_name_idx);
 	}
+#endif
 
 	std::string torrent_alert::message() const
 	{
 #ifdef TORRENT_DISABLE_ALERT_MSG
 		return {};
 #else
-		if (!handle.is_valid()) return " - ";
-		return torrent_name();
+		info_hash_t const ih = handle.info_hashes();
+		if (ih.has_v2())
+			return aux::to_hex(span<char const>(ih.v2).first(3));
+		if (ih.has_v1())
+			return aux::to_hex(span<char const>(ih.v1).first(3));
+		return "------";
+#endif
+	}
+
+	namespace {
+#ifndef TORRENT_DISABLE_ALERT_MSG
+		// format the 6-char hex prefix from a stored info_hash_t, for use in alerts
+		// that fire after the torrent has been removed (where the base-class handle
+		// may be expired)
+		std::string hash_prefix(info_hash_t const& ih)
+		{
+			if (ih.has_v2()) return aux::to_hex(span<char const>(ih.v2).first(3));
+			if (ih.has_v1()) return aux::to_hex(span<char const>(ih.v1).first(3));
+			return "------";
+		}
 #endif
 	}
 
 	peer_alert::peer_alert(aux::stack_allocator& alloc
 		, torrent_handle const& h
-		, tcp::endpoint const& i
+		, peer_endpoint_t ep_
 		, peer_id const& pi)
 		: torrent_alert(alloc, h)
-		, endpoint(i)
+		, ep(std::move(ep_))
 		, pid(pi)
+	{
+#if TORRENT_ABI_VERSION < 4
+		if (auto ip_ep = std::get_if<peer_alert::ip_endpoint>(&ep)) {
+			endpoint = *ip_ep;
 #if TORRENT_ABI_VERSION == 1
-		, ip(i)
+			ip = *ip_ep;
 #endif
-	{}
+		}
+#endif
+	}
 
 	std::string peer_alert::message() const
 	{
 #ifdef TORRENT_DISABLE_ALERT_MSG
 		return {};
 #else
-		return torrent_alert::message() + " peer [ " + print_endpoint(endpoint)
-			+ " client: " + aux::identify_client_impl(pid) + " ]";
+		std::string ret = torrent_alert::message();
+		ret += " peer ";
+
+		if (auto p = std::get_if<peer_alert::ip_endpoint>(&ep)) {
+			ret += print_endpoint(*p);
+		}
+		else if (auto hash = std::get_if<peer_alert::i2p_endpoint>(&ep)) {
+			ret += aux::to_hex(span<char const>(*hash).first(4));
+		}
+
+		return ret;
 #endif
 	}
 
 	tracker_alert::tracker_alert(aux::stack_allocator& alloc
-		, torrent_handle const& h, tcp::endpoint const& ep, string_view u)
+		, torrent_handle const& h, tcp::endpoint const& ep, protocol_version const v, string_view u)
 		: torrent_alert(alloc, h)
 		, local_endpoint(ep)
 		, m_url_idx(alloc.copy_string(u))
+		, version(v)
 #if TORRENT_ABI_VERSION == 1
 		, url(u)
 #endif
@@ -172,7 +164,7 @@ namespace libtorrent {
 		return {};
 #else
 		return torrent_alert::message() + " (" + tracker_url() + ")"
-			+ "[" + print_endpoint(local_endpoint) + "]";
+			+ "[" + print_endpoint(local_endpoint) + (version == protocol_version::V1 ? "-v1]" : "-v2]");
 #endif
 	}
 
@@ -206,7 +198,7 @@ namespace libtorrent {
 		{
 			std::snprintf(msg, sizeof(msg), "%s: read_piece %d failed: %s"
 				, torrent_alert::message().c_str() , static_cast<int>(piece)
-				, convert_from_native(error.message()).c_str());
+				, error.message().c_str());
 		}
 		else
 		{
@@ -296,7 +288,7 @@ namespace libtorrent {
 		std::snprintf(msg, sizeof(msg), ": failed to rename file %d: "
 			, static_cast<int>(index));
 		ret.append(msg);
-		ret.append(convert_from_native(error.message()));
+		ret.append(error.message());
 		return ret;
 #endif
 	}
@@ -314,7 +306,7 @@ namespace libtorrent {
 		TORRENT_UNUSED(i);
 		return "";
 #else
-		static char const* const warning_str[] =
+		static aux::array<char const*, 11> const warning_str{
 		{
 			"max outstanding disk writes reached",
 			"max outstanding piece requests reached",
@@ -327,10 +319,10 @@ namespace libtorrent {
 			"",
 			"too few ports allowed for outgoing connections",
 			"too few file descriptors are allowed for this process. connection limit lowered"
-		};
+		}};
 
 		TORRENT_ASSERT(i >= 0);
-		TORRENT_ASSERT(i < std::end(warning_str) - std::begin(warning_str));
+		TORRENT_ASSERT(i < warning_str.end_index());
 		return warning_str[i];
 #endif
 	}
@@ -370,7 +362,7 @@ namespace libtorrent {
 		, protocol_version v, string_view u, operation_t const operation
 		, error_code const& e
 		, string_view m)
-		: tracker_alert(alloc, h, ep, u)
+		: tracker_alert(alloc, h, ep, v, u)
 		, times_in_row(times)
 		, error(e)
 		, op(operation)
@@ -379,8 +371,6 @@ namespace libtorrent {
 		, status_code(e && e.category() == http_category() ? e.value() : -1)
 		, msg(m)
 #endif
-		// TODO: move this field into tracker_alert
-		, version(v)
 	{
 		TORRENT_ASSERT(!u.empty());
 	}
@@ -396,10 +386,9 @@ namespace libtorrent {
 		return {};
 #else
 		char ret[400];
-		std::snprintf(ret, sizeof(ret), "%s %s %s \"%s\" (%d)"
+		std::snprintf(ret, sizeof(ret), "%s %s \"%s\" (%d)"
 			, tracker_alert::message().c_str()
-			, version == protocol_version::V1 ? "v1" : "v2"
-			, convert_from_native(error.message()).c_str(), error_message()
+			, error.message().c_str(), error_message()
 			, times_in_row);
 		return ret;
 #endif
@@ -408,13 +397,11 @@ namespace libtorrent {
 	tracker_warning_alert::tracker_warning_alert(aux::stack_allocator& alloc
 		, torrent_handle const& h, tcp::endpoint const& ep
 		, string_view u, protocol_version v, string_view m)
-		: tracker_alert(alloc, h, ep, u)
+		: tracker_alert(alloc, h, ep, v, u)
 		, m_msg_idx(alloc.copy_string(m))
 #if TORRENT_ABI_VERSION == 1
 		, msg(m)
 #endif
-		// TODO: move this into tracker_alert
-		, version(v)
 	{
 		TORRENT_ASSERT(!u.empty());
 	}
@@ -429,18 +416,16 @@ namespace libtorrent {
 #ifdef TORRENT_DISABLE_ALERT_MSG
 		return {};
 #else
-		return tracker_alert::message() + (version == protocol_version::V1 ? " v1" : " v2") + " warning: " + warning_message();
+		return tracker_alert::message() + " warning: " + warning_message();
 #endif
 	}
 
 	scrape_reply_alert::scrape_reply_alert(aux::stack_allocator& alloc
 		, torrent_handle const& h, tcp::endpoint const& ep
 		, int incomp, int comp, string_view u, protocol_version const v)
-		: tracker_alert(alloc, h, ep, u)
+		: tracker_alert(alloc, h, ep, v, u)
 		, incomplete(incomp)
 		, complete(comp)
-		// TODO: move this into tracker_alert
-		, version(v)
 	{
 		TORRENT_ASSERT(!u.empty());
 	}
@@ -451,33 +436,29 @@ namespace libtorrent {
 		return {};
 #else
 		char ret[400];
-		std::snprintf(ret, sizeof(ret), "%s %s scrape reply: %d %d"
+		std::snprintf(ret, sizeof(ret), "%s scrape reply: %d %d"
 			, tracker_alert::message().c_str()
-			, version == protocol_version::V1 ? "v1" : "v2"
 			, incomplete, complete);
 		return ret;
 #endif
 	}
 
 	scrape_failed_alert::scrape_failed_alert(aux::stack_allocator& alloc
-		, torrent_handle const& h, tcp::endpoint const& ep
-		, string_view u, protocol_version const v, error_code const& e)
-		: tracker_alert(alloc, h, ep, u)
+		, torrent_handle const& h, tcp::endpoint const& ep, protocol_version const v
+		, string_view u, error_code const& e)
+		: tracker_alert(alloc, h, ep, v, u)
 		, error(e)
-		, m_msg_idx()
 #if TORRENT_ABI_VERSION == 1
-		, msg(convert_from_native(e.message()))
+		, msg(e.message())
 #endif
-		// TODO: move this into tracker_alert
-		, version(v)
 	{
 		TORRENT_ASSERT(!u.empty());
 	}
 
 	scrape_failed_alert::scrape_failed_alert(aux::stack_allocator& alloc
-		, torrent_handle const& h, tcp::endpoint const& ep
+		, torrent_handle const& h, tcp::endpoint const& ep, protocol_version const v
 		, string_view u, string_view m)
-		: tracker_alert(alloc, h, ep, u)
+		: tracker_alert(alloc, h, ep, v, u)
 		, error(errors::tracker_failure)
 		, m_msg_idx(alloc.copy_string(m))
 #if TORRENT_ABI_VERSION == 1
@@ -505,10 +486,8 @@ namespace libtorrent {
 	tracker_reply_alert::tracker_reply_alert(aux::stack_allocator& alloc
 		, torrent_handle const& h, tcp::endpoint const& ep
 		, int np, protocol_version v, string_view u)
-		: tracker_alert(alloc, h, ep, u)
+		: tracker_alert(alloc, h, ep, v, u)
 		, num_peers(np)
-		// TODO: move this field into tracker_alert
-		, version(v)
 	{
 		TORRENT_ASSERT(!u.empty());
 	}
@@ -519,9 +498,8 @@ namespace libtorrent {
 		return {};
 #else
 		char ret[400];
-		std::snprintf(ret, sizeof(ret), "%s %s received peers: %d"
+		std::snprintf(ret, sizeof(ret), "%s received peers: %d"
 			, tracker_alert::message().c_str()
-			, version == protocol_version::V1 ? "v1" : "v2"
 			, num_peers);
 		return ret;
 #endif
@@ -530,7 +508,8 @@ namespace libtorrent {
 	dht_reply_alert::dht_reply_alert(aux::stack_allocator& alloc
 		, torrent_handle const& h
 		, int np)
-		: tracker_alert(alloc, h, {}, "")
+		// TODO: is it reasonable to just hard-code this to V1?
+		: tracker_alert(alloc, h, {}, protocol_version::V1, "")
 		, num_peers(np)
 	{}
 
@@ -549,10 +528,8 @@ namespace libtorrent {
 	tracker_announce_alert::tracker_announce_alert(aux::stack_allocator& alloc
 		, torrent_handle const& h, tcp::endpoint const& ep, string_view u
 		, protocol_version const v, event_t const e)
-		: tracker_alert(alloc, h, ep, u)
+		: tracker_alert(alloc, h, ep, v, u)
 		, event(e)
-		// TODO: move this to tracker_alert
-		, version(v)
 	{
 		TORRENT_ASSERT(!u.empty());
 	}
@@ -564,7 +541,6 @@ namespace libtorrent {
 #else
 		static const char* const event_str[] = {"none", "completed", "started", "stopped", "paused"};
 		return tracker_alert::message()
-			+ (version == protocol_version::V1 ? " v1" : " v2")
 			+ " sending announce (" + event_str[static_cast<int>(event)] + ")";
 #endif
 	}
@@ -592,9 +568,9 @@ namespace libtorrent {
 	}
 
 	peer_ban_alert::peer_ban_alert(aux::stack_allocator& alloc
-		, torrent_handle h, tcp::endpoint const& ep
+		, torrent_handle h, peer_endpoint_t const& ep_
 		, peer_id const& peer_id)
-		: peer_alert(alloc, h, ep, peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 	{}
 
 	std::string peer_ban_alert::message() const
@@ -607,9 +583,9 @@ namespace libtorrent {
 	}
 
 	peer_unsnubbed_alert::peer_unsnubbed_alert(aux::stack_allocator& alloc
-		, torrent_handle h, tcp::endpoint const& ep
+		, torrent_handle h, peer_endpoint_t const& ep_
 		, peer_id const& peer_id)
-		: peer_alert(alloc, h, ep, peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 	{}
 
 	std::string peer_unsnubbed_alert::message() const
@@ -622,9 +598,9 @@ namespace libtorrent {
 	}
 
 	peer_snubbed_alert::peer_snubbed_alert(aux::stack_allocator& alloc
-		, torrent_handle h, tcp::endpoint const& ep
+		, torrent_handle h, peer_endpoint_t const& ep_
 		, peer_id const& peer_id)
-		: peer_alert(alloc, h, ep, peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 	{}
 
 	std::string peer_snubbed_alert::message() const
@@ -637,10 +613,10 @@ namespace libtorrent {
 	}
 
 	invalid_request_alert::invalid_request_alert(aux::stack_allocator& alloc
-		, torrent_handle const& h, tcp::endpoint const& ep
+		, torrent_handle h, peer_endpoint_t const& ep_
 		, peer_id const& peer_id, peer_request const& r
 		, bool _have, bool _peer_interested, bool _withheld)
-		: peer_alert(alloc, h, ep, peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 		, request(r)
 		, we_have(_have)
 		, peer_interested(_peer_interested)
@@ -700,9 +676,9 @@ namespace libtorrent {
 	}
 
 	request_dropped_alert::request_dropped_alert(aux::stack_allocator& alloc, torrent_handle h
-		, tcp::endpoint const& ep, peer_id const& peer_id, int block_num
+		, peer_endpoint_t const& ep_, peer_id const& peer_id, int block_num
 		, piece_index_t piece_num)
-		: peer_alert(alloc, h, ep, peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 		, block_index(block_num)
 		, piece_index(piece_num)
 	{
@@ -722,9 +698,9 @@ namespace libtorrent {
 	}
 
 	block_timeout_alert::block_timeout_alert(aux::stack_allocator& alloc, torrent_handle h
-		, tcp::endpoint const& ep, peer_id const& peer_id, int block_num
+		, peer_endpoint_t const& ep_, peer_id const& peer_id, int block_num
 		, piece_index_t piece_num)
-		: peer_alert(alloc, h, ep, peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 		, block_index(block_num)
 		, piece_index(piece_num)
 	{
@@ -744,9 +720,9 @@ namespace libtorrent {
 	}
 
 	block_finished_alert::block_finished_alert(aux::stack_allocator& alloc, torrent_handle h
-		, tcp::endpoint const& ep, peer_id const& peer_id, int block_num
+		, peer_endpoint_t const& ep_, peer_id const& peer_id, int block_num
 		, piece_index_t piece_num)
-		: peer_alert(alloc, h, ep, peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 		, block_index(block_num)
 		, piece_index(piece_num)
 	{
@@ -766,9 +742,9 @@ namespace libtorrent {
 	}
 
 	block_downloading_alert::block_downloading_alert(aux::stack_allocator& alloc, torrent_handle h
-		, tcp::endpoint const& ep
+		, peer_endpoint_t const& ep_
 		, peer_id const& peer_id, int block_num, piece_index_t piece_num)
-		: peer_alert(alloc, h, ep, peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 		, block_index(block_num)
 		, piece_index(piece_num)
 #if TORRENT_ABI_VERSION == 1
@@ -791,9 +767,9 @@ namespace libtorrent {
 	}
 
 	unwanted_block_alert::unwanted_block_alert(aux::stack_allocator& alloc, torrent_handle h
-		, tcp::endpoint const& ep
+		, peer_endpoint_t const& ep_
 		, peer_id const& peer_id, int block_num, piece_index_t piece_num)
-		: peer_alert(alloc, h, ep, peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 		, block_index(block_num)
 		, piece_index(piece_num)
 	{
@@ -867,7 +843,7 @@ namespace libtorrent {
 #else
 		return torrent_alert::message() + " storage move failed. "
 			+ operation_name(op) + " (" + file_path() + "): "
-			+ convert_from_native(error.message());
+			+ error.message();
 #endif
 	}
 
@@ -886,7 +862,7 @@ namespace libtorrent {
 #ifdef TORRENT_DISABLE_ALERT_MSG
 		return {};
 #else
-		return torrent_alert::message() + " deleted";
+		return hash_prefix(info_hashes) + " deleted";
 #endif
 	}
 
@@ -896,7 +872,7 @@ namespace libtorrent {
 		, error(e)
 		, info_hashes(ih)
 #if TORRENT_ABI_VERSION == 1
-		, msg(convert_from_native(error.message()))
+		, msg(error.message())
 #endif
 	{
 #if TORRENT_ABI_VERSION < 3
@@ -909,8 +885,7 @@ namespace libtorrent {
 #ifdef TORRENT_DISABLE_ALERT_MSG
 		return {};
 #else
-		return torrent_alert::message() + " torrent deletion failed: "
-			+ convert_from_native(error.message());
+		return hash_prefix(info_hashes) + " torrent deletion failed: " + error.message();
 #endif
 	}
 
@@ -942,7 +917,7 @@ namespace libtorrent {
 		: torrent_alert(alloc, h)
 		, error(e)
 #if TORRENT_ABI_VERSION == 1
-		, msg(convert_from_native(error.message()))
+		, msg(error.message())
 #endif
 	{
 	}
@@ -953,7 +928,7 @@ namespace libtorrent {
 		return {};
 #else
 		return torrent_alert::message() + " resume data was not generated: "
-			+ convert_from_native(error.message());
+			+ error.message();
 #endif
 	}
 
@@ -1012,13 +987,14 @@ namespace {
 	{
 		// these numbers are the deprecated enum values in
 		// listen_succeeded_alert and listen_failed_alert
-		static aux::array<int, 9, socket_type_t> const mapping{{
+		static aux::array<int, 10, socket_type_t> const mapping{{
 			0, // tcp
 			4, // socks5,
 			0, // http,
 			2, // utp,
 			3, // i2p,
-			1, // tcp_ssl
+			0, // rtc,
+			1, // tcp_ssl,
 			4, // socks5_ssl,
 			1, // http_ssl,
 			5  // utp_ssl,
@@ -1176,7 +1152,7 @@ namespace {
 			, listen_interface()
 			, operation_name(op)
 			, socket_type_name(socket_type)
-			, convert_from_native(error.message()).c_str());
+			, error.message().c_str());
 		return ret;
 #endif
 	}
@@ -1225,7 +1201,7 @@ namespace {
 #ifdef TORRENT_DISABLE_ALERT_MSG
 		return {};
 #else
-		return "UDP error: " + convert_from_native(error.message())
+		return "UDP error: " + error.message()
 			+ " from: " + endpoint.address().to_string()
 			+ " op: " + operation_name(operation);
 #endif
@@ -1297,7 +1273,7 @@ namespace {
 		, error(e)
 #if TORRENT_ABI_VERSION == 1
 		, map_type(static_cast<int>(t))
-		, msg(convert_from_native(error.message()))
+		, msg(error.message())
 #endif
 	{}
 
@@ -1309,7 +1285,7 @@ namespace {
 		return std::string("could not map port using ")
 			+ nat_type_str[static_cast<int>(map_transport)]
 			+ "[" + local_address.to_string() + "]: "
-			+ convert_from_native(error.message());
+			+ error.message();
 #endif
 	}
 
@@ -1385,7 +1361,7 @@ namespace {
 #if TORRENT_ABI_VERSION == 1
 		, operation(operation_name(op_))
 		, file(f)
-		, msg(convert_from_native(error.message()))
+		, msg(error.message())
 #endif
 	{
 	}
@@ -1397,7 +1373,7 @@ namespace {
 #else
 		return torrent_alert::message() + " fast resume rejected. "
 			+ operation_name(op) + "(" + file_path() + "): "
-			+ convert_from_native(error.message());
+			+ error.message();
 #endif
 	}
 
@@ -1407,8 +1383,8 @@ namespace {
 	}
 
 	peer_blocked_alert::peer_blocked_alert(aux::stack_allocator& alloc
-		, torrent_handle const& h, tcp::endpoint const& ep, int r)
-		: peer_alert(alloc, h, ep, peer_id(nullptr))
+		, torrent_handle const& h, peer_endpoint_t const& ep_, int r)
+		: peer_alert(alloc, h, ep_, peer_id(nullptr))
 		, reason(r)
 	{}
 
@@ -1418,8 +1394,7 @@ namespace {
 		return {};
 #else
 		char ret[600];
-		static char const* const reason_str[] =
-		{
+		static aux::array<char const*, 8> const reason_str{{
 			"ip_filter",
 			"port_filter",
 			"i2p_mixed",
@@ -1428,7 +1403,7 @@ namespace {
 			"tcp_disabled",
 			"invalid_local_interface",
 			"ssrf_mitigation"
-		};
+		}};
 
 		std::snprintf(ret, sizeof(ret), "%s: blocked peer [%s]"
 			, peer_alert::message().c_str(), reason_str[reason]);
@@ -1475,16 +1450,16 @@ namespace {
 #if TORRENT_ABI_VERSION <= 2
 namespace {
 
-		std::array<int, stats_alert::num_channels> stat_to_array(stat const& s)
+		std::array<int, stats_alert::num_channels> stat_to_array(aux::stat const& s)
 		{
-			std::array<int, stats_alert::num_channels> arr;
+			std::array<int, stats_alert::num_channels> arr{};
 
-			arr[stats_alert::upload_payload] = s[stat::upload_payload].counter();
-			arr[stats_alert::upload_protocol] = s[stat::upload_protocol].counter();
-			arr[stats_alert::download_payload] = s[stat::download_payload].counter();
-			arr[stats_alert::download_protocol] = s[stat::download_protocol].counter();
-			arr[stats_alert::upload_ip_protocol] = s[stat::upload_ip_protocol].counter();
-			arr[stats_alert::download_ip_protocol] = s[stat::download_ip_protocol].counter();
+			arr[stats_alert::upload_payload] = s[aux::stat::upload_payload].counter();
+			arr[stats_alert::upload_protocol] = s[aux::stat::upload_protocol].counter();
+			arr[stats_alert::download_payload] = s[aux::stat::download_payload].counter();
+			arr[stats_alert::download_protocol] = s[aux::stat::download_protocol].counter();
+			arr[stats_alert::upload_ip_protocol] = s[aux::stat::upload_ip_protocol].counter();
+			arr[stats_alert::download_ip_protocol] = s[aux::stat::download_ip_protocol].counter();
 
 #if TORRENT_ABI_VERSION == 1
 			arr[stats_alert::upload_dht_protocol] = 0;
@@ -1502,7 +1477,7 @@ namespace {
 	}
 
 	stats_alert::stats_alert(aux::stack_allocator& alloc
-		, torrent_handle const& h, int in, stat const& s)
+		, torrent_handle const& h, int in, aux::stat const& s)
 		: torrent_alert(alloc, h)
 		, transferred(stat_to_array(s))
 		, interval(in)
@@ -1556,9 +1531,9 @@ namespace {
 		return {};
 #else
 		char msg[200];
-		static char const* const msgs[] = {
+		static aux::array<char const*, 1> const msgs{{
 			"tracker is not anonymous, set a proxy"
-		};
+		}};
 		std::snprintf(msg, sizeof(msg), "%s: %s: %s"
 			, torrent_alert::message().c_str()
 			, msgs[kind], str.c_str());
@@ -1568,7 +1543,7 @@ namespace {
 #endif // TORRENT_ABI_VERSION
 
 	lsd_peer_alert::lsd_peer_alert(aux::stack_allocator& alloc, torrent_handle const& h
-		, tcp::endpoint const& i)
+		, peer_endpoint_t const& i)
 		: peer_alert(alloc, h, i, peer_id(nullptr))
 	{}
 
@@ -1588,9 +1563,10 @@ namespace {
 		aux::stack_allocator& alloc
 		, torrent_handle const& h
 		, tcp::endpoint const& ep
+		, protocol_version const v
 		, string_view u
 		, const std::string& id)
-		: tracker_alert(alloc, h,  ep, u)
+		: tracker_alert(alloc, h, ep, v, u)
 		, m_tracker_idx(alloc.copy_string(id))
 #if TORRENT_ABI_VERSION == 1
 		, trackerid(id)
@@ -1644,7 +1620,7 @@ namespace {
 		if (error)
 		{
 			std::snprintf(msg, sizeof(msg), " ERROR: (%d %s) %s"
-				, error.value(), convert_from_native(error.message()).c_str()
+				, error.value(), error.message().c_str()
 				, filename());
 		}
 		else
@@ -1692,7 +1668,7 @@ namespace {
 #ifdef TORRENT_DISABLE_ALERT_MSG
 		return {};
 #else
-		return torrent_alert::message() + " removed";
+		return hash_prefix(info_hashes) + " removed";
 #endif
 	}
 
@@ -1732,8 +1708,8 @@ namespace {
 	}
 
 	peer_connect_alert::peer_connect_alert(aux::stack_allocator& alloc, torrent_handle h
-		, tcp::endpoint const& ep, peer_id const& peer_id, socket_type_t const type, direction_t const dir)
-		: peer_alert(alloc, h, ep, peer_id)
+		, peer_endpoint_t const& ep_, peer_id const& peer_id, socket_type_t const type, direction_t const dir)
+		: peer_alert(alloc, h, ep_, peer_id)
 		, direction(dir)
 		, socket_type(type)
 	{}
@@ -1781,7 +1757,7 @@ namespace {
 		{
 			std::snprintf(msg, sizeof(msg), "failed to add torrent \"%s\": [%s] %s"
 				, torrent_name, error.category().name()
-				, convert_from_native(error.message()).c_str());
+				, error.message().c_str());
 		}
 		else
 		{
@@ -1819,7 +1795,7 @@ namespace {
 #else
 		char msg[600];
 		std::snprintf(msg, sizeof(msg), "mmap cache failed: (%d) %s", error.value()
-			, convert_from_native(error.message()).c_str());
+			, error.message().c_str());
 		return msg;
 #endif
 	}
@@ -1897,14 +1873,14 @@ namespace {
 #endif
 
 	peer_error_alert::peer_error_alert(aux::stack_allocator& alloc, torrent_handle const& h
-		, tcp::endpoint const& ep, peer_id const& peer_id, operation_t const op_
+		, peer_endpoint_t const& ep_, peer_id const& peer_id, operation_t const op_
 		, error_code const& e)
-		: peer_alert(alloc, h, ep, peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 		, op(op_)
 		, error(e)
 #if TORRENT_ABI_VERSION == 1
 		, operation(static_cast<int>(op_))
-		, msg(convert_from_native(error.message()))
+		, msg(error.message())
 #endif
 	{}
 
@@ -1917,23 +1893,23 @@ namespace {
 		std::snprintf(buf, sizeof(buf), "%s peer error [%s] [%s]: %s"
 			, peer_alert::message().c_str()
 			, operation_name(op), error.category().name()
-			, convert_from_native(error.message()).c_str());
+			, error.message().c_str());
 		return buf;
 #endif
 	}
 
 	peer_disconnected_alert::peer_disconnected_alert(aux::stack_allocator& alloc
-		, torrent_handle const& h, tcp::endpoint const& ep
+		, torrent_handle const& h, peer_endpoint_t const& ep_
 		, peer_id const& peer_id, operation_t op_, socket_type_t const type, error_code const& e
 		, close_reason_t r)
-		: peer_alert(alloc, h, ep, peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 		, socket_type(type)
 		, op(op_)
 		, error(e)
 		, reason(r)
 #if TORRENT_ABI_VERSION == 1
 		, operation(static_cast<int>(op))
-		, msg(convert_from_native(error.message()))
+		, msg(error.message())
 #endif
 	{}
 
@@ -1947,7 +1923,7 @@ namespace {
 			, peer_alert::message().c_str()
 			, socket_type_name(socket_type)
 			, operation_name(op), error.category().name()
-			, convert_from_native(error.message()).c_str()
+			, error.message().c_str()
 			, int(reason));
 		return buf;
 #endif
@@ -1973,7 +1949,7 @@ namespace {
 		std::snprintf(msg, sizeof(msg), "DHT error [%s] (%d) %s"
 			, operation_name(op)
 			, error.value()
-			, convert_from_native(error.message()).c_str());
+			, error.message().c_str());
 		return msg;
 #endif
 	}
@@ -2028,7 +2004,6 @@ namespace {
 		: target(t)
 		, public_key()
 		, signature()
-		, salt()
 		, seq(0)
 		, num_success(n)
 	{}
@@ -2082,7 +2057,7 @@ namespace {
 #else
 		char msg[600];
 		std::snprintf(msg, sizeof(msg), "i2p_error: [%s] %s"
-			, error.category().name(), convert_from_native(error.message()).c_str());
+			, error.category().name(), error.message().c_str());
 		return msg;
 #endif
 	}
@@ -2178,10 +2153,10 @@ namespace {
 
 	peer_log_alert::peer_log_alert(aux::stack_allocator& alloc
 		, torrent_handle const& h
-		, tcp::endpoint const& i, peer_id const& pi
+		, peer_endpoint_t const& ep_, peer_id const& pi
 		, peer_log_alert::direction_t dir
-		, char const* event, char const* fmt, va_list v)
-		: peer_alert(alloc, h, i, pi)
+		, event_t const event, char const* fmt, va_list v)
+		: peer_alert(alloc, h, ep_, pi)
 		, event_type(event)
 		, direction(dir)
 		, m_str_idx(alloc.format_string(fmt, v))
@@ -2204,17 +2179,171 @@ namespace {
 #ifdef TORRENT_DISABLE_ALERT_MSG
 		return {};
 #else
-		static char const* const mode[] =
-		{ "<==", "==>", "<<<", ">>>", "***" };
-		return peer_alert::message() + " [" + print_endpoint(endpoint) + "] "
-			+ mode[direction] + " " + event_type + " [ " + log_message() + " ]";
+		static aux::array<char const*, 5, direction_t> const mode{
+		{ "<==", "==>", "<<<", ">>>", "***" }};
+		static aux::array<char const*, 145, event_t> const event_name{{
+			"TRACKER_RESPONSE",
+			"ALLOWED",
+			"SEED",
+			"CANCEL_ALL_REQUESTS",
+			"SHORT_LIVED_DISCONNECT",
+			"GRACEFUL_PAUSE",
+			"REQUEST_TIME",
+			"CONNECTION",
+			"SET_PEER_CLASS",
+			"PEER_CLASS",
+			"LOCAL_ENDPOINT",
+			"UPDATE_INTEREST",
+			"INIT",
+			"RECEIVED",
+			"ATTACH",
+			"CONSTRUCT",
+			"ENCRYPTION",
+			"EXTENSIONS",
+			"UPLOAD_ONLY",
+			"SHARE_MODE",
+			"SEND_BARRIER",
+			"PIECE_PICKER",
+			"DUPLICATE_PEER",
+			"DUPLICATE_PEER_RESOLUTION",
+			"SUPER_SEEDING",
+			"MERGING_REQUESTS",
+			"PREDICTIVE_HAVE",
+			"BANNING_PEER",
+			"CHOKING_PEER",
+			"TORRENT",
+			"OPTIMISTIC_UNCHOKE",
+			"MAX_OUT_QUEUE_SIZE",
+			"UPDATE_QUEUE_SIZE",
+			"LAST_ACTIVITY",
+			"MUTUAL_NO_INTEREST",
+			"SLOW_START",
+			"SEND_BUFFER_WATERMARK",
+			"TORRENT_ABORTED",
+			"PIECE_FAILED",
+			"REQUEST_BANDWIDTH",
+			"ASSIGN_BANDWIDTH",
+			"WAITING_FOR_DISK",
+			"CLOSE_REASON",
+
+			// protocol errors
+			"PEER_ERROR",
+			"NO_HANDSHAKE",
+			"NO_REQUEST",
+			"PIECE_REQUEST_TIMED_OUT",
+			"INVALID_CANCEL",
+			"INVALID_REQUEST",
+			"INVALID_PIECE",
+			"INVALID_SUGGEST",
+			"INVALID_HAVE",
+			"INVALID_ALLOWED_FAST",
+			"EXCEPTION",
+
+			// NAT hole punching
+			"HOLEPUNCH",
+			"HOLEPUNCH_MODE",
+
+			// socket buffers
+			"SEND_BUFFER_DEPLETED",
+			"AVAILABLE",
+			"GROW_BUFFER",
+
+			// socket I/O
+			"ASYNC_WRITE",
+			"ASYNC_READ",
+			"SYNC_READ",
+			"CANNOT_WRITE",
+			"CANNOT_READ",
+			"ON_RECEIVE_DATA",
+			"ON_SEND_DATA",
+			"WROTE",
+			"READ",
+			"CORKED_WRITE",
+
+			// file I/O
+			"FILE_ASYNC_WRITE",
+			"FILE_ASYNC_WRITE_COMPLETE",
+			"FILE_ASYNC_READ",
+			"FILE_ASYNC_READ_COMPLETE",
+			"SEED_MODE_FILE_ASYNC_HASH",
+			"SEED_MODE_FILE_HASH",
+			"DISK_BUFFER",
+			"ON_FILES_CHECKED",
+
+			// socket level
+			"OPEN",
+			"BIND",
+			"SOCKET_BUFFER",
+			"SET_NON_BLOCKING",
+			"SET_DSCP",
+			"ASYNC_CONNECT",
+			"CONNECTION_FAILED",
+			"CONNECTION_CLOSED",
+			"CLOSING_CONNECTION",
+			"CONNECT_FAILED",
+			"ON_CONNECTED",
+			"CONNECTION_ESTABLISHED",
+
+			// metadata transfer
+			"UT_METADATA",
+			"ON_METADATA",
+
+			// peer exchange
+			"PEX",
+			"PEX_DIFF",
+			"PEX_FULL",
+			"I2P_PEX",
+			"I2P_PEX_DIFF",
+			"I2P_PEX_FULL",
+
+			// web seed
+			"WEB_SEED",
+			"SAVE_RESTART_DATA",
+			"RESTART_DATA",
+			"LOCATION",
+			"MISSING_FILE",
+			"RECEIVE_BYTES",
+			"STATUS",
+			"INVALID_HTTP_RESPONSE",
+			"CHUNKED_ENCODING",
+			"INCOMING_PAYLOAD",
+			"INCOMING_ZEROES",
+			"POP_REQUEST",
+			"HANDLE_PADFILE",
+
+			// messages
+			"ALLOWED_FAST",
+			"HAVE_NONE",
+			"HAVE_ALL",
+			"HAVE",
+			"DONT_HAVE",
+			"DHT_PORT",
+			"CANCEL",
+			"REJECT",
+			"INTERESTED",
+			"NOT_INTERESTED",
+			"KEEPALIVE",
+			"CHOKE",
+			"UNCHOKE",
+			"SUGGEST_PIECE",
+			"BITFIELD",
+			"REQUEST",
+			"HANDSHAKE",
+			"HASH_REQUEST",
+			"HASHES",
+			"HASH_REJECT",
+			"EXTENSION_MESSAGE",
+			"EXTENDED_HANDSHAKE",
+			"PIECE"
+		}};
+		return peer_alert::message() + " "
+			+ mode[direction] + " " + event_name[event_type] + " [ " + log_message() + " ]";
 #endif
 	}
 
 	lsd_error_alert::lsd_error_alert(aux::stack_allocator&, error_code const& ec
 		, address const& local)
-		: alert()
-		, local_address(local)
+		: local_address(local)
 		, error(ec)
 	{}
 
@@ -2224,7 +2353,7 @@ namespace {
 		return {};
 #else
 		return "Local Service Discovery startup error [" + local_address.to_string() + "]: "
-			+ convert_from_native(error.message());
+			+ error.message();
 #endif
 	}
 
@@ -2262,7 +2391,8 @@ namespace {
 		, m_counters_idx(alloc.allocate(sizeof(std::int64_t)
 			* counters::num_counters + sizeof(std::int64_t) - 1))
 	{
-		std::int64_t* ptr = align_pointer<std::int64_t>(alloc.ptr(m_counters_idx));
+		if (!m_counters_idx.is_valid()) return;
+		auto* ptr = align_pointer<std::int64_t>(alloc.ptr(m_counters_idx));
 		for (int i = 0; i < counters::num_counters; ++i, ++ptr)
 			*ptr = cnt[i];
 	}
@@ -2302,8 +2432,7 @@ namespace {
 		, std::vector<dht_routing_bucket> table
 		, std::vector<dht_lookup> requests
 			, sha1_hash id, udp::endpoint ep)
-		: alert()
-		, active_requests(std::move(requests))
+		: active_requests(std::move(requests))
 		, routing_table(std::move(table))
 		, nid(id)
 		, local_endpoint(ep)
@@ -2328,10 +2457,9 @@ namespace {
 		: torrent_alert(alloc, h)
 		, error(e)
 		, m_url_idx(alloc.copy_string(u))
-		, m_msg_idx()
 #if TORRENT_ABI_VERSION == 1
 		, url(u)
-		, msg(convert_from_native(e.message()))
+		, msg(e.message())
 #endif
 	{}
 
@@ -2352,7 +2480,7 @@ namespace {
 		return {};
 #else
 		return torrent_alert::message() + " url seed ("
-			+ server_url() + ") failed: " + convert_from_native(error.message());
+			+ server_url() + ") failed: " + error.message();
 #endif
 	}
 
@@ -2377,7 +2505,7 @@ namespace {
 #if TORRENT_ABI_VERSION == 1
 		, operation(operation_name(op_))
 		, file(f)
-		, msg(convert_from_native(error.message()))
+		, msg(error.message())
 #endif
 	{}
 
@@ -2393,14 +2521,14 @@ namespace {
 #else
 		return torrent_alert::message() + " "
 			+ operation_name(op) + " (" + filename()
-			+ ") error: " + convert_from_native(error.message());
+			+ ") error: " + error.message();
 #endif
 	}
 
 	incoming_request_alert::incoming_request_alert(aux::stack_allocator& alloc
 		, peer_request r, torrent_handle h
-		, tcp::endpoint const& ep, peer_id const& peer_id)
-		: peer_alert(alloc, h, ep, peer_id)
+		, peer_endpoint_t const& ep_, peer_id const& peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 		, req(r)
 	{}
 
@@ -2434,14 +2562,13 @@ namespace {
 #ifdef TORRENT_DISABLE_ALERT_MSG
 		return {};
 #else
-		static char const* const dht_modules[] =
-		{
+		static aux::array<char const*, 5, dht_module_t> const dht_modules{{
 			"tracker",
 			"node",
 			"routing_table",
 			"rpc_manager",
 			"traversal"
-		};
+		}};
 
 		char ret[900];
 		std::snprintf(ret, sizeof(ret), "DHT %s: %s", dht_modules[module]
@@ -2483,7 +2610,7 @@ namespace {
 
 		std::string msg = print_entry(print, true);
 
-		static char const* const prefix[2] = {"<==", "==>"};
+		static aux::array<char const*, 2, direction_t> const prefix{{"<==", "==>"}};
 		char buf[1024];
 		std::snprintf(buf, sizeof(buf), "%s [%s] %s", prefix[direction]
 			, print_endpoint(node).c_str(), msg.c_str());
@@ -2508,6 +2635,13 @@ namespace {
 
 		m_v4_peers_idx = alloc.allocate(m_v4_num_peers * 6);
 		m_v6_peers_idx = alloc.allocate(m_v6_num_peers * 18);
+
+		if ((!m_v4_peers_idx.is_valid() && m_v4_num_peers > 0) || (!m_v6_peers_idx.is_valid() && m_v6_num_peers > 0))
+		{
+			m_v4_num_peers = 0;
+			m_v6_num_peers = 0;
+			return;
+		}
 
 		char* v4_ptr = alloc.ptr(m_v4_peers_idx);
 		char* v6_ptr = alloc.ptr(m_v6_peers_idx);
@@ -2578,7 +2712,6 @@ namespace {
 		, udp::endpoint const& addr_)
 		: userdata(userdata_), endpoint(addr_)
 		, m_alloc(alloc)
-		, m_response_idx()
 		, m_response_size(0)
 #if TORRENT_ABI_VERSION == 1
 		, addr(addr_)
@@ -2601,7 +2734,7 @@ namespace {
 
 	bdecode_node dht_direct_response_alert::response() const
 	{
-		if (m_response_size == 0) return bdecode_node();
+		if (m_response_size == 0) return {};
 		char const* start = m_alloc.get().ptr(m_response_idx);
 		char const* end = start + m_response_size;
 		error_code ec;
@@ -2612,9 +2745,9 @@ namespace {
 	}
 
 	picker_log_alert::picker_log_alert(aux::stack_allocator& alloc, torrent_handle const& h
-		, tcp::endpoint const& ep, peer_id const& peer_id, picker_flags_t const flags
+		, peer_endpoint_t const& ep_, peer_id const& peer_id, picker_flags_t const flags
 		, span<piece_block const> blocks)
-		: peer_alert(alloc, h, ep, peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 		, picker_flags(flags)
 		, m_array_idx(alloc.copy_buffer({reinterpret_cast<char const*>(blocks.data())
 			, blocks.size() * int(sizeof(piece_block))}))
@@ -2634,31 +2767,12 @@ namespace {
 		return ret;
 	}
 
-	constexpr picker_flags_t picker_log_alert::partial_ratio;
-	constexpr picker_flags_t picker_log_alert::prioritize_partials;
-	constexpr picker_flags_t picker_log_alert::rarest_first_partials;
-	constexpr picker_flags_t picker_log_alert::rarest_first;
-	constexpr picker_flags_t picker_log_alert::reverse_rarest_first;
-	constexpr picker_flags_t picker_log_alert::suggested_pieces;
-	constexpr picker_flags_t picker_log_alert::prio_sequential_pieces;
-	constexpr picker_flags_t picker_log_alert::sequential_pieces;
-	constexpr picker_flags_t picker_log_alert::reverse_pieces;
-	constexpr picker_flags_t picker_log_alert::time_critical;
-	constexpr picker_flags_t picker_log_alert::random_pieces;
-	constexpr picker_flags_t picker_log_alert::prefer_contiguous;
-	constexpr picker_flags_t picker_log_alert::reverse_sequential;
-	constexpr picker_flags_t picker_log_alert::backup1;
-	constexpr picker_flags_t picker_log_alert::backup2;
-	constexpr picker_flags_t picker_log_alert::end_game;
-	constexpr picker_flags_t picker_log_alert::extent_affinity;
-
 	std::string picker_log_alert::message() const
 	{
 #ifdef TORRENT_DISABLE_ALERT_MSG
 		return {};
 #else
-		static char const* const flag_names[] =
-		{
+		static aux::array<char const*, 17> const flag_names{{
 			"partial_ratio ",
 			"prioritize_partials ",
 			"rarest_first_partials ",
@@ -2676,7 +2790,7 @@ namespace {
 			"backup2 ",
 			"end_game ",
 			"extent_affinity ",
-		};
+		}};
 
 		std::string ret = peer_alert::message();
 
@@ -2707,7 +2821,7 @@ namespace {
 		, error_code e, string_view error_str)
 		: error(e)
 		, m_alloc(alloc)
-		, m_msg_idx(alloc.copy_buffer(error_str))
+		, m_msg_idx(alloc.copy_string(error_str))
 	{}
 
 	std::string session_error_alert::message() const
@@ -2719,7 +2833,7 @@ namespace {
 		if (error)
 		{
 			std::snprintf(buf, sizeof(buf), "session error: (%d %s) %s"
-				, error.value(), convert_from_native(error.message()).c_str()
+				, error.value(), error.message().c_str()
 				, m_alloc.get().ptr(m_msg_idx));
 		}
 		else
@@ -2752,21 +2866,29 @@ namespace {
 		aux::allocation_slot const v4_nodes_idx = alloc.allocate(v4_num_nodes * (20 + 6));
 		aux::allocation_slot const v6_nodes_idx = alloc.allocate(v6_num_nodes * (20 + 18));
 
-		char* v4_ptr = alloc.ptr(v4_nodes_idx);
-		char* v6_ptr = alloc.ptr(v6_nodes_idx);
-		for (auto const& n : nodes)
+		if ((v4_nodes_idx.is_valid() || v4_num_nodes == 0) && (v6_nodes_idx.is_valid() || v6_num_nodes == 0))
 		{
-			udp::endpoint const& endp = n.second;
-			if (aux::is_v4(endp))
+			char* v4_ptr = alloc.ptr(v4_nodes_idx);
+			char* v6_ptr = alloc.ptr(v6_nodes_idx);
+			for (auto const& n : nodes)
 			{
-				aux::write_string(n.first.to_string(), v4_ptr);
-				aux::write_endpoint(endp, v4_ptr);
+				udp::endpoint const& endp = n.second;
+				if (aux::is_v4(endp))
+				{
+					aux::write_string(n.first.to_string(), v4_ptr);
+					aux::write_endpoint(endp, v4_ptr);
+				}
+				else
+				{
+					aux::write_string(n.first.to_string(), v6_ptr);
+					aux::write_endpoint(endp, v6_ptr);
+				}
 			}
-			else
-			{
-				aux::write_string(n.first.to_string(), v6_ptr);
-				aux::write_endpoint(endp, v6_ptr);
-			}
+		}
+		else
+		{
+			v4_num_nodes = 0;
+			v6_num_nodes = 0;
 		}
 
 		return nodes_slot{v4_num_nodes, v4_nodes_idx, v6_num_nodes, v6_nodes_idx};
@@ -2876,6 +2998,12 @@ namespace {
 	{
 		m_samples_idx = alloc.allocate(m_num_samples * 20);
 
+		if (!m_samples_idx.is_valid())
+		{
+			m_num_samples = 0;
+			return;
+		}
+
 		char *ptr = alloc.ptr(m_samples_idx);
 		std::memcpy(ptr, samples.data(), samples.size() * 20);
 
@@ -2925,9 +3053,9 @@ namespace {
 	}
 
 	block_uploaded_alert::block_uploaded_alert(aux::stack_allocator& alloc, torrent_handle h
-		, tcp::endpoint const& ep, peer_id const& peer_id, int block_num
+		, peer_endpoint_t const& ep_, peer_id const& peer_id, int block_num
 		, piece_index_t piece_num)
-		: peer_alert(alloc, h, ep, peer_id)
+		: peer_alert(alloc, h, ep_, peer_id)
 		, block_index(block_num)
 		, piece_index(piece_num)
 	{
@@ -2955,56 +3083,128 @@ namespace {
 	{
 		static std::array<char const*, num_alert_types> const names = {{
 #if TORRENT_ABI_VERSION == 1
-		"torrent", "peer", "tracker", "torrent_added",
+			"torrent",
+			"peer",
+			"tracker",
+			"torrent_added",
 #else
-		"", "", "", "",
+			"",
+			"",
+			"",
+			"",
 #endif
-		"torrent_removed", "read_piece", "file_completed",
-		"file_renamed", "file_rename_failed", "performance",
-		"state_changed", "tracker_error", "tracker_warning",
-		"scrape_reply", "scrape_failed", "tracker_reply",
-		"dht_reply", "tracker_announce", "hash_failed",
-		"peer_ban", "peer_unsnubbed", "peer_snubbed",
-		"peer_error", "peer_connect", "peer_disconnected",
-		"invalid_request", "torrent_finished", "piece_finished",
-		"request_dropped", "block_timeout", "block_finished",
-		"block_downloading", "unwanted_block", "storage_moved",
-		"storage_moved_failed", "torrent_deleted",
-		"torrent_delete_failed", "save_resume_data",
-		"save_resume_data_failed", "torrent_paused",
-		"torrent_resumed", "torrent_checked", "url_seed",
-		"file_error", "metadata_failed", "metadata_received",
-		"udp_error", "external_ip", "listen_failed",
-		"listen_succeeded", "portmap_error", "portmap",
-		"portmap_log", "fastresume_rejected", "peer_blocked",
-		"dht_announce", "dht_get_peers", "stats",
-		"cache_flushed", "anonymous_mode", "lsd_peer",
-		"trackerid", "dht_bootstrap", "", "torrent_error",
-		"torrent_need_cert", "incoming_connection",
-		"add_torrent", "state_update",
+			"torrent_removed",
+			"read_piece",
+			"file_completed",
+			"file_renamed",
+			"file_rename_failed",
+			"performance",
+			"state_changed",
+			"tracker_error",
+			"tracker_warning",
+			"scrape_reply",
+			"scrape_failed",
+			"tracker_reply",
+			"dht_reply",
+			"tracker_announce",
+			"hash_failed",
+			"peer_ban",
+			"peer_unsnubbed",
+			"peer_snubbed",
+			"peer_error",
+			"peer_connect",
+			"peer_disconnected",
+			"invalid_request",
+			"torrent_finished",
+			"piece_finished",
+			"request_dropped",
+			"block_timeout",
+			"block_finished",
+			"block_downloading",
+			"unwanted_block",
+			"storage_moved",
+			"storage_moved_failed",
+			"torrent_deleted",
+			"torrent_delete_failed",
+			"save_resume_data",
+			"save_resume_data_failed",
+			"torrent_paused",
+			"torrent_resumed",
+			"torrent_checked",
+			"url_seed",
+			"file_error",
+			"metadata_failed",
+			"metadata_received",
+			"udp_error",
+			"external_ip",
+			"listen_failed",
+			"listen_succeeded",
+			"portmap_error",
+			"portmap",
+			"portmap_log",
+			"fastresume_rejected",
+			"peer_blocked",
+			"dht_announce",
+			"dht_get_peers",
+			"stats",
+			"cache_flushed",
+			"anonymous_mode",
+			"lsd_peer",
+			"trackerid",
+			"dht_bootstrap",
+			"",
+			"torrent_error",
+			"torrent_need_cert",
+			"incoming_connection",
+			"add_torrent",
+			"state_update",
 #if TORRENT_ABI_VERSION == 1
-		"mmap_cache",
+			"mmap_cache",
 #else
-		"",
+			"",
 #endif
-		"session_stats",
+			"session_stats",
 #if TORRENT_ABI_VERSION == 1
-		"torrent_update",
+			"torrent_update",
 #else
-		"",
+			"",
 #endif
-		"", "dht_error", "dht_immutable_item", "dht_mutable_item",
-		"dht_put", "i2p", "dht_outgoing_get_peers", "log",
-		"torrent_log", "peer_log", "lsd_error",
-		"dht_stats", "incoming_request", "dht_log",
-		"dht_pkt", "dht_get_peers_reply", "dht_direct_response",
-		"picker_log", "session_error", "dht_live_nodes",
-		"session_stats_header", "dht_sample_infohashes",
-		"block_uploaded", "alerts_dropped", "socks5",
-		"file_prio", "oversized_file", "torrent_conflict",
-		"peer_info", "file_progress", "piece_info",
-		"piece_availability", "tracker_list"
-		}};
+			"",
+			"dht_error",
+			"dht_immutable_item",
+			"dht_mutable_item",
+			"dht_put",
+			"i2p",
+			"dht_outgoing_get_peers",
+			"log",
+			"torrent_log",
+			"peer_log",
+			"lsd_error",
+			"dht_stats",
+			"incoming_request",
+			"dht_log",
+			"dht_pkt",
+			"dht_get_peers_reply",
+			"dht_direct_response",
+			"picker_log",
+			"session_error",
+			"dht_live_nodes",
+			"session_stats_header",
+			"dht_sample_infohashes",
+			"block_uploaded",
+			"alerts_dropped",
+			"socks5",
+			"file_prio",
+			"oversized_file",
+			"torrent_conflict",
+			"peer_info",
+			"file_progress",
+			"piece_info",
+			"piece_availability",
+			"tracker_list",
+			"file_priorities",
+			"file_status",
+			"ip_ban"}};
 
 		TORRENT_ASSERT(alert_type >= 0);
 		TORRENT_ASSERT(alert_type < num_alert_types);
@@ -3078,7 +3278,7 @@ namespace {
 	torrent_conflict_alert::torrent_conflict_alert(aux::stack_allocator& alloc, torrent_handle h1
 		, torrent_handle h2, std::shared_ptr<torrent_info> ti)
 		: torrent_alert(alloc, h1)
-		, conflicting_torrent(h2)
+		, conflicting_torrent(std::move(h2))
 		, metadata(std::move(ti))
 	{}
 
@@ -3167,109 +3367,47 @@ namespace {
 #endif
 	}
 
-	// this will no longer be necessary in C++17
-	constexpr alert_category_t torrent_removed_alert::static_category;
-	constexpr alert_category_t read_piece_alert::static_category;
-	constexpr alert_category_t file_completed_alert::static_category;
-	constexpr alert_category_t file_renamed_alert::static_category;
-	constexpr alert_category_t file_rename_failed_alert::static_category;
-	constexpr alert_category_t performance_alert::static_category;
-	constexpr alert_category_t state_changed_alert::static_category;
-	constexpr alert_category_t tracker_error_alert::static_category;
-	constexpr alert_category_t tracker_warning_alert::static_category;
-	constexpr alert_category_t scrape_reply_alert::static_category;
-	constexpr alert_category_t scrape_failed_alert::static_category;
-	constexpr alert_category_t tracker_reply_alert::static_category;
-	constexpr alert_category_t dht_reply_alert::static_category;
-	constexpr alert_category_t tracker_announce_alert::static_category;
-	constexpr alert_category_t hash_failed_alert::static_category;
-	constexpr alert_category_t peer_ban_alert::static_category;
-	constexpr alert_category_t peer_unsnubbed_alert::static_category;
-	constexpr alert_category_t peer_snubbed_alert::static_category;
-	constexpr alert_category_t peer_error_alert::static_category;
-	constexpr alert_category_t peer_connect_alert::static_category;
-	constexpr alert_category_t peer_disconnected_alert::static_category;
-	constexpr alert_category_t invalid_request_alert::static_category;
-	constexpr alert_category_t torrent_finished_alert::static_category;
-	constexpr alert_category_t piece_finished_alert::static_category;
-	constexpr alert_category_t request_dropped_alert::static_category;
-	constexpr alert_category_t block_timeout_alert::static_category;
-	constexpr alert_category_t block_finished_alert::static_category;
-	constexpr alert_category_t block_downloading_alert::static_category;
-	constexpr alert_category_t unwanted_block_alert::static_category;
-	constexpr alert_category_t storage_moved_alert::static_category;
-	constexpr alert_category_t storage_moved_failed_alert::static_category;
-	constexpr alert_category_t torrent_deleted_alert::static_category;
-	constexpr alert_category_t torrent_delete_failed_alert::static_category;
-	constexpr alert_category_t save_resume_data_alert::static_category;
-	constexpr alert_category_t save_resume_data_failed_alert::static_category;
-	constexpr alert_category_t torrent_paused_alert::static_category;
-	constexpr alert_category_t torrent_resumed_alert::static_category;
-	constexpr alert_category_t torrent_checked_alert::static_category;
-	constexpr alert_category_t url_seed_alert::static_category;
-	constexpr alert_category_t file_error_alert::static_category;
-	constexpr alert_category_t metadata_failed_alert::static_category;
-	constexpr alert_category_t metadata_received_alert::static_category;
-	constexpr alert_category_t udp_error_alert::static_category;
-	constexpr alert_category_t external_ip_alert::static_category;
-	constexpr alert_category_t listen_failed_alert::static_category;
-	constexpr alert_category_t listen_succeeded_alert::static_category;
-	constexpr alert_category_t portmap_error_alert::static_category;
-	constexpr alert_category_t portmap_alert::static_category;
-	constexpr alert_category_t portmap_log_alert::static_category;
-	constexpr alert_category_t fastresume_rejected_alert::static_category;
-	constexpr alert_category_t peer_blocked_alert::static_category;
-	constexpr alert_category_t dht_announce_alert::static_category;
-	constexpr alert_category_t dht_get_peers_alert::static_category;
-#if TORRENT_ABI_VERSION <= 2
-	constexpr alert_category_t stats_alert::static_category;
+	file_priorities_alert::file_priorities_alert(aux::stack_allocator& alloc
+		, torrent_handle h, aux::vector<download_priority_t, file_index_t> p)
+		: torrent_alert(alloc, std::move(h))
+		, priorities(std::move(p))
+	{}
+
+	std::string file_priorities_alert::message() const
+	{
+#ifdef TORRENT_DISABLE_ALERT_MSG
+		return {};
+#else
+		return torrent_alert::message() + " file_priorities";
 #endif
-	constexpr alert_category_t cache_flushed_alert::static_category;
-	constexpr alert_category_t lsd_peer_alert::static_category;
-	constexpr alert_category_t trackerid_alert::static_category;
-	constexpr alert_category_t dht_bootstrap_alert::static_category;
-	constexpr alert_category_t torrent_error_alert::static_category;
-	constexpr alert_category_t torrent_need_cert_alert::static_category;
-	constexpr alert_category_t incoming_connection_alert::static_category;
-	constexpr alert_category_t add_torrent_alert::static_category;
-	constexpr alert_category_t state_update_alert::static_category;
-	constexpr alert_category_t session_stats_alert::static_category;
-	constexpr alert_category_t dht_error_alert::static_category;
-	constexpr alert_category_t dht_immutable_item_alert::static_category;
-	constexpr alert_category_t dht_mutable_item_alert::static_category;
-	constexpr alert_category_t dht_put_alert::static_category;
-	constexpr alert_category_t i2p_alert::static_category;
-	constexpr alert_category_t dht_outgoing_get_peers_alert::static_category;
-	constexpr alert_category_t log_alert::static_category;
-	constexpr alert_category_t torrent_log_alert::static_category;
-	constexpr alert_category_t peer_log_alert::static_category;
-	constexpr alert_category_t lsd_error_alert::static_category;
-	constexpr alert_category_t dht_stats_alert::static_category;
-	constexpr alert_category_t incoming_request_alert::static_category;
-	constexpr alert_category_t dht_log_alert::static_category;
-	constexpr alert_category_t dht_pkt_alert::static_category;
-	constexpr alert_category_t dht_get_peers_reply_alert::static_category;
-	constexpr alert_category_t dht_direct_response_alert::static_category;
-	constexpr alert_category_t picker_log_alert::static_category;
-	constexpr alert_category_t session_error_alert::static_category;
-	constexpr alert_category_t dht_live_nodes_alert::static_category;
-	constexpr alert_category_t session_stats_header_alert::static_category;
-	constexpr alert_category_t dht_sample_infohashes_alert::static_category;
-	constexpr alert_category_t block_uploaded_alert::static_category;
-	constexpr alert_category_t alerts_dropped_alert::static_category;
-	constexpr alert_category_t socks5_alert::static_category;
-	constexpr alert_category_t file_prio_alert::static_category;
-	constexpr alert_category_t oversized_file_alert::static_category;
-	constexpr alert_category_t torrent_conflict_alert::static_category;
-	constexpr alert_category_t peer_info_alert::static_category;
-	constexpr alert_category_t file_progress_alert::static_category;
-	constexpr alert_category_t piece_info_alert::static_category;
-	constexpr alert_category_t piece_availability_alert::static_category;
-	constexpr alert_category_t tracker_list_alert::static_category;
-#if TORRENT_ABI_VERSION == 1
-	constexpr alert_category_t anonymous_mode_alert::static_category;
-	constexpr alert_category_t mmap_cache_alert::static_category;
-	constexpr alert_category_t torrent_added_alert::static_category;
+	}
+
+	file_status_alert::file_status_alert(aux::stack_allocator& alloc
+		, torrent_handle h, std::vector<open_file_state> s)
+		: torrent_alert(alloc, std::move(h))
+		, state(std::move(s))
+	{}
+
+	std::string file_status_alert::message() const
+	{
+#ifdef TORRENT_DISABLE_ALERT_MSG
+		return {};
+#else
+		return torrent_alert::message() + " file_status";
 #endif
+	}
+
+	ip_ban_alert::ip_ban_alert(aux::stack_allocator&, address const& addr)
+		: banned_address(addr)
+	{}
+
+	std::string ip_ban_alert::message() const
+	{
+#ifdef TORRENT_DISABLE_ALERT_MSG
+		return {};
+#else
+		return "IP banned: " + banned_address.to_string();
+#endif
+	}
 
 } // namespace libtorrent

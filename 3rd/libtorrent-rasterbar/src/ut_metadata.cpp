@@ -21,7 +21,6 @@ see LICENSE file.
 #include <numeric>
 #include <cstdio>
 
-#include "libtorrent/aux_/peer_connection.hpp"
 #include "libtorrent/aux_/bt_peer_connection.hpp"
 #include "libtorrent/peer_connection_handle.hpp"
 #include "libtorrent/bencode.hpp"
@@ -30,10 +29,11 @@ see LICENSE file.
 #include "libtorrent/extensions.hpp"
 #include "libtorrent/extensions/ut_metadata.hpp"
 #include "libtorrent/alert_types.hpp"
-#include "libtorrent/random.hpp"
-#include "libtorrent/io.hpp"
+#include "libtorrent/aux_/random.hpp"
+#include "libtorrent/aux_/io_bytes.hpp"
 #include "libtorrent/performance_counters.hpp" // for counters
 #include "libtorrent/aux_/time.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
 
 #if TORRENT_USE_ASSERTS
 #include "libtorrent/hasher.hpp"
@@ -66,17 +66,12 @@ namespace {
 		request, piece, dont_have
 	};
 
-	int div_round_up(int numerator, int denominator)
-	{
-		return (numerator + denominator - 1) / denominator;
-	}
-
 	struct ut_metadata_peer_plugin;
 
 	struct ut_metadata_plugin final
 		: torrent_plugin
 	{
-		explicit ut_metadata_plugin(torrent& t) : m_torrent(t) {}
+		explicit ut_metadata_plugin(aux::torrent& t) : m_torrent(t) {}
 
 		std::shared_ptr<peer_plugin> new_connection(
 			peer_connection_handle const& pc) override;
@@ -125,14 +120,14 @@ namespace {
 			if (m_torrent.valid_metadata()) return;
 			if (size <= 0 || size > 4 * 1024 * 1024) return;
 			m_metadata.resize(size);
-			m_requested_metadata.resize(div_round_up(size, 16 * 1024));
+			m_requested_metadata.resize(aux::ceil_div(size, 16 * 1024));
 		}
 
 		// explicitly disallow assignment, to silence msvc warning
 		ut_metadata_plugin& operator=(ut_metadata_plugin const&) = delete;
 
 	private:
-		torrent& m_torrent;
+		aux::torrent& m_torrent;
 
 		// this buffer is filled with the info-section of
 		// the metadata file while downloading it from
@@ -162,10 +157,9 @@ namespace {
 	{
 		friend struct ut_metadata_plugin;
 
-		ut_metadata_peer_plugin(torrent& t, bt_peer_connection& pc
+		ut_metadata_peer_plugin(aux::torrent& t, aux::bt_peer_connection& pc
 			, ut_metadata_plugin& tp)
-			: m_message_index(0)
-			, m_request_limit(min_time())
+			: m_request_limit(min_time())
 			, m_torrent(t)
 			, m_pc(pc)
 			, m_tp(tp)
@@ -188,9 +182,11 @@ namespace {
 			bdecode_node const messages = h.dict_find_dict("m");
 			if (!messages) return false;
 
-			int index = int(messages.dict_find_int_value("ut_metadata", -1));
-			if (index == -1) return false;
-			m_message_index = index;
+			// extension message IDs are a single byte on the wire
+			std::int64_t const index = messages.dict_find_int_value("ut_metadata", -1);
+			if (index < 0 || index > 255)
+				return false;
+			m_message_index = int(index);
 
 			int metadata_size = int(h.dict_find_int_value("metadata_size"));
 			if (metadata_size > 0)
@@ -210,7 +206,7 @@ namespace {
 			static char const* names[] = {"request", "data", "dont-have"};
 			char const* n = "";
 			if (type >= msg_t::request && type <= msg_t::dont_have) n = names[static_cast<int>(type)];
-			m_pc.peer_log(peer_log_alert::outgoing_message, "UT_METADATA"
+			m_pc.peer_log(peer_log_alert::outgoing_message, peer_log_alert::ut_metadata
 				, "type: %d (%s) piece: %d", static_cast<int>(type), n, piece);
 #endif
 
@@ -229,7 +225,8 @@ namespace {
 
 			if (type == msg_t::piece)
 			{
-				TORRENT_ASSERT(piece >= 0 && piece < (m_tp.metadata().size() + 16 * 1024 - 1) / (16 * 1024));
+				TORRENT_ASSERT(piece >= 0
+					&& piece < aux::ceil_div(static_cast<int>(m_tp.metadata().size()), 16 * 1024));
 				TORRENT_ASSERT(m_pc.associated_torrent().lock()->valid_metadata());
 				TORRENT_ASSERT(m_torrent.valid_metadata());
 
@@ -251,7 +248,7 @@ namespace {
 			int const total_size = 2 + len + metadata_piece_size;
 			namespace io = aux;
 			io::write_uint32(total_size, header);
-			io::write_uint8(bt_peer_connection::msg_extended, header);
+			io::write_uint8(aux::bt_peer_connection::msg_extended, header);
 			io::write_uint8(m_message_index, header);
 
 			m_pc.send_buffer({msg, len + 6});
@@ -276,7 +273,7 @@ namespace {
 			if (length > 17 * 1024)
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-				m_pc.peer_log(peer_log_alert::incoming_message, "UT_METADATA"
+				m_pc.peer_log(peer_log_alert::incoming_message, peer_log_alert::ut_metadata
 					, "packet too big %d", length);
 #endif
 				m_pc.disconnect(errors::invalid_metadata_message, operation_t::bittorrent, peer_connection_interface::peer_error);
@@ -290,7 +287,7 @@ namespace {
 			if (msg.type() != bdecode_node::dict_t)
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-				m_pc.peer_log(peer_log_alert::incoming_message, "UT_METADATA"
+				m_pc.peer_log(peer_log_alert::incoming_message, peer_log_alert::ut_metadata
 					, "not a dictionary");
 #endif
 				m_pc.disconnect(errors::invalid_metadata_message, operation_t::bittorrent, peer_connection_interface::peer_error);
@@ -302,7 +299,7 @@ namespace {
 			if (!type_ent || !piece_ent)
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-				m_pc.peer_log(peer_log_alert::incoming_message, "UT_METADATA"
+				m_pc.peer_log(peer_log_alert::incoming_message, peer_log_alert::ut_metadata
 					, "missing or invalid keys");
 #endif
 				m_pc.disconnect(errors::invalid_metadata_message, operation_t::bittorrent, peer_connection_interface::peer_error);
@@ -312,7 +309,7 @@ namespace {
 			auto const piece = static_cast<int>(piece_ent.int_value());
 
 #ifndef TORRENT_DISABLE_LOGGING
-			m_pc.peer_log(peer_log_alert::incoming_message, "UT_METADATA"
+			m_pc.peer_log(peer_log_alert::incoming_message, peer_log_alert::ut_metadata
 				, "type: %d piece: %d", static_cast<int>(type), piece);
 #endif
 
@@ -320,13 +317,14 @@ namespace {
 			{
 				case msg_t::request:
 				{
-					if (!m_torrent.valid_metadata()
-						|| piece < 0 || piece >= (m_tp.metadata().size() + 16 * 1024 - 1) / (16 * 1024))
+					if (!m_torrent.valid_metadata() || piece < 0
+						|| piece
+							>= aux::ceil_div(static_cast<int>(m_tp.metadata().size()), 16 * 1024))
 					{
 #ifndef TORRENT_DISABLE_LOGGING
 						if (m_pc.should_log(peer_log_alert::info))
 						{
-							m_pc.peer_log(peer_log_alert::info, "UT_METADATA"
+							m_pc.peer_log(peer_log_alert::info, peer_log_alert::ut_metadata
 								, "have: %d invalid piece %d metadata size: %d"
 								, int(m_torrent.valid_metadata()), piece
 								, m_torrent.valid_metadata()
@@ -353,7 +351,7 @@ namespace {
 					if (i == m_sent_requests.end())
 					{
 #ifndef TORRENT_DISABLE_LOGGING
-						m_pc.peer_log(peer_log_alert::info, "UT_METADATA"
+						m_pc.peer_log(peer_log_alert::info, peer_log_alert::ut_metadata
 							, "UNWANTED / TIMED OUT");
 #endif
 						return true;
@@ -423,7 +421,7 @@ namespace {
 
 		void failed_hash_check(time_point const& now)
 		{
-			m_request_limit = now + seconds(20 + random(50));
+			m_request_limit = now + seconds(20 + aux::random(50));
 		}
 
 		// explicitly disallow assignment, to silence msvc warning
@@ -433,7 +431,7 @@ namespace {
 
 		// this is the message index the remote peer uses
 		// for metadata extension messages.
-		int m_message_index;
+		int m_message_index = 0;
 
 		// this is set to the next time we can request pieces
 		// again. It is updated every time we get a
@@ -445,8 +443,8 @@ namespace {
 		std::vector<int> m_sent_requests;
 		std::vector<int> m_incoming_requests;
 
-		torrent& m_torrent;
-		bt_peer_connection& m_pc;
+		aux::torrent& m_torrent;
+		aux::bt_peer_connection& m_pc;
 		ut_metadata_plugin& m_tp;
 	};
 
@@ -455,7 +453,7 @@ namespace {
 	{
 		if (pc.type() != connection_type::bittorrent) return {};
 
-		bt_peer_connection* c = static_cast<bt_peer_connection*>(pc.native_handle().get());
+		aux::bt_peer_connection* c = static_cast<aux::bt_peer_connection*>(pc.native_handle().get());
 		return std::make_shared<ut_metadata_peer_plugin>(m_torrent, *c, *this);
 	}
 
@@ -504,10 +502,10 @@ namespace {
 		if (m_torrent.valid_metadata())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			source.m_pc.peer_log(peer_log_alert::info, "UT_METADATA"
+			source.m_pc.peer_log(peer_log_alert::info, peer_log_alert::ut_metadata
 				, "already have metadata");
 #endif
-			m_torrent.add_redundant_bytes(static_cast<int>(buf.size()), waste_reason::piece_unknown);
+			m_torrent.add_redundant_bytes(static_cast<int>(buf.size()), aux::waste_reason::piece_unknown);
 			return false;
 		}
 
@@ -517,7 +515,7 @@ namespace {
 			if (total_size <= 0 || total_size > m_torrent.session().settings().get_int(settings_pack::max_metadata_size))
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-				source.m_pc.peer_log(peer_log_alert::info, "UT_METADATA"
+				source.m_pc.peer_log(peer_log_alert::info, peer_log_alert::ut_metadata
 					, "metadata size too big: %d", total_size);
 #endif
 // #error post alert
@@ -525,13 +523,13 @@ namespace {
 			}
 
 			m_metadata.resize(total_size);
-			m_requested_metadata.resize(div_round_up(total_size, 16 * 1024));
+			m_requested_metadata.resize(aux::ceil_div(total_size, 16 * 1024));
 		}
 
 		if (piece < 0 || piece >= m_requested_metadata.end_index())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			source.m_pc.peer_log(peer_log_alert::info, "UT_METADATA"
+			source.m_pc.peer_log(peer_log_alert::info, peer_log_alert::ut_metadata
 				, "piece: %d INVALID", piece);
 #endif
 			return false;
@@ -540,7 +538,7 @@ namespace {
 		if (total_size != m_metadata.end_index())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			source.m_pc.peer_log(peer_log_alert::info, "UT_METADATA"
+			source.m_pc.peer_log(peer_log_alert::info, peer_log_alert::ut_metadata
 				, "total_size: %d INCONSISTENT WITH: %d"
 				, total_size, int(metadata().size()));
 #endif
@@ -607,7 +605,7 @@ namespace libtorrent {
 
 	std::shared_ptr<torrent_plugin> create_ut_metadata_plugin(torrent_handle const& th, client_data_t)
 	{
-		torrent* t = th.native_handle().get();
+		aux::torrent* t = th.native_handle().get();
 		// don't add this extension if the torrent is private
 		if (t->valid_metadata() && t->torrent_file().priv()) return {};
 		return std::make_shared<ut_metadata_plugin>(*t);

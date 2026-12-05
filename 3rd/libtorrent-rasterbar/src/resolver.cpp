@@ -12,12 +12,7 @@ see LICENSE file.
 #include "libtorrent/aux_/debug.hpp"
 #include "libtorrent/aux_/time.hpp"
 
-namespace libtorrent {
-namespace aux {
-
-
-	constexpr resolver_flags resolver_interface::cache_only;
-	constexpr resolver_flags resolver_interface::abort_on_shutdown;
+namespace libtorrent::aux {
 
 	resolver::resolver(io_context& ios)
 		: m_ios(ios)
@@ -135,8 +130,9 @@ namespace {
 		if (k != m_failed_cache.end())
 		{
 			// keep cache entries valid for m_timeout seconds
+			// failures are cached for a shorter time to optimistically retry
 			if ((flags & resolver_interface::cache_only)
-				|| k->second.last_seen + m_timeout >= time_now())
+				|| k->second.last_seen + m_timeout / 8 >= time_now())
 			{
 				error_code error_code = k->second.error;
 				post(m_ios, [h, error_code] { callback(h, error_code, {}); });
@@ -189,5 +185,4 @@ namespace {
 		else
 			m_timeout = seconds(0);
 	}
-}
 }

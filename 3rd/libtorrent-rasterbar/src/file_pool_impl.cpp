@@ -4,41 +4,14 @@ Copyright (c) 2016, 2019-2021, Arvid Norberg
 Copyright (c) 2019, Steven Siloti
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
-#include "libtorrent/config.hpp"
-
-#if TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE
-
-#define TRACE_FILE_VIEW_POOL 0
+#define TRACE_FILE_POOL 0
 
 #include "libtorrent/assert.hpp"
-#include "libtorrent/aux_/file_view_pool.hpp"
+#include "libtorrent/aux_/file_pool_impl.hpp"
 #include "libtorrent/error_code.hpp"
 #include "libtorrent/file_storage.hpp"
 #include "libtorrent/units.hpp"
@@ -51,7 +24,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <limits>
 
-#if TRACE_FILE_VIEW_POOL
+#if TRACE_FILE_POOL
 #include <iostream>
 #include <thread>
 #endif
@@ -59,17 +32,15 @@ POSSIBILITY OF SUCH DAMAGE.
 
 using namespace libtorrent::flags;
 
-namespace libtorrent { namespace aux {
+namespace libtorrent::aux {
 
-	file_view_pool::file_view_pool(int size) : m_size(size) {}
-	file_view_pool::~file_view_pool() = default;
-
-	std::shared_ptr<file_mapping>
-	file_view_pool::open_file(storage_index_t st, std::string const& p
-		, file_index_t const file_index, file_storage const& fs
+	template <typename FileEntry>
+	typename file_pool_impl<FileEntry>::FileHandle
+	file_pool_impl<FileEntry>::open_file(storage_index_t st, std::string const& p
+		, file_index_t const file_index, filenames const& fn
 		, open_mode_t const m
 #if TORRENT_HAVE_MAP_VIEW_OF_FILE
-		, std::shared_ptr<std::mutex> open_unmap_lock
+		, typename FileEntry::mutex_type open_unmap_lock
 #endif
 		)
 	{
@@ -78,13 +49,13 @@ namespace libtorrent { namespace aux {
 		// this member to be destructed after we release the std::mutex. On some
 		// operating systems (such as OSX) closing a file may take a long
 		// time. We don't want to hold the std::mutex for that.
-		std::shared_ptr<file_mapping> defer_destruction1;
-		std::shared_ptr<file_mapping> defer_destruction2;
+		FileHandle defer_destruction1;
+		FileHandle defer_destruction2;
 
 		std::unique_lock<std::mutex> l(m_mutex);
 
 		TORRENT_ASSERT(is_complete(p));
-		auto& key_view = m_files.get<0>();
+		auto& key_view = m_files.template get<0>();
 		file_id const file_key{st, file_index};
 		auto i = key_view.find(file_key);
 
@@ -97,10 +68,11 @@ namespace libtorrent { namespace aux {
 				});
 			if (opening != m_opening_files.end())
 			{
+				m_stalls += 1;
 				wait_open_entry woe;
 				opening->waiters.push_back(woe);
 
-#if TRACE_FILE_VIEW_POOL
+#if TRACE_FILE_POOL
 				std::cout << std::this_thread::get_id() << " waiting for: ("
 					<< file_key.first << ", " << file_key.second << ")\n";
 #endif
@@ -109,7 +81,7 @@ namespace libtorrent { namespace aux {
 				} while (!woe.mapping && !woe.error);
 				if (woe.error)
 				{
-#if TRACE_FILE_VIEW_POOL
+#if TRACE_FILE_POOL
 					std::cout << std::this_thread::get_id() << " open failed: ("
 						<< file_key.first << ", " << file_key.second
 						<< "): " << woe.error.ec << std::endl;
@@ -117,7 +89,7 @@ namespace libtorrent { namespace aux {
 					throw_ex<storage_error>(woe.error);
 				}
 
-#if TRACE_FILE_VIEW_POOL
+#if TRACE_FILE_POOL
 				std::cout << std::this_thread::get_id() << " file opened: ("
 					<< file_key.first << ", " << file_key.second << ")\n";
 #endif
@@ -132,19 +104,30 @@ namespace libtorrent { namespace aux {
 		if (i != key_view.end()
 			&& (!(m & open_mode::write) || (i->mode & open_mode::write)))
 		{
-			key_view.modify(i, [&](file_entry& e)
+			key_view.modify(i, [&](FileEntry& e)
 			{
 				e.last_use = aux::time_now();
 			});
 
-			auto& lru_view = m_files.get<1>();
-			lru_view.relocate(lru_view.end(), m_files.project<1>(i));
+			auto& lru_view = m_files. template get<1>();
+			lru_view.relocate(lru_view.end(), m_files. template project<1>(i));
 
 #if TORRENT_USE_ASSERTS
 			// ensure the LRU index is maintained as we would expect it to be
 			TORRENT_ASSERT(lru_view.back().key == i->key);
 #endif
+			m_hits += 1;
 			return i->mapping;
+		}
+
+		// a read-only handle is about to be replaced by a read-write one. Take
+		// it out of the pool before opening, so that it can be closed first:
+		// some file systems refuse to open a file for writing while it is open
+		// read-only
+		if (i != key_view.end())
+		{
+			defer_destruction2 = std::move(i->mapping);
+			key_view.erase(i);
 		}
 
 		if (int(m_files.size()) >= m_size - 1)
@@ -154,21 +137,23 @@ namespace libtorrent { namespace aux {
 			defer_destruction1 = remove_oldest(l);
 		}
 
+		m_misses += 1;
 		opening_file_entry ofe;
 		ofe.file_key = file_key;
 		ofe.mode = m;
 		m_opening_files.push_back(ofe);
 
-#if TRACE_FILE_VIEW_POOL
+#if TRACE_FILE_POOL
 		std::cout << std::this_thread::get_id() << " opening file: ("
 			<< file_key.first << ", " << file_key.second << ")\n";
 #endif
 
 		l.unlock();
+		defer_destruction2.reset();
 
 		try
 		{
-			file_entry e = open_file_impl(p, file_index, fs, m, file_key
+			FileEntry e = open_file_impl(p, file_index, fn, m, file_key
 #if TORRENT_HAVE_MAP_VIEW_OF_FILE
 				, std::move(open_unmap_lock)
 #endif
@@ -196,19 +181,20 @@ namespace libtorrent { namespace aux {
 
 				if ((m & open_mode::write) && !(i->mode & open_mode::write))
 				{
-					key_view.modify(i, [&](file_entry& fe)
+					m_read_write_race += 1;
+					key_view.modify(i, [&](FileEntry& fe)
 					{
 						defer_destruction2 = std::move(fe.mapping);
 						fe = std::move(e);
 					});
 				}
 
-				auto& lru_view = m_files.get<1>();
-				lru_view.relocate(lru_view.end(), m_files.project<1>(i));
+				auto& lru_view = m_files.template get<1>();
+				lru_view.relocate(lru_view.end(), m_files. template project<1>(i));
 			}
 #if TORRENT_USE_ASSERTS
 			// ensure the LRU index is maintained as we would expect it to be
-			auto& lru_view = m_files.get<1>();
+			auto& lru_view = m_files. template get<1>();
 			TORRENT_ASSERT(lru_view.back().key == e.key);
 #endif
 			notify_file_open(ofe, i->mapping, storage_error());
@@ -243,11 +229,12 @@ namespace libtorrent { namespace aux {
 		}
 	}
 
-	void file_view_pool::notify_file_open(opening_file_entry& ofe
-		, std::shared_ptr<file_mapping> mapping
-		, lt::storage_error const& se = lt::storage_error())
+	template <typename FileEntry>
+	void file_pool_impl<FileEntry>::notify_file_open(opening_file_entry& ofe
+		, typename file_pool_impl<FileEntry>::FileHandle mapping
+		, lt::storage_error const& se)
 	{
-#if TRACE_FILE_VIEW_POOL
+#if TRACE_FILE_POOL
 		if (!ofe.waiters.empty())
 		{
 			std::cout << std::this_thread::get_id() << " notify_file_open: ("
@@ -264,21 +251,23 @@ namespace libtorrent { namespace aux {
 		}
 	}
 
-	file_view_pool::file_entry file_view_pool::open_file_impl(std::string const& p
-		, file_index_t const file_index, file_storage const& fs
+	template <typename FileEntry>
+	FileEntry file_pool_impl<FileEntry>::open_file_impl(std::string const& p
+		, file_index_t const file_index, filenames const& fn
 		, open_mode_t const m, file_id const file_key
 #if TORRENT_HAVE_MAP_VIEW_OF_FILE
-		, std::shared_ptr<std::mutex> open_unmap_lock
+		, typename FileEntry::mutex_type open_unmap_lock
 #endif
 		)
 	{
-		std::string const file_path = fs.file_path(file_index, p);
+		std::string const file_path = fn.file_path(file_index, p);
 #if TORRENT_HAVE_MAP_VIEW_OF_FILE
-		std::unique_lock<std::mutex> lou(*open_unmap_lock);
+		typename FileEntry::lock_type lou(*open_unmap_lock);
+		TORRENT_UNUSED(lou);
 #endif
 		try
 		{
-			return file_entry(file_key, file_path, m, fs.file_size(file_index)
+			return FileEntry(file_key, file_path, m, fn.file_size(file_index)
 #if TORRENT_HAVE_MAP_VIEW_OF_FILE
 				, open_unmap_lock
 #endif
@@ -306,7 +295,7 @@ namespace libtorrent { namespace aux {
 			// this means the directory the file is in doesn't exist.
 			// so create it
 			se.ec.clear();
-			create_directories(parent_path(fs.file_path(file_index, p)), se.ec);
+			create_directories(parent_path(fn.file_path(file_index, p)), se.ec);
 
 			if (se.ec)
 			{
@@ -315,7 +304,7 @@ namespace libtorrent { namespace aux {
 				throw_ex<storage_error>(se);
 			}
 
-			return file_entry(file_key, file_path, m, fs.file_size(file_index)
+			return FileEntry(file_key, file_path, m, fn.file_size(file_index)
 #if TORRENT_HAVE_MAP_VIEW_OF_FILE
 				, open_unmap_lock
 #endif
@@ -325,21 +314,21 @@ namespace libtorrent { namespace aux {
 
 	file_open_mode_t to_file_open_mode(open_mode_t const mode, bool const has_mapping)
 	{
-		return ((mode & open_mode::write)
-				? file_open_mode::read_write : file_open_mode::read_only)
-			| ((mode & open_mode::no_atime)
-				? file_open_mode::no_atime : file_open_mode::read_only)
-			| (has_mapping ? file_open_mode::mmapped : file_open_mode_t{})
-			;
+		return ((mode & open_mode::write) ? file_open_mode::read_write : file_open_mode::read_only)
+			| ((mode & open_mode::no_atime) ? file_open_mode::no_atime : file_open_mode::read_only)
+			| ((mode & open_mode::sequential_access) ? file_open_mode_t{}
+													 : file_open_mode::random_access)
+			| (has_mapping ? file_open_mode::mmapped : file_open_mode_t{});
 	}
 
-	std::vector<open_file_state> file_view_pool::get_status(storage_index_t const st) const
+	template <typename FileEntry>
+	std::vector<open_file_state> file_pool_impl<FileEntry>::get_status(storage_index_t const st) const
 	{
 		std::vector<open_file_state> ret;
 		{
 			std::unique_lock<std::mutex> l(m_mutex);
 
-			auto& key_view = m_files.get<0>();
+			auto const& key_view = m_files. template get<0>();
 			auto const start = key_view.lower_bound(file_id{st, file_index_t(0)});
 			auto const end = key_view.upper_bound(file_id{st, std::numeric_limits<file_index_t>::max()});
 
@@ -353,17 +342,19 @@ namespace libtorrent { namespace aux {
 		return ret;
 	}
 
-	std::shared_ptr<file_mapping> file_view_pool::remove_oldest(std::unique_lock<std::mutex>&)
+	template <typename FileEntry>
+	typename file_pool_impl<FileEntry>::FileHandle
+	file_pool_impl<FileEntry>::remove_oldest(std::unique_lock<std::mutex>&)
 	{
-		auto& lru_view = m_files.get<1>();
+		auto& lru_view = m_files. template get<1>();
 		if (lru_view.size() == 0) return {};
 
-#if TRACE_FILE_VIEW_POOL
+#if TRACE_FILE_POOL
 		std::cout << std::this_thread::get_id() << " removing: ("
 			<< lru_view.front().key.first << ", " << lru_view.front().key.second << ")\n";
 #endif
 
-		auto mapping = std::move(lru_view.front().mapping);
+		FileHandle mapping = std::move(lru_view.front().mapping);
 		lru_view.pop_front();
 
 		// closing a file may be long running operation (mac os x)
@@ -371,11 +362,12 @@ namespace libtorrent { namespace aux {
 		return mapping;
 	}
 
-	void file_view_pool::release(storage_index_t const st, file_index_t file_index)
+	template <typename FileEntry>
+	void file_pool_impl<FileEntry>::release(storage_index_t const st, file_index_t file_index)
 	{
 		std::unique_lock<std::mutex> l(m_mutex);
 
-		auto& key_view = m_files.get<0>();
+		auto& key_view = m_files. template get<0>();
 		auto const i = key_view.find(file_id{st, file_index});
 		if (i == key_view.end()) return;
 
@@ -389,7 +381,8 @@ namespace libtorrent { namespace aux {
 
 	// closes files belonging to the specified
 	// storage, or all if none is specified.
-	void file_view_pool::release()
+	template <typename FileEntry>
+	void file_pool_impl<FileEntry>::release()
 	{
 		std::unique_lock<std::mutex> l(m_mutex);
 		std::unique_lock<std::mutex> l2(m_destruction_mutex);
@@ -401,13 +394,14 @@ namespace libtorrent { namespace aux {
 		m_deferred_destruction.clear();
 	}
 
-	void file_view_pool::release(storage_index_t const st)
+	template <typename FileEntry>
+	void file_pool_impl<FileEntry>::release(storage_index_t const st)
 	{
-		std::vector<std::shared_ptr<file_mapping>> defer_destruction;
+		std::vector<FileHandle> defer_destruction;
 
 		std::unique_lock<std::mutex> l(m_mutex);
 
-		auto& key_view = m_files.get<0>();
+		auto& key_view = m_files. template get<0>();
 		auto const begin = key_view.lower_bound(file_id{st, file_index_t(0)});
 		auto const end = key_view.upper_bound(file_id{st, std::numeric_limits<file_index_t>::max()});
 
@@ -419,10 +413,11 @@ namespace libtorrent { namespace aux {
 		// the files are closed here while the lock is not held
 	}
 
-	void file_view_pool::resize(int const size)
+	template <typename FileEntry>
+	void file_pool_impl<FileEntry>::resize(int const size)
 	{
 		// these are destructed _after_ the mutex is released
-		std::vector<std::shared_ptr<file_mapping>> defer_destruction;
+		std::vector<FileHandle> defer_destruction;
 
 		std::unique_lock<std::mutex> l(m_mutex);
 
@@ -437,47 +432,36 @@ namespace libtorrent { namespace aux {
 			defer_destruction.emplace_back(remove_oldest(l));
 	}
 
-	void file_view_pool::close_oldest()
+	template <typename FileEntry>
+	void file_pool_impl<FileEntry>::close_oldest()
 	{
 		// closing a file may be long running operation (mac os x)
 		// destruct it after the mutex is released
-		std::shared_ptr<file_mapping> deferred_destruction;
+		FileHandle deferred_destruction;
 
 		std::unique_lock<std::mutex> l(m_mutex);
 		deferred_destruction = remove_oldest(l);
 	}
+}
 
-#if TORRENT_HAVE_MAP_VIEW_OF_FILE
-	void file_view_pool::flush_next_file()
-	{
-		std::shared_ptr<file_mapping> mapping;
-		{
-			std::unique_lock<std::mutex> l(m_mutex);
-			auto& flush_view = m_files.get<2>();
-			if (flush_view.size() == 0) return;
 
-			auto it = std::prev(flush_view.end());
-			if (it->dirty_bytes == 0) return;
-			mapping = it->mapping;
-			flush_view.modify(it, [](file_entry& e) { e.dirty_bytes = 0; });
-		}
+#if TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE
+#include "libtorrent/aux_/file_view_pool.hpp" // for file_view_entry
+#endif
+#include "libtorrent/aux_/file_pool.hpp" // for file_pool_entry
 
-		// we invoke flush after we release the mutex
-		mapping->flush();
-	}
+namespace libtorrent::aux {
 
-	void file_view_pool::record_file_write(storage_index_t const st
-		, file_index_t const file_index, uint64_t const bytes)
-	{
-		std::unique_lock<std::mutex> l(m_mutex);
-		auto& key_view = m_files.get<0>();
-		auto i = key_view.find(file_id{st, file_index});
-		if (i == key_view.end()) return;
-		key_view.modify(i, [bytes](file_entry& e) { e.dirty_bytes += bytes; });
-	}
+#if defined _MSC_VER || defined __clang__
+#if TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE
+	template struct TORRENT_EXTRA_EXPORT file_pool_impl<file_view_entry>;
+#endif
+	template struct TORRENT_EXTRA_EXPORT file_pool_impl<file_pool_entry>;
+#else
+#if TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE
+	template struct file_pool_impl<file_view_entry>;
+#endif
+	template struct file_pool_impl<file_pool_entry>;
 #endif
 }
-}
-
-#endif // HAVE_MMAP || HAVE_MAP_VIEW_OF_FILE
 

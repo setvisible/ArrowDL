@@ -18,6 +18,7 @@ see LICENSE file.
 #include "libtorrent/aux_/session_settings.hpp"
 #include "libtorrent/aux_/path.hpp"
 #include "libtorrent/aux_/numeric_cast.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
 #include "libtorrent/aux_/posix_storage.hpp"
 #include "libtorrent/aux_/stat_cache.hpp"
 #include "libtorrent/file_storage.hpp"
@@ -25,6 +26,7 @@ see LICENSE file.
 #include "libtorrent/add_torrent_params.hpp"
 #include "libtorrent/aux_/storage_free_list.hpp"
 
+#include <type_traits>
 #include <vector>
 
 namespace libtorrent {
@@ -33,6 +35,41 @@ namespace {
 
 	using aux::posix_storage;
 
+	// move_storage() calls complete() on the destination path, which reads
+	// the process' current working directory and can throw
+	// boost::system::system_error if that fails. Unlike the other disk
+	// backends, posix_disk_io runs this call inline on the network thread,
+	// so an uncaught exception here would terminate the process rather than
+	// just fail the job. translate_error() tags the storage_error with
+	// operation_t::exception so callers can tell an exception apart from an
+	// ordinary, non-fatal error returned by f() itself.
+	template <typename Fun>
+	auto translate_error(storage_error& ec, Fun f) -> decltype(f())
+	{
+		using ret_type = decltype(f());
+		try
+		{
+			return f();
+		}
+		catch (boost::system::system_error const& err)
+		{
+			ec.ec = err.code();
+			ec.operation = operation_t::exception;
+		}
+		catch (std::bad_alloc const&)
+		{
+			ec.ec = errors::no_memory;
+			ec.operation = operation_t::exception;
+		}
+		catch (std::exception const&)
+		{
+			ec.ec = boost::asio::error::fault;
+			ec.operation = operation_t::exception;
+		}
+		if constexpr (!std::is_void_v<ret_type>)
+			return ret_type{};
+	}
+
 } // anonymous namespace
 
 	struct TORRENT_EXTRA_EXPORT posix_disk_io final
@@ -40,17 +77,13 @@ namespace {
 	{
 		posix_disk_io(io_context& ios, settings_interface const& sett, counters& cnt)
 			: m_settings(sett)
-			, m_buffer_pool(ios)
 			, m_stats_counters(cnt)
 			, m_ios(ios)
 		{
 			settings_updated();
 		}
 
-		void settings_updated() override
-		{
-			m_buffer_pool.set_settings(m_settings);
-		}
+		void settings_updated() override {}
 
 		storage_holder new_torrent(storage_params const& params
 			, std::shared_ptr<void> const&) override
@@ -58,10 +91,11 @@ namespace {
 			// make sure we can remove this torrent without causing a memory
 			// allocation, by causing the allocation now instead
 			storage_index_t const idx = m_free_slots.new_index(m_torrents.end_index());
-			auto storage = std::make_unique<posix_storage>(params);
+			auto storage = std::make_unique<posix_storage>(
+				params, m_settings.get_bool(settings_pack::disable_hash_checks));
 			if (idx == m_torrents.end_index()) m_torrents.emplace_back(std::move(storage));
 			else m_torrents[idx] = std::move(storage);
-			return storage_holder(idx, *this);
+			return {idx, *this};
 		}
 
 		void remove_torrent(storage_index_t const idx) override
@@ -76,17 +110,20 @@ namespace {
 			, std::function<void(disk_buffer_holder block, storage_error const& se)> handler
 			, disk_job_flags_t) override
 		{
-			disk_buffer_holder buffer = disk_buffer_holder(m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer"), default_block_size);
+			disk_buffer_holder buffer =
+				disk_buffer_holder(m_buffer_pool, m_buffer_pool.allocate_buffer("send buffer"));
 			storage_error error;
 			if (!buffer)
 			{
 				error.ec = errors::no_memory;
 				error.operation = operation_t::alloc_cache_piece;
-				post(m_ios, [this, error, h = std::move(handler)]{ h(disk_buffer_holder(m_buffer_pool, nullptr, 0), error); });
+				post(m_ios, [this, error, h = std::move(handler)] {
+					h(disk_buffer_holder(m_buffer_pool, nullptr), error);
+				});
 				return;
 			}
 
-			time_point const start_time = clock_type::now();
+			auto const start_time = aux::steady_clock::now();
 
 			span<char> const buf = {buffer.data(), r.length};
 
@@ -94,7 +131,8 @@ namespace {
 
 			if (!error.ec)
 			{
-				std::int64_t const read_time = total_microseconds(clock_type::now() - start_time);
+				std::int64_t const read_time =
+					total_microseconds(aux::steady_clock::now() - start_time);
 
 				m_stats_counters.inc_stats_counter(counters::num_blocks_read);
 				m_stats_counters.inc_stats_counter(counters::num_read_ops);
@@ -113,14 +151,15 @@ namespace {
 		{
 			span<char> const b = { const_cast<char*>(buf), r.length };
 
-			time_point const start_time = clock_type::now();
+			auto const start_time = aux::steady_clock::now();
 
 			storage_error error;
 			m_torrents[storage]->write(m_settings, b, r.piece, r.start, error);
 
 			if (!error.ec)
 			{
-				std::int64_t const write_time = total_microseconds(clock_type::now() - start_time);
+				std::int64_t const write_time =
+					total_microseconds(aux::steady_clock::now() - start_time);
 
 				m_stats_counters.inc_stats_counter(counters::num_blocks_written);
 				m_stats_counters.inc_stats_counter(counters::num_write_ops);
@@ -136,12 +175,22 @@ namespace {
 			, span<sha256_hash> block_hashes, disk_job_flags_t flags
 			, std::function<void(piece_index_t, sha1_hash const&, storage_error const&)> handler) override
 		{
-			time_point const start_time = clock_type::now();
+			// writes go straight to the file, so there is nothing to flush
+			// before completing the job
+			if (m_torrents[storage]->disable_hash_checks())
+			{
+				post(
+					m_ios, [=, h = std::move(handler)] { h(piece, sha1_hash{}, storage_error{}); });
+				return;
+			}
+
+			auto const start_time = aux::steady_clock::now();
 
 			bool const v1 = bool(flags & disk_interface::v1_hash);
 			bool const v2 = !block_hashes.empty();
 
-			disk_buffer_holder buffer = disk_buffer_holder(m_buffer_pool, m_buffer_pool.allocate_buffer("hash buffer"), default_block_size);
+			disk_buffer_holder buffer =
+				disk_buffer_holder(m_buffer_pool, m_buffer_pool.allocate_buffer("hash buffer"));
 			storage_error error;
 			if (!buffer)
 			{
@@ -151,12 +200,13 @@ namespace {
 				return;
 			}
 			hasher ph;
+			hasher256 h2;
 
 			posix_storage* st = m_torrents[storage].get();
 
 			int const piece_size = v1 ? st->files().piece_size(piece) : 0;
 			int const piece_size2 = v2 ? st->files().piece_size2(piece) : 0;
-			int const blocks_in_piece = v1 ? (piece_size + default_block_size - 1) / default_block_size : 0;
+			int const blocks_in_piece = v1 ? aux::ceil_div(piece_size, default_block_size) : 0;
 			int const blocks_in_piece2 = v2 ? st->files().blocks_in_piece2(piece) : 0;
 
 			TORRENT_ASSERT(!v2 || int(block_hashes.size()) >= blocks_in_piece2);
@@ -177,14 +227,18 @@ namespace {
 				if (v1)
 					ph.update(b.first(std::min(ret, len)));
 				if (v2_block)
-					block_hashes[i] = hasher256(b.first(std::min(ret, len2))).final();
+				{
+					h2.reset();
+					block_hashes[i] = h2.update(b.first(std::min(ret, len2))).final();
+				}
 			}
 
 			sha1_hash const hash = v1 ? ph.final() : sha1_hash();
 
 			if (!error.ec)
 			{
-				std::int64_t const read_time = total_microseconds(clock_type::now() - start_time);
+				std::int64_t const read_time =
+					total_microseconds(aux::steady_clock::now() - start_time);
 
 				m_stats_counters.inc_stats_counter(counters::num_read_back, blocks_to_read);
 				m_stats_counters.inc_stats_counter(counters::num_blocks_read, blocks_to_read);
@@ -199,9 +253,10 @@ namespace {
 		void async_hash2(storage_index_t storage, piece_index_t const piece, int offset, disk_job_flags_t
 			, std::function<void(piece_index_t, sha256_hash const&, storage_error const&)> handler) override
 		{
-			time_point const start_time = clock_type::now();
+			auto const start_time = aux::steady_clock::now();
 
-			disk_buffer_holder buffer = disk_buffer_holder(m_buffer_pool, m_buffer_pool.allocate_buffer("hash buffer"), 0x4000);
+			disk_buffer_holder buffer =
+				disk_buffer_holder(m_buffer_pool, m_buffer_pool.allocate_buffer("hash buffer"));
 			storage_error error;
 			if (!buffer)
 			{
@@ -227,7 +282,8 @@ namespace {
 
 			if (!error.ec)
 			{
-				std::int64_t const read_time = total_microseconds(clock_type::now() - start_time);
+				std::int64_t const read_time =
+					total_microseconds(aux::steady_clock::now() - start_time);
 
 				m_stats_counters.inc_stats_counter(counters::num_read_back);
 				m_stats_counters.inc_stats_counter(counters::num_blocks_read);
@@ -246,9 +302,10 @@ namespace {
 		{
 			posix_storage* st = m_torrents[storage].get();
 			storage_error ec;
-			status_t ret;
-			std::tie(ret, p) = st->move_storage(p, flags, ec);
-			post(m_ios, [=, h = std::move(handler)]{ h(ret, p, ec); });
+			auto result = translate_error(ec, [&] { return st->move_storage(p, flags, ec); });
+			if (ec.operation == operation_t::exception)
+				result.first |= disk_status::fatal_disk_error;
+			post(m_ios, [=, h = std::move(handler)] { h(result.first, result.second, ec); });
 		}
 
 		void async_release_files(storage_index_t storage, std::function<void()> handler) override
@@ -279,33 +336,33 @@ namespace {
 			add_torrent_params const* rd = resume_data ? resume_data : &tmp;
 
 			storage_error error;
-			status_t const ret = [&]
+			auto const ret_flag = st->initialize(m_settings, error);
+			status_t ret = ret_flag;
+			if (error)
 			{
-				auto const ret_flag = st->initialize(m_settings, error);
-				if (error) return status_t::fatal_disk_error | ret_flag;
-
+				ret |= disk_status::fatal_disk_error;
+			}
+			else
+			{
 				bool const verify_success = st->verify_resume_data(*rd
 					, std::move(links), error);
 
-				if (m_settings.get_bool(settings_pack::no_recheck_incomplete_resume))
-					return status_t::no_error | ret_flag;
-
-				if (!aux::contains_resume_data(*rd))
+				if (!m_settings.get_bool(settings_pack::no_recheck_incomplete_resume))
 				{
-					// if we don't have any resume data, we still may need to trigger a
-					// full re-check, if there are *any* files.
-					storage_error ignore;
-					return ((st->has_any_file(ignore))
-						? status_t::need_full_check
-						: status_t::no_error)
-						| ret_flag;
+					if (!aux::contains_resume_data(*rd))
+					{
+						// if we don't have any resume data, we still may need to trigger a
+						// full re-check, if there are *any* files.
+						storage_error ignore;
+						if (st->has_any_file(ignore))
+							ret |= disk_status::need_full_check;
+					}
+					else if (!verify_success)
+					{
+						ret |= disk_status::need_full_check;
+					}
 				}
-
-				return (verify_success
-					? status_t::no_error
-					: status_t::need_full_check)
-					| ret_flag;
-			}();
+			}
 
 			post(m_ios, [error, ret, h = std::move(handler)]{ h(ret, error); });
 		}
@@ -377,4 +434,3 @@ namespace {
 		return std::make_unique<posix_disk_io>(ios, sett, cnt);
 	}
 }
-

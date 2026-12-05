@@ -22,8 +22,7 @@ see LICENSE file.
 #include <mutex>
 #include <functional>
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
 
 	struct TORRENT_EXTRA_EXPORT session_settings_single_thread
 	{
@@ -77,7 +76,7 @@ namespace aux {
 		void set_str(int name, std::string value) override
 		{
 			std::unique_lock<std::mutex> l(m_mutex);
-			return m_store.set_str(name, std::move(value));
+			m_store.set_str(name, std::move(value));
 		}
 		void set_int(int name, int value) override
 		{
@@ -158,7 +157,6 @@ namespace aux {
 		mutable std::mutex m_mutex;
 	};
 
-}
 }
 
 namespace libtorrent {

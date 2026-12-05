@@ -27,13 +27,13 @@ see LICENSE file.
 #include <libtorrent/aux_/time.hpp>
 #include <libtorrent/config.hpp>
 #include <libtorrent/aux_/bloom_filter.hpp>
-#include <libtorrent/random.hpp>
+#include <libtorrent/aux_/random.hpp>
 #include <libtorrent/aux_/vector.hpp>
 #include <libtorrent/aux_/numeric_cast.hpp>
 #include <libtorrent/aux_/ip_helpers.hpp> // for is_v4
 #include <libtorrent/bdecode.hpp>
 
-namespace libtorrent { namespace dht {
+namespace libtorrent::dht {
 namespace {
 
 	// this is the entry for every peer
@@ -43,7 +43,7 @@ namespace {
 	{
 		time_point added;
 		tcp::endpoint addr;
-		bool seed = 0;
+		bool seed = false;
 	};
 
 	// internal
@@ -65,6 +65,30 @@ namespace {
 	// TODO: 2 make this configurable in dht_settings
 	constexpr time_duration announce_interval = minutes(30);
 
+	// the write token only proves the announcer can receive at its address,
+	// and one host can receive on every address of its prefix. This bounds
+	// how many entries per info-hash one /56 can claim
+	constexpr int max_peers_per_prefix = 16;
+
+	using peer_iterator = std::vector<peer_entry>::iterator;
+
+	// peers is sorted by address, so the entries sharing the /56 of prefix
+	// form a contiguous run around pos
+	std::pair<peer_iterator, peer_iterator> prefix_run(std::vector<peer_entry>& peers,
+		peer_iterator const pos,
+		address_v6::bytes_type const& prefix)
+	{
+		auto first = pos;
+		while (first != peers.begin()
+			&& aux::same_v6_prefix(prefix, std::prev(first)->addr.address().to_v6().to_bytes()))
+			--first;
+		auto last = pos;
+		while (last != peers.end()
+			&& aux::same_v6_prefix(prefix, last->addr.address().to_v6().to_bytes()))
+			++last;
+		return {first, last};
+	}
+
 	struct dht_immutable_item
 	{
 		// the actual value
@@ -72,7 +96,7 @@ namespace {
 		// this counts the number of IPs we have seen
 		// announcing this item, this is used to determine
 		// popularity if we reach the limit of items to store
-		bloom_filter<128> ips;
+		aux::bloom_filter<128> ips;
 		// the last time we heard about this item
 		// the correct interpretation of this field
 		// requires a time reference
@@ -86,7 +110,7 @@ namespace {
 	struct dht_mutable_item : dht_immutable_item
 	{
 		signature sig{};
-		sequence_number seq{};
+		sequence_number seq;
 		public_key key{};
 		std::string salt;
 	};
@@ -107,7 +131,7 @@ namespace {
 		f.last_seen = aux::time_now();
 
 		// maybe increase num_announcers if we haven't seen this IP before
-		sha1_hash const iphash = hash_address(addr);
+		sha1_hash const iphash = aux::hash_address(addr);
 		if (!f.ips.find(iphash))
 		{
 			f.ips.set(iphash);
@@ -121,6 +145,9 @@ namespace {
 	{
 		explicit immutable_item_comparator(std::vector<node_id> const& node_ids) : m_node_ids(node_ids) {}
 		immutable_item_comparator(immutable_item_comparator const&) = default;
+
+		// explicitly disallow assignment, to silence msvc warning
+		immutable_item_comparator& operator=(immutable_item_comparator const&) = delete;
 
 		template <typename Item>
 		bool operator()(std::pair<node_id const, Item> const& lhs
@@ -139,9 +166,6 @@ namespace {
 		}
 
 	private:
-
-		// explicitly disallow assignment, to silence msvc warning
-		immutable_item_comparator& operator=(immutable_item_comparator const&) = delete;
 
 		std::vector<node_id> const& m_node_ids;
 	};
@@ -212,12 +236,12 @@ namespace {
 
 			if (scrape)
 			{
-				bloom_filter<256> downloaders;
-				bloom_filter<256> seeds;
+				aux::bloom_filter<256> downloaders;
+				aux::bloom_filter<256> seeds;
 
 				for (auto const& p : peersv)
 				{
-					sha1_hash const iphash = hash_address(p.addr.address());
+					sha1_hash const iphash = aux::hash_address(p.addr.address());
 					if (p.seed) seeds.set(iphash);
 					else downloaders.set(iphash);
 				}
@@ -252,7 +276,7 @@ namespace {
 
 					// pick this peer with probability
 					// <peers left to pick> / <peers left in the set>
-					if (random(std::uint32_t(candidates--)) > std::uint32_t(to_pick))
+					if (aux::random(std::uint32_t(--candidates)) >= std::uint32_t(to_pick))
 						continue;
 
 					pe.emplace_back();
@@ -307,7 +331,7 @@ namespace {
 			// for this torrent. Store it.
 			if (!name.empty() && v->name.empty())
 			{
-				v->name = name.substr(0, 100).to_string();
+				v->name = name.substr(0, 100);
 			}
 
 			auto& peersv = aux::is_v4(endp) ? v->peers4 : v->peers6;
@@ -320,17 +344,37 @@ namespace {
 			if (i != peersv.end() && i->addr == endp)
 			{
 				*i = peer;
+				return;
 			}
-			else if (int(peersv.size()) >= m_settings.get_int(settings_pack::dht_max_peers))
+
+			if (aux::is_v6(endp))
+			{
+				auto const run = prefix_run(peersv, i, endp.address().to_v6().to_bytes());
+				if (run.second - run.first >= max_peers_per_prefix)
+				{
+					// replace rather than drop, so a peer in a contested prefix
+					// can still get in. The list doesn't grow, so dht_max_peers
+					// doesn't apply
+					auto const oldest = std::min_element(
+						run.first, run.second, [](peer_entry const& lhs, peer_entry const& rhs) {
+							return lhs.added < rhs.added;
+						});
+					// the new entry belongs within the run, so sorting it
+					// restores the order without shifting the rest
+					*oldest = peer;
+					std::sort(run.first, run.second);
+					return;
+				}
+			}
+
+			if (int(peersv.size()) >= m_settings.get_int(settings_pack::dht_max_peers))
 			{
 				// we're at capacity, drop the announce
 				return;
 			}
-			else
-			{
-				peersv.insert(i, peer);
-				m_counters.peers += 1;
-			}
+
+			peersv.insert(i, peer);
+			m_counters.peers += 1;
 		}
 
 		bool get_immutable_item(sha1_hash const& target
@@ -353,7 +397,9 @@ namespace {
 			if (i == m_immutable_table.end())
 			{
 				// make sure we don't add too many items
-				if (int(m_immutable_table.size()) >= m_settings.get_int(settings_pack::dht_max_dht_items))
+				if (!m_immutable_table.empty()
+					&& int(m_immutable_table.size())
+						>= m_settings.get_int(settings_pack::dht_max_dht_items))
 				{
 					auto const j = pick_least_important_item(m_node_ids
 						, m_immutable_table);
@@ -418,7 +464,9 @@ namespace {
 			{
 				// this is the case where we don't have an item in this slot
 				// make sure we don't add too many items
-				if (int(m_mutable_table.size()) >= m_settings.get_int(settings_pack::dht_max_dht_items))
+				if (!m_mutable_table.empty()
+					&& int(m_mutable_table.size())
+						>= m_settings.get_int(settings_pack::dht_max_dht_items))
 				{
 					auto const j = pick_least_important_item(m_node_ids
 						, m_mutable_table);
@@ -456,7 +504,7 @@ namespace {
 
 		int get_infohashes_sample(entry& item) override
 		{
-			item["interval"] = aux::clamp(m_settings.get_int(settings_pack::dht_sample_infohashes_interval)
+			item["interval"] = std::clamp(m_settings.get_int(settings_pack::dht_sample_infohashes_interval)
 				, 0, sample_infohashes_interval_max);
 			item["num"] = int(m_map.size());
 
@@ -554,10 +602,10 @@ namespace {
 		void refresh_infohashes_sample()
 		{
 			time_point const now = aux::time_now();
-			int const interval = aux::clamp(m_settings.get_int(settings_pack::dht_sample_infohashes_interval)
+			int const interval = std::clamp(m_settings.get_int(settings_pack::dht_sample_infohashes_interval)
 				, 0, sample_infohashes_interval_max);
 
-			int const max_count = aux::clamp(m_settings.get_int(settings_pack::dht_max_infohashes_sample_count)
+			int const max_count = std::clamp(m_settings.get_int(settings_pack::dht_max_infohashes_sample_count)
 				, 0, infohashes_sample_count_max);
 			int const count = std::min(max_count, int(m_map.size()));
 
@@ -582,7 +630,7 @@ namespace {
 
 				// pick this key with probability
 				// <keys left to pick> / <keys left in the set>
-				if (random(std::uint32_t(candidates--)) > std::uint32_t(to_pick))
+				if (aux::random(std::uint32_t(--candidates)) >= std::uint32_t(to_pick))
 					continue;
 
 				samples.push_back(t.first);
@@ -609,4 +657,4 @@ std::unique_ptr<dht_storage_interface> dht_default_storage_constructor(
 	return std::make_unique<dht_default_storage>(settings);
 }
 
-} } // namespace libtorrent::dht
+} // namespace libtorrent::dht

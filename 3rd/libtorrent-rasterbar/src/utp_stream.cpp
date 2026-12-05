@@ -19,11 +19,10 @@ see LICENSE file.
 #include "libtorrent/aux_/utp_socket_manager.hpp"
 #include "libtorrent/aux_/alloca.hpp"
 #include "libtorrent/error.hpp"
-#include "libtorrent/random.hpp"
+#include "libtorrent/aux_/random.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
 #include "libtorrent/performance_counters.hpp"
 #include "libtorrent/io_context.hpp"
-#include "libtorrent/aux_/storage_utils.hpp" // for iovec_t
 #include <cstdint>
 #include <limits>
 
@@ -34,11 +33,10 @@ see LICENSE file.
 #if TORRENT_UTP_LOG
 #include <cstdarg>
 #include <cinttypes> // for PRId64 et.al.
-#include "libtorrent/socket_io.hpp"
+#include "libtorrent/aux_/socket_io.hpp"
 #endif
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
 
 #if TORRENT_UTP_LOG
 
@@ -181,6 +179,30 @@ packet_ptr utp_socket_impl::acquire_packet(int const allocate)
 void utp_socket_impl::release_packet(packet_ptr p)
 {
 	m_sm.release_packet(std::move(p));
+}
+
+void utp_socket_impl::insert_packet(packet_ptr p)
+{
+	// If we're stalled we'll need to resend
+	if (m_stalled)
+	{
+		p->need_resend = true;
+		m_needs_resend.push_back(p.get());
+	}
+
+	packet_ptr old = m_outbuf.insert(m_seq_nr, std::move(p));
+	if (old)
+	{
+		TORRENT_ASSERT(reinterpret_cast<utp_header*>(old->buf)->seq_nr == m_seq_nr);
+		if (old->need_resend)
+		{
+			auto entry = std::find(m_needs_resend.begin(), m_needs_resend.end(), &*old);
+			// old should always exist in m_needs_resend, but we check just in case
+			if (entry != m_needs_resend.end()) m_needs_resend.erase(entry);
+		}
+		else m_bytes_in_flight -= old->size - old->header_size;
+		release_packet(std::move(old));
+	}
 }
 
 void utp_socket_impl::abort()
@@ -344,8 +366,14 @@ utp_stream::~utp_stream()
 	{
 		UTP_LOGV("%8p: utp_stream destructed\n", static_cast<void*>(m_impl));
 		m_impl->destroy();
-		m_impl->detach();
-		m_impl = nullptr;
+		// destroy() may invoke a shutdown completion handler which already
+		// detaches and clears m_impl (see on_read/on_write/on_connect). Only
+		// detach here if that hasn't happened.
+		if (m_impl)
+		{
+			m_impl->detach();
+			m_impl = nullptr;
+		}
 	}
 }
 
@@ -1001,6 +1029,7 @@ void utp_socket_impl::send_syn()
 			m_sm.subscribe_writable(this);
 		}
 		p->need_resend = true;
+		m_needs_resend.push_back(p.get());
 	}
 	else if (ec)
 	{
@@ -1441,13 +1470,10 @@ bool utp_socket_impl::send_pkt(int const flags)
 
 	// first see if we need to resend any packets
 
-	// TODO: this loop is not very efficient. It could be fixed by having
-	// a separate list of sequence numbers that need resending
-	for (int i = (m_acked_seq_nr + 1) & ACK_MASK; i != m_seq_nr; i = (i + 1) & ACK_MASK)
+	while (!m_needs_resend.empty())
 	{
-		packet* p = m_outbuf.at(aux::numeric_cast<packet_buffer::index_type>(i));
-		if (!p) continue;
-		if (!p->need_resend) continue;
+		packet *p = m_needs_resend.front();
+		TORRENT_ASSERT(p->need_resend);
 		if (!resend_packet(p))
 		{
 			// we couldn't resend the packet. It probably doesn't
@@ -1462,7 +1488,7 @@ bool utp_socket_impl::send_pkt(int const flags)
 		}
 
 		// don't fast-resend this packet
-		if (m_fast_resend_seq_nr == i)
+		if (m_fast_resend_seq_nr == reinterpret_cast<utp_header*>(p->buf)->seq_nr)
 			m_fast_resend_seq_nr = (m_fast_resend_seq_nr + 1) & ACK_MASK;
 	}
 
@@ -1652,11 +1678,8 @@ bool utp_socket_impl::send_pkt(int const flags)
 			write_payload(p->buf + p->size, size_left);
 			p->size += std::uint16_t(size_left);
 
-			if (size_left > 0)
-			{
-				UTP_LOGV("%8p: NAGLE appending %d bytes to nagle packet. new size: %d allocated: %d\n"
-					, static_cast<void*>(this), size_left, p->size, p->allocated);
-			}
+			UTP_LOGV("%8p: NAGLE appending %d bytes to nagle packet. new size: %d allocated: %d\n"
+				, static_cast<void*>(this), size_left, p->size, p->allocated);
 		}
 
 		// did we fill up the whole mtu?
@@ -1847,10 +1870,6 @@ bool utp_socket_impl::send_pkt(int const flags)
 		TORRENT_ASSERT(p->mtu_probe == (m_seq_nr == m_mtu_seq)
 			|| m_seq_nr == 0);
 
-		// If we're stalled we'll need to resend
-		if (m_stalled)
-			p->need_resend = true;
-
 		// If this packet is undersized then note the sequenece number so we
 		// never have more than one undersized packet in flight at once
 		if (int(p->size) < std::min(int(p->allocated), effective_mtu))
@@ -1859,13 +1878,7 @@ bool utp_socket_impl::send_pkt(int const flags)
 		// release the buffer, we're saving it in the circular
 		// buffer of outgoing packets
 		int const new_in_flight = p->size - p->header_size;
-		packet_ptr old = m_outbuf.insert(m_seq_nr, std::move(p));
-		if (old)
-		{
-//			TORRENT_ASSERT(reinterpret_cast<utp_header*>(old->buf)->seq_nr == m_seq_nr);
-			if (!old->need_resend) m_bytes_in_flight -= old->size - old->header_size;
-			release_packet(std::move(old));
-		}
+		insert_packet(std::move(p));
 		TORRENT_ASSERT(h->seq_nr == m_seq_nr);
 		// we shouldn't be sending payload at sequence numbers past the FIN
 		TORRENT_ASSERT(state() != state_t::fin_sent);
@@ -1876,14 +1889,7 @@ bool utp_socket_impl::send_pkt(int const flags)
 	else if (flags & pkt_fin)
 	{
 		TORRENT_ASSERT(payload_size == 0);
-		// If we're stalled we'll need to resend
-		if (m_stalled) p->need_resend = true;
-		packet_ptr old = m_outbuf.insert(m_seq_nr, std::move(p));
-		if (old)
-		{
-			if (!old->need_resend) m_bytes_in_flight -= old->size - old->header_size;
-			release_packet(std::move(old));
-		}
+		insert_packet(std::move(p));
 	}
 	else
 	{
@@ -1978,6 +1984,7 @@ bool utp_socket_impl::resend_packet(packet* p, bool fast_resend)
 #if TORRENT_USE_ASSERTS
 	if (fast_resend) ++p->num_fast_resend;
 #endif
+	bool const need_resend = p->need_resend;
 	p->need_resend = false;
 	auto* h = reinterpret_cast<utp_header*>(p->buf);
 	// update packet header
@@ -2030,20 +2037,31 @@ bool utp_socket_impl::resend_packet(packet* p, bool fast_resend)
 		m_stalled = true;
 		m_sm.subscribe_writable(this);
 		p->need_resend = true;
+		if (!need_resend)
+			m_needs_resend.push_back(p);
 		m_bytes_in_flight -= p->size - p->header_size;
-	}
-	else if (ec)
-	{
-		m_error = ec;
-		set_state(state_t::error_wait);
-		test_socket_state();
-		return false;
 	}
 	else
 	{
-		m_sm.inc_stats_counter(counters::utp_packets_out);
-		++m_out_packets;
-		++p->num_transmissions;
+		if (need_resend)
+		{
+			auto entry = std::find(m_needs_resend.begin(), m_needs_resend.end(), p);
+			if (entry != m_needs_resend.end()) m_needs_resend.erase(entry);
+		}
+
+		if (ec)
+		{
+			m_error = ec;
+			set_state(state_t::error_wait);
+			test_socket_state();
+			return false;
+		}
+		else
+		{
+			m_sm.inc_stats_counter(counters::utp_packets_out);
+			++m_out_packets;
+			++p->num_transmissions;
+		}
 	}
 
 	return !m_stalled;
@@ -2150,9 +2168,14 @@ std::uint32_t utp_socket_impl::ack_packet(packet_ptr p, time_point const receive
 
 	// verify that the packet we're removing was in fact sent
 	// with the sequence number we expect
-//	TORRENT_ASSERT(reinterpret_cast<utp_header*>(p->buf)->seq_nr == seq_nr);
+	TORRENT_ASSERT(reinterpret_cast<utp_header*>(p->buf)->seq_nr == seq_nr);
 
-	if (!p->need_resend)
+	if (p->need_resend)
+	{
+		auto entry = std::find(m_needs_resend.begin(), m_needs_resend.end(), p.get());
+		if (entry != m_needs_resend.end()) m_needs_resend.erase(entry);
+	}
+	else
 	{
 		TORRENT_ASSERT(m_bytes_in_flight >= p->size - p->header_size);
 		m_bytes_in_flight -= p->size - p->header_size;
@@ -2169,7 +2192,7 @@ std::uint32_t utp_socket_impl::ack_packet(packet_ptr p, time_point const receive
 	// increment the acked sequence number counter
 	maybe_inc_acked_seq_nr();
 
-	std::uint32_t rtt = std::uint32_t(total_microseconds(receive_time - p->send_time));
+	auto rtt = static_cast<std::uint32_t>(total_microseconds(receive_time - p->send_time));
 	if (receive_time < p->send_time)
 	{
 		// this means our clock is not monotonic. Just assume the RTT was 100 ms
@@ -2281,6 +2304,18 @@ bool utp_socket_impl::cancel_handlers(error_code const& ec, bool shutdown)
 	if (write) utp_stream::on_write(m_userdata, 0, ec, shutdown);
 	if (writeable) utp_stream::on_writeable(m_userdata, ec);
 	if (connect) utp_stream::on_connect(m_userdata, ec, shutdown);
+
+	// when shutdown=true, on_write/on_read above set utp_stream::m_impl=nullptr,
+	// so ~utp_stream() will skip destroy() and never clear these buffers.
+	// clear them here to prevent use-after-free when socket_drained() fires later
+	// with m_write_buffer_size > 0 pointing into freed send-buffer memory.
+	if (shutdown)
+	{
+		m_write_buffer.clear();
+		m_write_buffer_size = 0;
+		m_read_buffer.clear();
+		m_read_buffer_size = 0;
+	}
 	return ret;
 }
 
@@ -2523,7 +2558,7 @@ bool utp_socket_impl::incoming_packet(span<char const> b
 	std::uint32_t their_delay = 0;
 	if (ph->timestamp_microseconds != 0)
 	{
-		std::uint32_t timestamp = std::uint32_t(total_microseconds(
+		auto timestamp = static_cast<std::uint32_t>(total_microseconds(
 			receive_time.time_since_epoch()) & 0xffffffff);
 		m_reply_micro = timestamp - ph->timestamp_microseconds;
 		std::uint32_t const prev_base = m_their_delay_hist.initialized() ? m_their_delay_hist.base() : 0;
@@ -3445,6 +3480,7 @@ void utp_socket_impl::tick(time_point const now)
 			if (!p) continue;
 			if (p->need_resend) continue;
 			p->need_resend = true;
+			if (i != m_acked_seq_nr && i != m_seq_nr) m_needs_resend.push_back(p);
 			TORRENT_ASSERT(m_bytes_in_flight >= p->size - p->header_size);
 			m_bytes_in_flight -= p->size - p->header_size;
 			UTP_LOGV("%8p: Packet %d lost (timeout).\n", static_cast<void*>(this), i);
@@ -3548,5 +3584,4 @@ void utp_socket_impl::check_invariant() const
 	}
 }
 #endif
-}
 }

@@ -16,6 +16,7 @@ see LICENSE file.
 #include "libtorrent/config.hpp"
 
 #include "libtorrent/aux_/enum_net.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
 #include "libtorrent/assert.hpp"
 #include "libtorrent/aux_/socket_type.hpp"
 #include "libtorrent/span.hpp"
@@ -26,11 +27,13 @@ see LICENSE file.
 
 #include <functional>
 #include <cstdlib> // for wcstombscstombs
+#include <optional>
+#include <cerrno>
+#include <vector>
 
 #include "libtorrent/aux_/disable_warnings_push.hpp"
 
 #include <boost/asio/ip/host_name.hpp>
-#include <boost/optional.hpp>
 
 #if TORRENT_USE_IFCONF
 #include <sys/ioctl.h>
@@ -118,9 +121,7 @@ enum : int {
 #endif
 
 #if TORRENT_USE_IFADDRS || TORRENT_USE_IFCONF || TORRENT_USE_NETLINK || TORRENT_USE_SYSCTL
-#ifdef TORRENT_BEOS
-// TODO: in C++17, use __has_include for this. Other operating systems are
-// likely to require this as well
+#if __has_include (<sys/sockio.h>)
 #include <sys/sockio.h>
 #endif
 // capture this here where warnings are disabled (the macro generates warnings)
@@ -133,7 +134,7 @@ const unsigned long siocgifmtu = SIOCGIFMTU;
 #define IF_NAMESIZE IFNAMSIZ
 #endif
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 namespace {
 
@@ -193,12 +194,14 @@ namespace {
 	}
 #endif
 
+#if TORRENT_USE_NETLINK || TORRENT_USE_SYSCTL || TORRENT_USE_GETADAPTERSADDRESSES
 	bool valid_addr_family(int family)
 	{
 		return (family == AF_INET
 			|| family == AF_INET6
 		);
 	}
+#endif
 
 #if TORRENT_USE_NETLINK || TORRENT_USE_IFADDRS || TORRENT_USE_IFCONF
 	interface_flags convert_if_flags(unsigned int const f)
@@ -232,11 +235,40 @@ namespace {
 	int read_nl_sock(int sock, std::uint32_t const seq, std::uint32_t const pid
 		, std::function<void(nlmsghdr const*)> on_msg)
 	{
-		std::array<char, 4096> buf;
+		std::vector<char> buf;
 		for (;;)
 		{
-			int const read_len = int(recv(sock, buf.data(), buf.size(), 0));
+			ssize_t packet_size;
+			do
+			{
+				packet_size = recv(sock, nullptr, 0, MSG_PEEK | MSG_TRUNC);
+			}
+			while (packet_size < 0 && errno == EINTR);
+			if (packet_size < 0)
+				return -1;
+			if (packet_size == 0)
+			{
+				errno = EIO;
+				return -1;
+			}
+			if (packet_size > 16 * 1024)
+			{
+				errno = EMSGSIZE;
+				return -1;
+			}
+			buf.resize(static_cast<std::size_t>(packet_size));
+			int read_len;
+			do
+			{
+				read_len = int(recv(sock, buf.data(), buf.size(), MSG_TRUNC));
+			}
+			while (read_len < 0 && errno == EINTR);
 			if (read_len < 0) return -1;
+			if (read_len != packet_size)
+			{
+				errno = EMSGSIZE;
+				return -1;
+			}
 
 			auto const* nl_hdr = reinterpret_cast<nlmsghdr const*>(buf.data());
 			int len = read_len;
@@ -536,8 +568,13 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 
 	void build_netmask_impl(span<unsigned char> mask, int prefix_bits)
 	{
-		TORRENT_ASSERT(prefix_bits <= mask.size() * 8);
 		TORRENT_ASSERT(prefix_bits >= 0);
+		// a prefix length that doesn't fit the address would run the fill loop
+		// below past the end of mask. the netlink prefix fields feeding this are
+		// a single byte, so an out of range value can arrive from a malformed
+		// message. cap it to a full mask, the same way the Windows path already
+		// bounds the prefix length.
+		prefix_bits = std::min(prefix_bits, int(mask.size()) * 8);
 		int i = 0;
 		while (prefix_bits >= 8)
 		{
@@ -608,6 +645,14 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 		TORRENT_UNUSED(ios); // this may be unused depending on configuration
 		std::vector<ip_interface> ret;
 		ec.clear();
+
+#ifdef SOCK_CLOEXEC
+		int const flags = SOCK_CLOEXEC;
+#else
+		int const flags = 0;
+#endif
+		TORRENT_UNUSED(flags);
+
 #if defined TORRENT_BUILD_SIMULATOR
 
 		std::vector<address> ips = ios.get_ips();
@@ -626,7 +671,7 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 			ret.push_back(wan);
 		}
 #elif TORRENT_USE_NETLINK
-		int const sock = ::socket(PF_ROUTE, SOCK_DGRAM, NETLINK_ROUTE);
+		int const sock = ::socket(PF_ROUTE, SOCK_DGRAM | flags, NETLINK_ROUTE);
 		if (sock < 0)
 		{
 			ec = error_code(errno, system_category());
@@ -644,7 +689,7 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 			struct ifinfomsg msg;
 		} link_req{};
 
-		link_req.hdr.nlmsg_len = std::uint32_t(NLMSG_LENGTH(sizeof(link_req.msg)));
+		link_req.hdr.nlmsg_len = aux::nlmsg_length(sizeof(link_req.msg));
 		link_req.hdr.nlmsg_type = RTM_GETLINK;
 		link_req.msg.ifi_family = AF_PACKET;
 		link_req.msg.ifi_change = 0xFFFFFFFF;
@@ -668,7 +713,7 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 			struct ifaddrmsg msg;
 		} request{};
 
-		request.hdr.nlmsg_len = std::uint32_t(NLMSG_LENGTH(sizeof(request.msg)));
+		request.hdr.nlmsg_len = aux::nlmsg_length(sizeof(request.msg));
 		request.hdr.nlmsg_type = RTM_GETADDR;
 		request.msg.ifa_family = AF_PACKET;
 
@@ -681,7 +726,7 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 			return ret;
 		}
 #elif TORRENT_USE_IFADDRS
-		int const s = ::socket(AF_INET, SOCK_DGRAM, 0);
+		int const s = ::socket(AF_INET, SOCK_DGRAM | flags, 0);
 		if (s < 0)
 		{
 			ec = error_code(errno, system_category());
@@ -705,7 +750,7 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 		freeifaddrs(ifaddr);
 // MacOS X, BSD, solaris and Haiku
 #elif TORRENT_USE_IFCONF
-		int const s = ::socket(AF_INET, SOCK_DGRAM, 0);
+		int const s = ::socket(AF_INET, SOCK_DGRAM | flags, 0);
 		if (s < 0)
 		{
 			ec = error_code(errno, system_category());
@@ -787,23 +832,23 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 
 		if (GetAdaptersAddresses != nullptr)
 		{
-			ULONG buf_size = 10000;
-			std::vector<char> buffer(buf_size);
-			PIP_ADAPTER_ADDRESSES adapter_addresses
-				= reinterpret_cast<IP_ADAPTER_ADDRESSES*>(&buffer[0]);
+			std::vector<IP_ADAPTER_ADDRESSES> buffer(32);
+			ULONG buf_size = ULONG(buffer.size() * sizeof(IP_ADAPTER_ADDRESSES));
+			IP_ADAPTER_ADDRESSES* adapter_addresses = buffer.data();
 
 			DWORD res = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER
 				| GAA_FLAG_SKIP_ANYCAST, nullptr, adapter_addresses, &buf_size);
 			if (res == ERROR_BUFFER_OVERFLOW)
 			{
-				buffer.resize(buf_size);
-				adapter_addresses = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(&buffer[0]);
+				buffer.resize(aux::ceil_div(std::size_t(buf_size), sizeof(IP_ADAPTER_ADDRESSES)));
+				buf_size = ULONG(buffer.size() * sizeof(IP_ADAPTER_ADDRESSES));
+				adapter_addresses = buffer.data();
 				res = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER
 					| GAA_FLAG_SKIP_ANYCAST, nullptr, adapter_addresses, &buf_size);
 			}
 			if (res != NO_ERROR)
 			{
-				ec = error_code(WSAGetLastError(), system_category());
+				ec = error_code(res, system_category());
 				return std::vector<ip_interface>();
 			}
 
@@ -899,7 +944,7 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 		}
 #endif
 
-		SOCKET s = ::socket(AF_INET, SOCK_DGRAM, 0);
+		SOCKET s = ::socket(AF_INET, SOCK_DGRAM | flags, 0);
 		if (int(s) == SOCKET_ERROR)
 		{
 			ec = error_code(WSAGetLastError(), system_category());
@@ -937,7 +982,7 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 		return ret;
 	}
 
-	boost::optional<address> get_gateway(ip_interface const& iface, span<ip_route const> routes)
+	std::optional<address> get_gateway(ip_interface const& iface, span<ip_route const> routes)
 	{
 		bool const v4 = iface.interface_address.is_v4();
 
@@ -993,6 +1038,13 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 		TORRENT_UNUSED(ios);
 		ec.clear();
 
+#ifdef SOCK_CLOEXEC
+		int const flags = SOCK_CLOEXEC;
+#else
+		int const flags = 0;
+#endif
+		TORRENT_UNUSED(flags);  // not used in every build config
+
 #ifdef TORRENT_BUILD_SIMULATOR
 
 		TORRENT_UNUSED(ec);
@@ -1041,7 +1093,7 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 		m.m_rtm.rtm_seq = 0;
 		m.m_rtm.rtm_msglen = len;
 
-		int s = ::socket(PF_ROUTE, SOCK_RAW, AF_UNSPEC);
+		int s = ::socket(PF_ROUTE, SOCK_RAW | flags, AF_UNSPEC);
 		if (s == -1)
 		{
 			ec = error_code(errno, system_category());
@@ -1161,7 +1213,7 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 
 	char* end = buf.get() + needed;
 
-	int const s = ::socket(AF_INET, SOCK_DGRAM, 0);
+	int const s = ::socket(AF_INET, SOCK_DGRAM | flags, 0);
 	if (s < 0)
 	{
 		ec = error_code(errno, system_category());
@@ -1280,9 +1332,11 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 					{
 						WCHAR* name = ifentry.wszName;
 						// strip UNC prefix to match the names returned by enum_net_interfaces
-						if (wcsncmp(name, L"\\DEVICE\\TCPIP_", wcslen(L"\\DEVICE\\TCPIP_")) == 0)
+						const auto dev_name = L"\\DEVICE\\TCPIP_";
+						const auto dev_name_len = wcslen(dev_name);
+						if (wcsncmp(name, dev_name, dev_name_len) == 0)
 						{
-							name += wcslen(L"\\DEVICE\\TCPIP_");
+							name += dev_name_len;
 						}
 						wcstombs(r.name, name, sizeof(r.name) - 1);
 						r.name[sizeof(r.name) - 1] = '\0';
@@ -1344,19 +1398,19 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 		// Free memory
 		free(routes);
 #elif TORRENT_USE_NETLINK
-		int const sock = ::socket(PF_ROUTE, SOCK_DGRAM, NETLINK_ROUTE);
+		int const sock = ::socket(PF_ROUTE, SOCK_DGRAM | flags, NETLINK_ROUTE);
 		if (sock < 0)
 		{
 			ec = error_code(errno, system_category());
-			return std::vector<ip_route>();
+			return {};
 		}
 		socket_closer c1(sock);
 
-		int dgram_sock = ::socket(AF_INET, SOCK_DGRAM, 0);
+		int dgram_sock = ::socket(AF_INET, SOCK_DGRAM | flags, 0);
 		if (dgram_sock < 0)
 		{
 			ec = error_code(errno, system_category());
-			return std::vector<ip_route>();
+			return {};
 		}
 		socket_closer c2(dgram_sock);
 
@@ -1365,7 +1419,7 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 			struct nlmsghdr hdr;
 			struct rtmsg msg;
 		} request{};
-		request.hdr.nlmsg_len = std::uint32_t(NLMSG_LENGTH(sizeof(request.msg)));
+		request.hdr.nlmsg_len = aux::nlmsg_length(sizeof(request.msg));
 		request.hdr.nlmsg_type = RTM_GETROUTE;
 		request.msg.rtm_family = AF_UNSPEC;
 
@@ -1376,13 +1430,13 @@ int _System __libsocket_sysctl(int* mib, u_int namelen, void *oldp, size_t *oldl
 			}) != 0)
 		{
 			ec = error_code(errno, system_category());
-			return std::vector<ip_route>();
+			return {};
 		}
 #elif TORRENT_USE_GRTTABLE
 
 		for (int fam = 0; fam < 2; ++fam)
 		{
-			int const s = ::socket(fam == 0 ? AF_INET : AF_INET6, SOCK_DGRAM, 0);
+			int const s = ::socket(fam == 0 ? AF_INET : AF_INET6, SOCK_DGRAM | flags, 0);
 			if (s < 0)
 			{
 				ec = error_code(errno, system_category());

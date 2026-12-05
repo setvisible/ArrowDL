@@ -17,8 +17,11 @@ see LICENSE file.
 #include "libtorrent/aux_/open_mode.hpp"
 #include "libtorrent/aux_/file_pointer.hpp"
 #include "libtorrent/torrent_status.hpp"
-#ifdef TORRENT_WINDOWS
-#include "libtorrent/aux_/utf8.hpp"
+#include "libtorrent/aux_/storage_utils.hpp" // for read_zeroes, move_storage
+#include "libtorrent/aux_/readwrite.hpp"
+
+#if defined TORRENT_SIMULATE_SLOW_READ || defined TORRENT_SIMULATE_SLOW_WRITE
+#include <thread>
 #endif
 
 using namespace libtorrent::flags; // for flag operators
@@ -28,7 +31,7 @@ using namespace libtorrent::flags; // for flag operators
 // on this platform. It's supposed to make file
 // related functions support 64-bit offsets.
 #if TORRENT_HAS_FTELLO
-static_assert(sizeof(ftello(nullptr)) >= 8, "64 bit file operations are required");
+static_assert(sizeof(ftello(std::declval<FILE*>())) >= 8, "64 bit file operations are required");
 #endif
 static_assert(sizeof(off_t) >= 8, "64 bit file operations are required");
 #endif
@@ -36,29 +39,32 @@ static_assert(sizeof(off_t) >= 8, "64 bit file operations are required");
 namespace libtorrent {
 namespace aux {
 
-	posix_storage::posix_storage(storage_params const& p)
-		: m_files(p.files)
-		, m_save_path(p.path)
-		, m_file_priority(p.priorities)
-		, m_part_file_name("." + to_hex(p.info_hash) + ".parts")
-	{
-		if (p.mapped_files) m_mapped_files.reset(new file_storage(*p.mapped_files));
-	}
+posix_storage::posix_storage(storage_params const& p, bool const disable_hash_checks)
+	: m_disable_hash_checks(disable_hash_checks)
+	, m_files(p.files)
+	, m_renamed_files(std::move(p.renamed_files))
+	, m_save_path(p.path)
+	, m_part_file_dir(p.part_file_dir)
+	, m_file_priority(p.priorities)
+	, m_part_file_name("." + to_hex(p.info_hash) + ".parts")
+{}
 
-	file_storage const& posix_storage::files() const { return m_mapped_files ? *m_mapped_files.get() : m_files; }
+filenames posix_storage::names() const { return {m_files, m_renamed_files}; }
 
-	posix_storage::~posix_storage()
-	{
-		error_code ec;
-		if (m_part_file) m_part_file->flush_metadata(ec);
-	}
+posix_storage::~posix_storage()
+{
+	error_code ec;
+	if (m_part_file)
+		m_part_file->flush_metadata(ec);
+}
 
 	void posix_storage::need_partfile()
 	{
 		if (m_part_file) return;
 
 		m_part_file = std::make_unique<posix_part_file>(
-			m_save_path, m_part_file_name
+			m_part_file_dir.empty() ? m_save_path : combine_path(m_save_path, m_part_file_dir)
+			, m_part_file_name
 			, files().num_pieces(), files().piece_length());
 	}
 
@@ -71,8 +77,8 @@ namespace aux {
 		if (prio.size() > m_file_priority.size())
 			m_file_priority.resize(prio.size(), default_priority);
 
-		file_storage const& fs = files();
-		for (file_index_t i(0); i < prio.end_index(); ++i)
+		filenames const fs = names();
+		for (file_index_t i : prio.range())
 		{
 			// pad files always have priority 0.
 			if (fs.pad_file_at(i)) continue;
@@ -146,7 +152,7 @@ namespace aux {
 		, storage_error& error)
 	{
 #ifdef TORRENT_SIMULATE_SLOW_READ
-		std::this_thread::sleep_for(milliseconds(rand() % 2000));
+		std::this_thread::sleep_for(milliseconds(100));
 #endif
 		return readwrite(files(), buffer, piece, offset, error
 			, [this](file_index_t const file_index
@@ -201,17 +207,17 @@ namespace aux {
 	}
 
 	int posix_storage::write(settings_interface const&
-		, span<char> buffer
+		, span<char const> buffer
 		, piece_index_t const piece, int const offset
 		, storage_error& error)
 	{
 #ifdef TORRENT_SIMULATE_SLOW_WRITE
-		std::this_thread::sleep_for(milliseconds(rand() % 800));
+		std::this_thread::sleep_for(milliseconds(100));
 #endif
 		return readwrite(files(), buffer, piece, offset, error
 			, [this](file_index_t const file_index
 				, std::int64_t const file_offset
-				, span<char> buf, storage_error& ec)
+				, span<char const> buf, storage_error& ec)
 		{
 			if (files().pad_file_at(file_index))
 			{
@@ -266,14 +272,39 @@ namespace aux {
 	bool posix_storage::has_any_file(storage_error& error)
 	{
 		m_stat_cache.reserve(files().num_files());
-		return aux::has_any_file(files(), m_save_path, m_stat_cache, error);
+
+		if (aux::has_any_file(names(), m_save_path, m_stat_cache, error))
+			return true;
+
+		if (error)
+			return false;
+
+		file_status s;
+		stat_file(combine_path(m_part_file_dir.empty() ? m_save_path
+													   : combine_path(m_save_path, m_part_file_dir),
+					  m_part_file_name),
+			&s,
+			error.ec);
+		if (!error)
+			return true;
+
+		// the part file not existing is expected
+		if (error.ec == boost::system::errc::no_such_file_or_directory)
+			error.ec.clear();
+
+		if (error)
+		{
+			error.file(torrent_status::error_file_partfile);
+			error.operation = operation_t::file_stat;
+		}
+		return false;
 	}
 
 	bool posix_storage::verify_resume_data(add_torrent_params const& rd
 		, vector<std::string, file_index_t> const& links
 		, storage_error& ec)
 	{
-		return aux::verify_resume_data(rd, links, files()
+		return aux::verify_resume_data(rd, links, names()
 			, m_file_priority, m_stat_cache, m_save_path, ec);
 	}
 
@@ -293,20 +324,44 @@ namespace aux {
 		// release the underlying part file. Otherwise we may not be able to
 		// delete it
 		if (m_part_file) m_part_file.reset();
-		aux::delete_files(files(), m_save_path, m_part_file_name, options, error);
+		std::string part_file = combine_path(
+			m_part_file_dir.empty() ? m_save_path : combine_path(m_save_path, m_part_file_dir)
+			, m_part_file_name);
+
+		aux::delete_files(names()
+			, m_save_path
+			, part_file
+			, options
+			, error);
 	}
 
 	std::pair<status_t, std::string> posix_storage::move_storage(std::string const& sp
 		, move_flags_t const flags, storage_error& ec)
 	{
-		lt::status_t ret;
+		lt::status_t ret{};
 		auto move_partfile = [&](std::string const& new_save_path, error_code& e)
 		{
 			if (!m_part_file) return;
-			m_part_file->move_partfile(new_save_path, e);
+			std::string new_part_file_dir;
+			if (!m_part_file_dir.empty())
+			{
+				new_part_file_dir = combine_path(new_save_path, m_part_file_dir);
+				create_directories(new_part_file_dir, e);
+				if (e) return;
+			}
+			else
+			{
+				new_part_file_dir = new_save_path;
+			}
+			m_part_file->move_partfile(new_part_file_dir, e);
 		};
-		std::tie(ret, m_save_path) = aux::move_storage(files(), m_save_path, sp
-			, std::move(move_partfile), flags, ec);
+		std::tie(ret, m_save_path) = aux::move_storage(
+			names()
+			, m_save_path
+			, sp
+			, std::move(move_partfile)
+			, flags
+			, ec);
 
 		// clear the stat cache in case the new location has new files
 		m_stat_cache.clear();
@@ -316,82 +371,40 @@ namespace aux {
 
 	void posix_storage::rename_file(file_index_t const index, std::string const& new_filename, storage_error& ec)
 	{
-		if (index < file_index_t(0) || index >= files().end_file()) return;
-		std::string const old_name = files().file_path(index, m_save_path);
-
-		if (exists(old_name, ec.ec))
-		{
-			std::string new_path;
-			if (is_complete(new_filename)) new_path = new_filename;
-			else new_path = combine_path(m_save_path, new_filename);
-			std::string new_dir = parent_path(new_path);
-
-			// create any missing directories that the new filename
-			// lands in
-			create_directories(new_dir, ec.ec);
-			if (ec.ec)
-			{
-				ec.file(index);
-				ec.operation = operation_t::file_rename;
-				return;
-			}
-
-			rename(old_name, new_path, ec.ec);
-
-			if (ec.ec == boost::system::errc::no_such_file_or_directory)
-				ec.ec.clear();
-
-			if (ec)
-			{
-				ec.file(index);
-				ec.operation = operation_t::file_rename;
-				return;
-			}
-		}
-		else if (ec.ec)
-		{
-			// if exists fails, report that error
-			ec.file(index);
-			ec.operation = operation_t::file_rename;
-			return;
-		}
-
-		if (!m_mapped_files)
-		{
-			m_mapped_files.reset(new file_storage(files()));
-		}
-		m_mapped_files->rename_file(index, new_filename);
+		TORRENT_ASSERT(index >= file_index_t(0));
+		TORRENT_ASSERT(index < files().end_file());
+		aux::rename_file(files(), m_renamed_files, index, new_filename, m_save_path, ec);
 	}
 
 	status_t posix_storage::initialize(settings_interface const&, storage_error& ec)
 	{
 		m_stat_cache.reserve(files().num_files());
 
-		file_storage const& fs = files();
+		filenames const fs = names();
 		// if some files have priority 0, we need to check if they exist on the
 		// filesystem, in which case we won't use a partfile for them.
 		// this is to be backwards compatible with previous versions of
 		// libtorrent, when part files were not supported.
 		status_t ret{};
-		for (file_index_t i(0); i < m_file_priority.end_index(); ++i)
+		for (file_index_t i : m_file_priority.range())
 		{
 			if (m_file_priority[i] != dont_download || fs.pad_file_at(i))
 				continue;
 
-			file_status s;
-			std::string const file_path = fs.file_path(i, m_save_path);
 			error_code err;
-			stat_file(file_path, &s, err);
-
-			if (s.file_size > fs.file_size(i))
-				ret = ret | status_t::oversized_file;
-
-			if (!err)
+			auto const size = m_stat_cache.get_filesize(i, fs, m_save_path, err);
+			if (!err && size > 0)
 			{
 				use_partfile(i, false);
+				if (size > fs.file_size(i))
+					ret |= disk_status::oversized_file;
 			}
 			else
 			{
+				// we may have earlier determined we *can't* use a partfile for
+				// this file, we need to be able to change our mind in case the
+				// file disappeared
+				use_partfile(i, true);
 				need_partfile();
 			}
 		}
@@ -400,7 +413,7 @@ namespace aux {
 			, [this](file_index_t const file_index, storage_error& e)
 			{ open_file(file_index, aux::open_mode::write, 0, e); }
 			, aux::create_symlink
-			, [&ret](file_index_t, std::int64_t) { ret = ret | status_t::oversized_file; }
+			, [&ret](file_index_t, std::int64_t) { ret |= disk_status::oversized_file; }
 			, ec);
 		return ret;
 	}
@@ -408,7 +421,7 @@ namespace aux {
 	file_pointer posix_storage::open_file(file_index_t idx, open_mode_t const mode
 		, std::int64_t const offset, storage_error& ec)
 	{
-		std::string const fn = files().file_path(idx, m_save_path);
+		std::string const fn = m_renamed_files.file_path(m_files, idx, m_save_path);
 
 		auto const* mode_str = (mode & open_mode::write)
 #ifdef TORRENT_WINDOWS

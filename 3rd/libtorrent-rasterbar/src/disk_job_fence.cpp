@@ -11,7 +11,7 @@ see LICENSE file.
 
 
 #include "libtorrent/aux_/disk_job_fence.hpp"
-#include "libtorrent/aux_/mmap_disk_job.hpp"
+#include "libtorrent/aux_/disk_job.hpp"
 #include "libtorrent/performance_counters.hpp"
 
 #define DEBUG_STORAGE 0
@@ -25,16 +25,28 @@ see LICENSE file.
 namespace libtorrent {
 namespace aux {
 
-	int disk_job_fence::job_complete(mmap_disk_job* j, tailqueue<mmap_disk_job>& jobs)
+	int disk_job_fence::job_complete(disk_job* j, tailqueue<disk_job>& jobs)
+	{
+		// append each unblocked job to the queue (mmap_disk_io then dispatches
+		// them). A re-armed fence is prioritized, matching the original order.
+		return job_complete(j, [&jobs](disk_job* bj) {
+			if (bj->flags & disk_job::fence)
+				jobs.push_front(bj);
+			else
+				jobs.push_back(bj);
+		});
+	}
+
+	int disk_job_fence::job_complete(disk_job* j, std::function<void(disk_job*)> const& repost)
 	{
 		std::lock_guard<std::mutex> l(m_mutex);
 
-		TORRENT_ASSERT(j->flags & mmap_disk_job::in_progress);
-		j->flags &= ~mmap_disk_job::in_progress;
+		TORRENT_ASSERT(j->flags & disk_job::in_progress);
+		j->flags &= ~disk_job::in_progress;
 
 		TORRENT_ASSERT(m_outstanding_jobs > 0);
 		--m_outstanding_jobs;
-		if (j->flags & mmap_disk_job::fence)
+		if (j->flags & disk_job::fence)
 		{
 			// a fence job just completed. Make sure the fence logic
 			// works by asserting m_outstanding_jobs is in fact 0 now
@@ -43,31 +55,31 @@ namespace aux {
 			// the fence can now be lowered
 			--m_has_fence;
 
-			// now we need to post all jobs that have been queued up
+			// now we need to repost all jobs that have been queued up
 			// while this fence was up. However, if there's another fence
 			// in the queue, stop there and raise the fence again
 			int ret = 0;
 			while (!m_blocked_jobs.empty())
 			{
-				mmap_disk_job *bj = m_blocked_jobs.pop_front();
-				if (bj->flags & mmap_disk_job::fence)
+				disk_job* bj = m_blocked_jobs.pop_front();
+				if (bj->flags & disk_job::fence)
 				{
 					// we encountered another fence. We cannot post anymore
 					// jobs from the blocked jobs queue. We have to go back
 					// into a raised fence mode and wait for all current jobs
 					// to complete. The exception is that if there are no jobs
 					// executing currently, we should add the fence job.
-					if (m_outstanding_jobs == 0 && jobs.empty())
+					if (m_outstanding_jobs == 0 && ret == 0)
 					{
-						TORRENT_ASSERT(!(bj->flags & mmap_disk_job::in_progress));
-						bj->flags |= mmap_disk_job::in_progress;
+						TORRENT_ASSERT(!(bj->flags & disk_job::in_progress));
+						bj->flags |= disk_job::in_progress;
 						++m_outstanding_jobs;
 						++ret;
 #if TORRENT_USE_ASSERTS
 						TORRENT_ASSERT(bj->blocked);
 						bj->blocked = false;
 #endif
-						jobs.push_back(bj);
+						repost(bj);
 					}
 					else
 					{
@@ -77,8 +89,8 @@ namespace aux {
 					TORRENT_ASSERT(m_has_fence > 0 || m_blocked_jobs.size() == 0);
 					return ret;
 				}
-				TORRENT_ASSERT(!(bj->flags & mmap_disk_job::in_progress));
-				bj->flags |= mmap_disk_job::in_progress;
+				TORRENT_ASSERT(!(bj->flags & disk_job::in_progress));
+				bj->flags |= disk_job::in_progress;
 
 				++m_outstanding_jobs;
 				++ret;
@@ -86,7 +98,7 @@ namespace aux {
 				TORRENT_ASSERT(bj->blocked);
 				bj->blocked = false;
 #endif
-				jobs.push_back(bj);
+				repost(bj);
 			}
 			return ret;
 		}
@@ -101,23 +113,22 @@ namespace aux {
 		TORRENT_ASSERT(m_blocked_jobs.size() > 0);
 
 		// this is the fence job
-		mmap_disk_job *bj = m_blocked_jobs.pop_front();
-		TORRENT_ASSERT(bj->flags & mmap_disk_job::fence);
+		disk_job* bj = m_blocked_jobs.pop_front();
+		TORRENT_ASSERT(bj->flags & disk_job::fence);
 
-		TORRENT_ASSERT(!(bj->flags & mmap_disk_job::in_progress));
-		bj->flags |= mmap_disk_job::in_progress;
+		TORRENT_ASSERT(!(bj->flags & disk_job::in_progress));
+		bj->flags |= disk_job::in_progress;
 
 		++m_outstanding_jobs;
 #if TORRENT_USE_ASSERTS
 		TORRENT_ASSERT(bj->blocked);
 		bj->blocked = false;
 #endif
-		// prioritize fence jobs since they're blocking other jobs
-		jobs.push_front(bj);
+		repost(bj);
 		return 1;
 	}
 
-	bool disk_job_fence::is_blocked(mmap_disk_job* j)
+	bool disk_job_fence::is_blocked(disk_job* j, counters& cnt)
 	{
 		std::lock_guard<std::mutex> l(m_mutex);
 		DLOG(stderr, "[%p] is_blocked: fence: %d num_outstanding: %d\n"
@@ -128,8 +139,8 @@ namespace aux {
 		// this job still needs to get queued up
 		if (m_has_fence == 0)
 		{
-			TORRENT_ASSERT(!(j->flags & mmap_disk_job::in_progress));
-			j->flags |= mmap_disk_job::in_progress;
+			TORRENT_ASSERT(!(j->flags & disk_job::in_progress));
+			j->flags |= disk_job::in_progress;
 			++m_outstanding_jobs;
 			return false;
 		}
@@ -141,6 +152,9 @@ namespace aux {
 		j->blocked = true;
 #endif
 
+		// increment while holding m_mutex so job_complete() cannot pop this job
+		// and decrement the counter before this increment executes
+		cnt.inc_stats_counter(counters::blocked_disk_jobs);
 		return true;
 	}
 
@@ -157,11 +171,11 @@ namespace aux {
 	}
 
 	// j is the fence job. It must have exclusive access to the storage
-	int disk_job_fence::raise_fence(mmap_disk_job* j, counters& cnt)
+	int disk_job_fence::raise_fence(disk_job* j, counters& cnt)
 	{
-		TORRENT_ASSERT(!(j->flags & mmap_disk_job::in_progress));
-		TORRENT_ASSERT(!(j->flags & mmap_disk_job::fence));
-		j->flags |= mmap_disk_job::fence;
+		TORRENT_ASSERT(!(j->flags & disk_job::in_progress));
+		TORRENT_ASSERT(!(j->flags & disk_job::fence));
+		j->flags |= disk_job::fence;
 
 		std::lock_guard<std::mutex> l(m_mutex);
 
@@ -178,7 +192,7 @@ namespace aux {
 			// after this, without being passed through is_blocked()
 			// that's why we're accounting for it here
 
-			j->flags |= mmap_disk_job::in_progress;
+			j->flags |= disk_job::in_progress;
 			++m_outstanding_jobs;
 			return fence_post_fence;
 		}
@@ -194,5 +208,45 @@ namespace aux {
 		return fence_post_none;
 	}
 
+	// the num_fenced_* gauges are not in the same order as job_action_t,
+	// and their indices are part of the session stats API, so they cannot
+	// be rearranged to match. jobs that have no gauge of their own are
+	// counted under the closest matching one
+	int fenced_job_counter(job_action_t const action)
+	{
+		switch (action)
+		{
+			case job_action_t::read:
+				return counters::num_fenced_read;
+			case job_action_t::write:
+				return counters::num_fenced_write;
+			case job_action_t::hash:
+				return counters::num_fenced_hash;
+			case job_action_t::hash2:
+				return counters::num_fenced_hash;
+			case job_action_t::move_storage:
+				return counters::num_fenced_move_storage;
+			case job_action_t::release_files:
+				return counters::num_fenced_release_files;
+			case job_action_t::delete_files:
+				return counters::num_fenced_delete_files;
+			case job_action_t::check_fastresume:
+				return counters::num_fenced_check_fastresume;
+			case job_action_t::rename_file:
+				return counters::num_fenced_rename_file;
+			case job_action_t::stop_torrent:
+				return counters::num_fenced_stop_torrent;
+			case job_action_t::file_priority:
+				return counters::num_fenced_file_priority;
+			case job_action_t::clear_piece:
+				return counters::num_fenced_clear_piece;
+			case job_action_t::partial_read:
+				return counters::num_fenced_read;
+			case job_action_t::num_job_ids:
+				break;
+		}
+		TORRENT_ASSERT_FAIL();
+		return counters::num_fenced_read;
+	}
 }
 }

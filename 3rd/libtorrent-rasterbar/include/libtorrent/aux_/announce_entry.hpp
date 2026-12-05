@@ -22,13 +22,18 @@ see LICENSE file.
 #include "libtorrent/aux_/array.hpp"
 #include "libtorrent/info_hash.hpp"
 
+#include "libtorrent/aux_/disable_warnings_push.hpp"
+#include <boost/intrusive/list.hpp>
+#include "libtorrent/aux_/disable_warnings_pop.hpp"
+
 #include <string>
 #include <cstdint>
 #include <vector>
 
 namespace libtorrent {
-	struct torrent;
 namespace aux {
+
+	struct torrent;
 
 	struct TORRENT_EXTRA_EXPORT announce_infohash
 	{
@@ -149,7 +154,12 @@ namespace aux {
 		announce_entry();
 		~announce_entry();
 		announce_entry(announce_entry const&);
+		announce_entry(announce_entry&&);
 		announce_entry& operator=(announce_entry const&) &;
+		announce_entry& operator=(announce_entry&&) &;
+
+		// next and prev pointers for the list of
+		boost::intrusive::list_member_hook<> list_hook;
 
 		// tracker URL as it appeared in the torrent file
 		std::string url;
@@ -162,6 +172,10 @@ namespace aux {
 		// each local listen socket (endpoint) will announce to the tracker. This
 		// list contains state per endpoint.
 		std::vector<announce_endpoint> endpoints;
+
+		// last time we ran "refresh_endpoint_list()" on this tracker entry,
+		// this was the version of listen sockets in the session.
+		std::uint32_t listen_socket_version = 0;
 
 		// the tier this tracker belongs to
 		std::uint8_t tier = 0;
@@ -177,6 +191,11 @@ namespace aux {
 		// from this tracker.
 		bool verified:1;
 
+#if TORRENT_USE_I2P
+		// does this tracker have the `.i2p` TLD?
+		bool i2p:1;
+#endif
+
 		// reset announce counters and clears the started sent flag.
 		// The announce_entry will look like we've never talked to
 		// the tracker.
@@ -184,6 +203,7 @@ namespace aux {
 
 		// internal
 		announce_endpoint* find_endpoint(aux::listen_socket_handle const& s);
+		announce_endpoint const* find_endpoint(aux::listen_socket_handle const& s) const;
 	};
 
 }

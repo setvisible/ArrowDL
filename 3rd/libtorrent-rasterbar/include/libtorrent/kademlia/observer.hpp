@@ -86,25 +86,25 @@ struct TORRENT_EXTRA_EXPORT observer
 	// an entry that has the queried flag set will have incremented the m_invoke_count
 	// and is supposed to decrement it, once a response is received. It
 	// will also have sent its query to its node
-	static constexpr observer_flags_t flag_queried = 0_bit;
-	static constexpr observer_flags_t flag_initial = 1_bit;
-	static constexpr observer_flags_t flag_no_id = 2_bit;
-	// after a short timeout, we may increase the branch factor and set
-	// this flag. We still wait for the full timeout for a response.
-	// Incrementing the branch factor is a middle-ground of no longer
-	// having much faith in this node responding (so we allow another query
-	// to use its "slot"). When the request completes (either by receiving
-	// a response or timing out), we need to restore the branch factor by
-	// decrementing it.
-	static constexpr observer_flags_t flag_short_timeout = 3_bit;
+	static inline constexpr observer_flags_t flag_queried = 0_bit;
+	static inline constexpr observer_flags_t flag_initial = 1_bit;
+	static inline constexpr observer_flags_t flag_no_id = 2_bit;
+	// set when the short timeout is reported to the traversal algorithm,
+	// which increases its branch factor in response. We still wait for the
+	// full timeout for a response. Incrementing the branch factor is a
+	// middle-ground of no longer having much faith in this node responding
+	// (so we allow another query to use its "slot"). When the request
+	// completes (either by receiving a response or timing out), we need to
+	// restore the branch factor by decrementing it.
+	static inline constexpr observer_flags_t flag_short_timeout = 3_bit;
 	// a node
-	static constexpr observer_flags_t flag_failed = 4_bit;
+	static inline constexpr observer_flags_t flag_failed = 4_bit;
 	// This determines whether the m_addr union has the IPv4 or IPv6 address active
-	static constexpr observer_flags_t flag_ipv6_address = 5_bit;
+	static inline constexpr observer_flags_t flag_ipv6_address = 5_bit;
 	// This means we have received a response from this node
-	static constexpr observer_flags_t flag_alive = 6_bit;
+	static inline constexpr observer_flags_t flag_alive = 6_bit;
 	// the request has been cancelled
-	static constexpr observer_flags_t flag_done = 7_bit;
+	static inline constexpr observer_flags_t flag_done = 7_bit;
 
 protected:
 

@@ -13,7 +13,7 @@ see LICENSE file.
 #include "libtorrent/aux_/file_progress.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
 
-namespace libtorrent { namespace aux {
+namespace libtorrent::aux {
 
 	void file_progress::init(piece_picker const& picker, file_storage const& fs)
 	{
@@ -189,4 +189,4 @@ namespace libtorrent { namespace aux {
 		TORRENT_ASSERT(m_total_on_disk == total_on_disk);
 	}
 #endif
-} }
+}

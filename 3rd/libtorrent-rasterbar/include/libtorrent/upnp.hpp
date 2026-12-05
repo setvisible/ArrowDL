@@ -33,18 +33,21 @@ see LICENSE file.
 #include <set>
 
 namespace libtorrent {
-	struct http_connection;
-	class http_parser;
 
 namespace aux {
 
+	struct http_connection;
+	class http_parser;
+
 	struct socket_package
 	{
-		socket_package(io_context& ios) : socket(ios) {}
+		explicit socket_package(io_context& ios) : socket(ios) {}
 		udp::socket socket;
 		std::array<char, 1500> buffer;
 		udp::endpoint remote;
 	};
+
+	TORRENT_EXTRA_EXPORT bool is_upnp_xml_content_type(string_view content_type);
 }
 
 namespace upnp_errors {
@@ -107,10 +110,10 @@ struct parse_state
 	{
 		auto i = tag_stack.rbegin();
 		if (i == tag_stack.rend()) return false;
-		if (!string_equal_no_case(*i, str2)) return false;
+		if (!aux::string_equal_no_case(*i, str2)) return false;
 		++i;
 		if (i == tag_stack.rend()) return false;
-		if (!string_equal_no_case(*i, str1)) return false;
+		if (!aux::string_equal_no_case(*i, str1)) return false;
 		return true;
 	}
 };
@@ -139,7 +142,7 @@ TORRENT_EXTRA_EXPORT void find_ip_address(int type, string_view string
 // TODO: support using the windows API for UPnP operations as well
 struct TORRENT_EXTRA_EXPORT upnp final
 	: std::enable_shared_from_this<upnp>
-	, single_threaded
+	, aux::single_threaded
 {
 	upnp(io_context& ios
 		, aux::session_settings const& settings
@@ -212,17 +215,17 @@ private:
 	void connect(rootdevice& d);
 
 	void on_upnp_xml(error_code const& e
-		, libtorrent::http_parser const& p, rootdevice& d
-		, http_connection& c);
+		, aux::http_parser const& p, rootdevice& d
+		, aux::http_connection& c);
 	void on_upnp_get_ip_address_response(error_code const& e
-		, libtorrent::http_parser const& p, rootdevice& d
-		, http_connection& c);
+		, aux::http_parser const& p, rootdevice& d
+		, aux::http_connection& c);
 	void on_upnp_map_response(error_code const& e
-		, libtorrent::http_parser const& p, rootdevice& d
-		, port_mapping_t mapping, http_connection& c);
+		, aux::http_parser const& p, rootdevice& d
+		, port_mapping_t mapping, aux::http_connection& c);
 	void on_upnp_unmap_response(error_code const& e
-		, libtorrent::http_parser const& p, rootdevice& d
-		, port_mapping_t mapping, http_connection& c);
+		, aux::http_parser const& p, rootdevice& d
+		, port_mapping_t mapping, aux::http_connection& c);
 	void on_expire(error_code const& e);
 
 	void disable(error_code const& ec);
@@ -234,7 +237,7 @@ private:
 
 	void get_ip_address(rootdevice& d);
 	void delete_port_mapping(rootdevice& d, port_mapping_t i);
-	void create_port_mapping(http_connection& c, rootdevice& d, port_mapping_t i);
+	void create_port_mapping(aux::http_connection& c, rootdevice& d, port_mapping_t i);
 	void post(upnp::rootdevice const& d, char const* soap
 		, char const* soap_action);
 
@@ -281,7 +284,7 @@ private:
 		// either the WANIP namespace or the WANPPP namespace
 		std::string service_namespace;
 
-		aux::noexcept_movable<aux::vector<mapping_t, port_mapping_t>> mapping;
+		aux::vector<mapping_t, port_mapping_t> mapping;
 
 		// this is the hostname, port and path
 		// component of the url or the control_url
@@ -300,7 +303,7 @@ private:
 
 		bool disabled = false;
 
-		mutable std::shared_ptr<http_connection> upnp_connection;
+		mutable std::shared_ptr<aux::http_connection> upnp_connection;
 
 #if TORRENT_USE_ASSERTS
 		int magic = 1337;
@@ -339,17 +342,17 @@ private:
 
 	// used to resend udp packets in case
 	// they time out
-	deadline_timer m_broadcast_timer;
+	aux::deadline_timer m_broadcast_timer;
 
 	// timer used to refresh mappings
-	deadline_timer m_refresh_timer;
+	aux::deadline_timer m_refresh_timer;
 
 	// this timer fires one second after the last UPnP response. This is the
 	// point where we assume we have received most or all SSDP responses. If we
 	// are ignoring non-routers and at this point we still haven't received a
 	// response from a router UPnP device, we override the ignoring behavior and
 	// map them anyway.
-	deadline_timer m_map_timer;
+	aux::deadline_timer m_map_timer;
 
 	bool m_disabled = false;
 	bool m_closing = false;
@@ -363,7 +366,7 @@ private:
 	std::string m_device;
 
 #if TORRENT_USE_SSL
-	ssl::context m_ssl_ctx;
+	aux::ssl::context m_ssl_ctx;
 #endif
 
 	aux::listen_socket_handle m_listen_handle;

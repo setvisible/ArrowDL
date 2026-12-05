@@ -60,17 +60,18 @@ see LICENSE file.
 
 namespace libtorrent {
 
-	struct torrent;
-	struct torrent_peer;
 	struct disk_interface;
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
 	struct peer_plugin;
 #endif
+}
 
-namespace aux {
+namespace libtorrent::aux {
 
 	struct session_interface;
+	struct torrent;
+	struct torrent_peer;
 
 	struct min_value_t {};
 	static const min_value_t min_value{};
@@ -92,15 +93,14 @@ namespace aux {
 		milliseconds32 m_time_diff;
 	};
 
-	template <typename T>
-	T clamp_assign(int const v)
+	template <typename T, typename U>
+	T clamp_assign(U const v)
 	{
 		auto const limit = std::numeric_limits<T>::max();
 		if (v < 0) return 0;
-		if (v > int(limit)) return limit;
+		if (v > U(limit)) return limit;
 		return static_cast<T>(v);
 	}
-}
 
 	struct pending_block
 	{
@@ -152,10 +152,10 @@ namespace aux {
 		counters* stats_counters;
 		disk_interface* disk_thread;
 		io_context* ios;
-		std::weak_ptr<torrent> tor;
+		std::weak_ptr<aux::torrent> tor;
 		aux::socket_type s;
 		tcp::endpoint endp;
-		torrent_peer* peerinfo;
+		aux::torrent_peer* peerinfo;
 		peer_id our_peer_id;
 	};
 
@@ -163,7 +163,7 @@ namespace aux {
 	{
 		// if tor is set, this is an outgoing connection
 		peer_connection_hot_members(
-			std::weak_ptr<torrent> t
+			std::weak_ptr<aux::torrent> t
 			, aux::session_interface& ses
 			, aux::session_settings const& sett)
 			: m_torrent(std::move(t))
@@ -196,7 +196,7 @@ namespace aux {
 		// the first cache line) and make the constructor
 		// take a raw pointer. torrent objects should always
 		// outlive their peers
-		std::weak_ptr<torrent> m_torrent;
+		std::weak_ptr<aux::torrent> m_torrent;
 
 	public:
 
@@ -246,13 +246,6 @@ namespace aux {
 		bool m_ignore_stats:1;
 	};
 
-	enum class connection_type : std::uint8_t
-	{
-		bittorrent,
-		url_seed,
-		http_seed
-	};
-
 	using request_flags_t = flags::bitfield_flag<std::uint8_t, struct request_flags_tag>;
 
 	struct TORRENT_EXTRA_EXPORT peer_connection
@@ -264,7 +257,7 @@ namespace aux {
 		, std::enable_shared_from_this<peer_connection>
 	{
 	friend struct invariant_access;
-	friend struct torrent;
+	friend struct aux::torrent;
 	friend struct cork;
 
 		// explicitly disallow assignment, to silence msvc warning
@@ -292,14 +285,14 @@ namespace aux {
 
 		~peer_connection() override;
 
-		void set_peer_info(torrent_peer* pi) override
+		void set_peer_info(aux::torrent_peer* pi) override
 		{
 			TORRENT_ASSERT(m_peer_info == nullptr || pi == nullptr );
 			TORRENT_ASSERT(pi != nullptr || m_disconnect_started);
 			m_peer_info = pi;
 		}
 
-		torrent_peer* peer_info_struct() const override
+		aux::torrent_peer* peer_info_struct() const override
 		{ return m_peer_info; }
 
 		// this is called when the peer object is created, in case
@@ -445,7 +438,7 @@ namespace aux {
 		// may be zero if the connection is an incoming connection
 		// and it hasn't received enough information to determine
 		// which torrent it should be associated with
-		std::weak_ptr<torrent> associated_torrent() const
+		std::weak_ptr<aux::torrent> associated_torrent() const
 		{ return m_torrent; }
 
 		// get the info hash associated with this peer
@@ -453,7 +446,7 @@ namespace aux {
 		// on which protocol version this connection is using
 		sha1_hash associated_info_hash() const;
 
-		stat const& statistics() const override { return m_statistics; }
+		aux::stat const& statistics() const override { return m_statistics; }
 		void add_stat(std::int64_t downloaded, std::int64_t uploaded) override;
 		void sent_bytes(int bytes_payload, int bytes_protocol);
 		void received_bytes(int bytes_payload, int bytes_protocol);
@@ -468,6 +461,10 @@ namespace aux {
 		aux::socket_type& get_socket() { return m_socket; }
 		tcp::endpoint const& remote() const override { return m_remote; }
 		tcp::endpoint local_endpoint() const override { return m_local; }
+
+		// this is for peer_alerts. It's either an IP endpoint or an i2p
+		// destination hash
+		peer_endpoint_t remote_endpoint() const;
 
 #if TORRENT_USE_I2P
 		std::string const& destination() const override;
@@ -543,9 +540,9 @@ namespace aux {
 #ifndef TORRENT_DISABLE_LOGGING
 		bool should_log(peer_log_alert::direction_t direction) const final;
 		void peer_log(peer_log_alert::direction_t direction
-			, char const* event, char const* fmt, ...) const noexcept final TORRENT_FORMAT(4,5);
+			, peer_log_alert::event_t event, char const* fmt, ...) const noexcept final TORRENT_FORMAT(4,5);
 		void peer_log(peer_log_alert::direction_t direction
-			, char const* event) const noexcept;
+			, peer_log_alert::event_t event) const noexcept;
 #endif
 
 		// the message handlers are called
@@ -602,8 +599,8 @@ namespace aux {
 		// if the block was already time-critical, it returns false.
 		bool make_time_critical(piece_block const& block);
 
-		static constexpr request_flags_t time_critical = 0_bit;
-		static constexpr request_flags_t busy = 1_bit;
+		static inline constexpr request_flags_t time_critical = 0_bit;
+		static inline constexpr request_flags_t busy = 1_bit;
 
 		// adds a block to the request queue
 		// returns true if successful, false otherwise
@@ -738,6 +735,14 @@ namespace aux {
 				, span<span<char const>>());
 		}
 
+		// true if hit_send_barrier() mutates the buffers it is handed, i.e. the
+		// payload is transformed in place on its way out. Such a connection
+		// cannot send a disk buffer the disk subsystem may hand out to someone
+		// else, so its reads need disk_interface::force_copy. Recorded by the
+		// derived class whenever its send path changes state, rather than
+		// polled, since only the derived class knows when that happens
+		bool mutates_send_buffer() const { return m_mutates_send_buffer; }
+
 		void attach_to_torrent(info_hash_t const& ih);
 
 		bool validate_piece_request(peer_request const& p) const;
@@ -770,8 +775,10 @@ namespace aux {
 		void fill_send_buffer();
 		void on_disk_read_complete(disk_buffer_holder buffer
 			, storage_error const& error, peer_request const&, time_point issue_time);
-		void on_disk_write_complete(storage_error const& error
-			, peer_request const&, std::shared_ptr<torrent>);
+		void on_disk_write_complete(storage_error const& error,
+			peer_request const&,
+			std::shared_ptr<aux::torrent>,
+			std::uint8_t picker_gen);
 		void on_seed_mode_hashed(piece_index_t piece
 			, sha1_hash const& piece_hash, aux::vector<sha256_hash> const& block_hashes
 			, storage_error const& error);
@@ -801,7 +808,7 @@ namespace aux {
 		// this peer's peer info struct. This may
 		// be 0, in case the connection is incoming
 		// and hasn't been added to a torrent yet.
-		torrent_peer* m_peer_info;
+		aux::torrent_peer* m_peer_info;
 
 		// stats counters
 		counters& m_counters;
@@ -815,7 +822,7 @@ namespace aux {
 	public:
 		// upload and download channel state
 		// enum from peer_info::bw_state
-		bandwidth_state_flags_t m_channel_state[2];
+		aux::array<bandwidth_state_flags_t, 2> m_channel_state;
 
 	protected:
 		aux::receive_buffer m_recv_buffer;
@@ -1002,7 +1009,7 @@ namespace aux {
 		// this peer
 		// TODO: factor this out into its own class with a virtual interface
 		// torrent and session should implement this interface
-		stat m_statistics;
+		aux::stat m_statistics;
 
 		// the number of outstanding bytes expected
 		// to be received by extensions
@@ -1179,6 +1186,10 @@ namespace aux {
 		// outstanding requests need to increase at the same pace to keep up.
 		bool m_slow_start:1;
 
+		// set by the derived class while its send path transforms buffers in
+		// place. See mutates_send_buffer()
+		bool m_mutates_send_buffer:1;
+
 #if TORRENT_USE_ASSERTS
 	public:
 		bool m_in_constructor = true;
@@ -1190,6 +1201,9 @@ namespace aux {
 		// this is true while there is an outstanding
 		// async write job on the socket
 		bool m_socket_is_writing = false;
+		// true while a loop over m_requests that erases from it is running.
+		// Used to catch re-entrant mutation invalidating its iterators
+		bool m_iterating_requests = false;
 		bool is_single_thread() const;
 #endif
 	};

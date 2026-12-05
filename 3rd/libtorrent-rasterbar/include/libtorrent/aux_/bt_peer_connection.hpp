@@ -34,10 +34,10 @@ see LICENSE file.
 #include "libtorrent/aux_/piece_block_progress.hpp"
 #include "libtorrent/config.hpp"
 #include "libtorrent/aux_/pe_crypto.hpp"
-#include "libtorrent/io.hpp"
+#include "libtorrent/aux_/io_bytes.hpp"
 #include "libtorrent/aux_/hash_picker.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
 	struct TORRENT_EXTRA_EXPORT ut_pex_peer_store
@@ -79,10 +79,12 @@ namespace libtorrent {
 			// metadata_msg = 2,
 			upload_only_msg = 3,
 			holepunch_msg = 4,
-			// recommend_msg = 5,
-			// comment_msg = 6,
+			// i2p_pex_msg = 5,
 			dont_have_msg = 7,
 			share_mode_msg = 8
+
+			// recommend_msg = x,
+			// comment_msg = x,
 		};
 
 		~bt_peer_connection() override;
@@ -244,6 +246,16 @@ namespace libtorrent {
 
 		void maybe_send_hash_request();
 
+		// hash responses refer to files by "pieces root", which files with
+		// identical content share. Returns the file of the outstanding hash
+		// request the response matches, or the first file with the root
+		file_index_t file_for_hash_response(file_storage const& fs,
+			sha256_hash const& root,
+			int base,
+			int index,
+			int count,
+			int proof_layers) const;
+
 		// DHT extension
 		void write_dht_port(int listen_port);
 
@@ -317,7 +329,6 @@ namespace libtorrent {
 #endif
 
 	public:
-
 		// these functions encrypt the send buffer if m_rc4_encrypted
 		// is true, otherwise it passes the call to the
 		// peer_connection functions of the same names

@@ -27,10 +27,13 @@ set(SOURCES
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/disabled_disk_io.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/disk_buffer_holder.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/disk_buffer_pool.cpp
-    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/disk_interface.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/disk_cache.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/disk_completed_queue.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/disk_io_thread_pool.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/disk_job.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/disk_job_fence.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/disk_job_pool.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/disk_tick_thread.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/drive_info.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/entry.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/enum_net.cpp
@@ -38,9 +41,9 @@ set(SOURCES
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/escape_string.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/ffs.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/file.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/file_pool_impl.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/file_progress.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/file_storage.cpp
-    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/file_view_pool.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/fingerprint.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/generate_peer_id.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/gzip.cpp
@@ -49,8 +52,8 @@ set(SOURCES
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/hex.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/http_connection.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/http_parser.cpp
-    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/http_seed_connection.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/http_tracker_connection.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/i2p_pex.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/i2p_stream.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/identify_client.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/instantiate_connection.cpp
@@ -66,7 +69,6 @@ set(SOURCES
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/merkle_tree.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/mmap.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/mmap_disk_io.cpp
-    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/mmap_disk_job.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/mmap_storage.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/natpmp.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/packet_buffer.cpp
@@ -85,6 +87,9 @@ set(SOURCES
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/posix_disk_io.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/posix_part_file.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/posix_storage.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/pread_disk_io.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/pread_storage.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/precomputed_block_hashes.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/proxy_base.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/proxy_settings.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/puff.cpp
@@ -92,8 +97,11 @@ set(SOURCES
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/read_resume_data.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/receive_buffer.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/request_blocks.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/resolve_duplicate_filenames.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/resolve_links.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/resolver.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/rtc_signaling.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/rtc_stream.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/session.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/session_call.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/session_handle.cpp
@@ -122,6 +130,7 @@ set(SOURCES
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/torrent_peer.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/torrent_peer_allocator.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/torrent_status.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/tracker_list.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/tracker_manager.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/truncate.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/udp_socket.cpp
@@ -133,8 +142,12 @@ set(SOURCES
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/version.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/web_connection_base.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/web_peer_connection.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/web_seed_entry.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/websocket_stream.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/websocket_tracker_connection.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/write_resume_data.cpp
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/xml_parse.cpp
+    ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/back_pressure.cpp
 
     # extensions
     ${CMAKE_SOURCE_DIR}/3rd/libtorrent-rasterbar/src/smart_ban.cpp

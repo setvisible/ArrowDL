@@ -18,6 +18,7 @@ see LICENSE file.
 #include <vector>
 #include <unordered_set>
 #include <unordered_map>
+#include <map>
 #include <ctime>
 #include <cstdint>
 
@@ -118,8 +119,8 @@ namespace aux {
 			not_a_symlink = (1 << 15) - 1,
 		};
 
-		static constexpr aux::path_index_t no_path{(1 << 30) - 1};
-		static constexpr aux::path_index_t path_is_absolute{(1 << 30) - 2};
+		static inline constexpr aux::path_index_t no_path{(1 << 30) - 1};
+		static inline constexpr aux::path_index_t path_is_absolute{(1 << 30) - 2};
 
 		// the offset of this file inside the torrent
 		std::uint64_t offset:48;
@@ -192,6 +193,8 @@ namespace aux {
 	// hidden
 	using file_flags_t = flags::bitfield_flag<std::uint8_t, struct file_flags_tag>;
 
+TORRENT_VERSION_NAMESPACE_4
+
 	// The ``file_storage`` class represents a file list and the piece
 	// size. Everything necessary to interpret a regular bittorrent storage
 	// file structure.
@@ -239,10 +242,10 @@ namespace aux {
 
 #if TORRENT_ABI_VERSION == 1
 		using flags_t = file_flags_t;
-		TORRENT_DEPRECATED static constexpr file_flags_t pad_file = 0_bit;
-		TORRENT_DEPRECATED static constexpr file_flags_t attribute_hidden = 1_bit;
-		TORRENT_DEPRECATED static constexpr file_flags_t attribute_executable = 2_bit;
-		TORRENT_DEPRECATED static constexpr file_flags_t attribute_symlink = 3_bit;
+		TORRENT_DEPRECATED static inline constexpr file_flags_t pad_file = 0_bit;
+		TORRENT_DEPRECATED static inline constexpr file_flags_t attribute_hidden = 1_bit;
+		TORRENT_DEPRECATED static inline constexpr file_flags_t attribute_executable = 2_bit;
+		TORRENT_DEPRECATED static inline constexpr file_flags_t attribute_symlink = 3_bit;
 #endif
 
 		// allocates space for ``num_files`` in the internal file list. This can
@@ -301,29 +304,57 @@ namespace aux {
 		// The overloads that take an `error_code` reference will report failures
 		// via that variable, otherwise `system_error` is thrown.
 #ifndef BOOST_NO_EXCEPTIONS
+#if TORRENT_ABI_VERSION < 4
+		TORRENT_DEPRECATED
 		void add_file_borrow(string_view filename
 			, std::string const& path, std::int64_t file_size
-			, file_flags_t file_flags = {}, char const* filehash = nullptr
+			, file_flags_t file_flags, char const* filehash
 			, std::int64_t mtime = 0, string_view symlink_path = string_view()
+			, char const* root_hash = nullptr);
+#endif
+		void add_file_borrow(string_view filename
+			, std::string const& path, std::int64_t file_size
+			, file_flags_t file_flags = {}, std::int64_t mtime = 0
+			, string_view symlink_path = string_view()
 			, char const* root_hash = nullptr);
 		void add_file(std::string const& path, std::int64_t file_size
 			, file_flags_t file_flags = {}
 			, std::time_t mtime = 0, string_view symlink_path = string_view()
 			, char const* root_hash = nullptr);
 #endif // BOOST_NO_EXCEPTIONS
+#if TORRENT_ABI_VERSION < 4
+		TORRENT_DEPRECATED
 		void add_file_borrow(error_code& ec, string_view filename
 			, std::string const& path, std::int64_t file_size
-			, file_flags_t file_flags = {}, char const* filehash = nullptr
+			, file_flags_t file_flags, char const* filehash
 			, std::int64_t mtime = 0, string_view symlink_path = string_view()
+			, char const* root_hash = nullptr);
+#endif
+		// these overloads report failures through the ``ec`` reference
+		// rather than throwing. ``add_file_borrow()`` does not copy the
+		// ``filename`` string; it is borrowed by reference and the caller
+		// must keep it alive for the lifetime of this ``file_storage``
+		// object. This is useful when constructing the file list from a
+		// memory-mapped .torrent file.
+		void add_file_borrow(error_code& ec, string_view filename
+			, std::string const& path, std::int64_t file_size
+			, file_flags_t file_flags = {}, std::int64_t mtime = 0
+			, string_view symlink_path = string_view()
 			, char const* root_hash = nullptr);
 		void add_file(error_code& ec, std::string const& path, std::int64_t file_size
 			, file_flags_t file_flags = {}
 			, std::time_t mtime = 0, string_view symlink_path = string_view()
 			, char const* root_hash = nullptr);
 
+#if TORRENT_ABI_VERSION < 4
 		// renames the file at ``index`` to ``new_filename``. Keep in mind
 		// that filenames are expected to be UTF-8 encoded.
+		TORRENT_DEPRECATED
 		void rename_file(file_index_t index, std::string const& new_filename);
+
+		// internal
+		void rename_file_impl(file_index_t index, std::string const& new_filename);
+#endif
 
 #if TORRENT_ABI_VERSION == 1
 #include "libtorrent/aux_/disable_deprecation_warnings_push.hpp"
@@ -405,7 +436,11 @@ namespace aux {
 		index_range<file_index_t> file_range() const noexcept;
 
 		// returns the total number of bytes all the files in this torrent spans
+		// including pad files
 		std::int64_t total_size() const { return m_total_size; }
+
+		// returns the sum of all non pad file sizes
+		std::int64_t size_on_disk() const { return m_size_on_disk; }
 
 		// set and get the number of pieces in the torrent
 		void set_num_pieces(int n) { m_num_pieces = n; }
@@ -456,16 +491,21 @@ namespace aux {
 		// swap all content of *this* with *ti*.
 		void swap(file_storage& ti) noexcept;
 
-		// arrange files and padding to match the canonical form required
-		// by BEP 52
+#if TORRENT_ABI_VERSION < 4
+		TORRENT_DEPRECATED
 		void canonicalize();
+#endif
 
-		// These functions are used to query attributes of files at
-		// a given index.
-		//
+#if TORRENT_ABI_VERSION < 4
 		// The ``hash()`` is a SHA-1 hash of the file, or 0 if none was
 		// provided in the torrent file. This can potentially be used to
 		// join a bittorrent network with other file sharing networks.
+		TORRENT_DEPRECATED
+		sha1_hash hash(file_index_t index) const;
+#endif
+
+		// These functions are used to query attributes of files at
+		// a given index.
 		//
 		// ``root()`` returns the SHA-256 merkle tree root of the specified file,
 		// in case this is a v2 torrent. Otherwise returns zeros.
@@ -489,10 +529,12 @@ namespace aux {
 		// ``file_path()`` returns the path (inside the torrent file) with
 		// the filename appended.
 		//
+		// ``symlink()`` returns the path the file at ``index`` is a symlink
+		// to. If the file is not a symlink, the returned string is empty.
+		//
 		// ``file_offset()`` returns the byte offset within the torrent file
 		// where this file starts. It can be used to map the file to a piece
 		// index (given the piece size).
-		sha1_hash hash(file_index_t index) const;
 		sha256_hash root(file_index_t index) const;
 		char const* root_ptr(file_index_t const index) const;
 		std::string symlink(file_index_t index) const;
@@ -513,42 +555,48 @@ namespace aux {
 		int file_num_blocks(file_index_t index) const;
 		index_range<piece_index_t::diff_type> file_piece_range(file_index_t) const;
 
-		// index of first piece node in the merkle tree
-		int file_first_piece_node(file_index_t index) const;
-		int file_first_block_node(file_index_t index) const;
+		// index of first piece node in the merkle tree. There's no need for
+		// clients to call these.
+		TORRENT_DEPRECATED int file_first_piece_node(file_index_t index) const;
+		TORRENT_DEPRECATED int file_first_block_node(file_index_t index) const;
 
-		// returns the crc32 hash of file_path(index)
-		std::uint32_t file_path_hash(file_index_t index, std::string const& save_path) const;
+		// internal
+		// returns the crc32 hash of file_path(index). There's no need for
+		// clients to call it.
+		TORRENT_DEPRECATED std::uint32_t file_path_hash(
+			file_index_t index, std::string const& save_path) const;
 
+		// internal
 		// this will add the CRC32 hash of all directory entries to the table. No
 		// filename will be included, just directories. Every depth of directories
 		// are added separately to allow test for collisions with files at all
 		// levels. i.e. if one path in the torrent is ``foo/bar/baz``, the CRC32
 		// hashes for ``foo``, ``foo/bar`` and ``foo/bar/baz`` will be added to
-		// the set.
-		void all_path_hashes(std::unordered_set<std::uint32_t>& table) const;
+		// the set. There's no need for clients to call it.
+		TORRENT_DEPRECATED void all_path_hashes(std::unordered_set<std::uint32_t>& table) const;
 
 		// the file is a pad file. It's required to contain zeros
 		// at it will not be saved to disk. Its purpose is to make
 		// the following file start on a piece boundary.
-		static constexpr file_flags_t flag_pad_file = 0_bit;
+		static inline constexpr file_flags_t flag_pad_file = 0_bit;
 
 		// this file has the hidden attribute set. This is primarily
 		// a windows attribute
-		static constexpr file_flags_t flag_hidden = 1_bit;
+		static inline constexpr file_flags_t flag_hidden = 1_bit;
 
 		// this file has the executable attribute set.
-		static constexpr file_flags_t flag_executable = 2_bit;
+		static inline constexpr file_flags_t flag_executable = 2_bit;
 
 		// this file is a symbolic link. It should have a link
 		// target string associated with it.
-		static constexpr file_flags_t flag_symlink = 3_bit;
+		static inline constexpr file_flags_t flag_symlink = 3_bit;
 
 		// internal
 		// returns all directories used in the torrent. Files in the torrent are
 		// located in one of these directories. This is not a tree, it's a flat
 		// list of all *leaf* directories. i.e. the union of the parent paths of
-		// all files.
+		// all files. There's no need for clients to call it.
+		TORRENT_DEPRECATED
 		aux::vector<std::string, aux::path_index_t> const& paths() const { return m_paths; }
 
 		// returns a bitmask of flags from file_flags_t that apply
@@ -560,16 +608,18 @@ namespace aux {
 		// torrent.
 		bool file_absolute_path(file_index_t index) const;
 
-		// returns the index of the file at the given offset in the torrent
+		// returns the index of the file at the given offset or piece in the torrent
 		file_index_t file_index_at_offset(std::int64_t offset) const;
 		file_index_t file_index_at_piece(piece_index_t piece) const;
+		file_index_t last_file_index_at_piece(piece_index_t piece) const;
 
 		// finds the file with the given root hash and returns its index
 		// if there is no file with the root hash, file_index_t{-1} is returned
 		file_index_t file_index_for_root(sha256_hash const& root_hash) const;
 
-		// returns the piece index the given file starts at
+		// returns the first or last piece index of the given file in the torrent
 		piece_index_t piece_index_at_file(file_index_t f) const;
+		piece_index_t last_piece_index_at_file(file_index_t f) const;
 
 #if TORRENT_USE_INVARIANT_CHECKS
 		// internal
@@ -612,8 +662,9 @@ namespace aux {
 
 		// validate any symlinks, to ensure they all point to
 		// other files or directories inside this storage. Any invalid symlinks
-		// are updated to point to themselves.
-		void sanitize_symlinks();
+		// are updated to point to themselves. There's no need for clients to
+		// call it.
+		TORRENT_DEPRECATED void sanitize_symlinks();
 
 		// returns true if this torrent contains v2 metadata.
 		bool v2() const { return m_v2; }
@@ -625,10 +676,22 @@ namespace aux {
 		// internal
 		void remove_tail_padding();
 
+	private:
+		friend struct renamed_files;
+
+#if TORRENT_ABI_VERSION < 4
 		// internal
 		void canonicalize_impl(bool backwards_compatible);
+#endif
 
-	private:
+		void add_file_borrow_impl(error_code& ec, string_view filename
+			, std::string const& path, std::int64_t const file_size
+			, file_flags_t const file_flags
+#if TORRENT_ABI_VERSION < 4
+			, char const* filehash
+#endif
+			, std::int64_t const mtime, string_view const symlink_path
+			, char const* root_hash);
 
 		std::string internal_file_path(file_index_t index) const;
 		file_index_t last_file() const noexcept;
@@ -646,12 +709,14 @@ namespace aux {
 		// v2 torrents
 		bool m_v2 = false;
 
+		// TODO: can we remove set_name?
 		void update_path_index(aux::file_entry& e, std::string const& path
 			, bool set_name = true);
 
 		// the list of files that this torrent consists of
 		aux::vector<aux::file_entry, file_index_t> m_files;
 
+#if TORRENT_ABI_VERSION < 4
 		// if there are sha1 hashes for each individual file there are as many
 		// entries in this array as the m_files array. Each entry in m_files has
 		// a corresponding hash pointer in this array. The reason to split it up
@@ -662,6 +727,7 @@ namespace aux {
 		// a non-owning pointer. It is the user's responsibility that the hash
 		// stays valid throughout the lifetime of this file_storage object.
 		aux::vector<char const*, file_index_t> m_file_hashes;
+#endif
 
 		// for files that are symlinks, the symlink
 		// path_index in the aux::file_entry indexes
@@ -687,6 +753,177 @@ namespace aux {
 
 		// the sum of all file sizes
 		std::int64_t m_total_size = 0;
+
+		// the sum of all non-pad file sizes
+		std::int64_t m_size_on_disk = 0;
+	};
+
+TORRENT_VERSION_NAMESPACE_4_END
+
+namespace aux {
+	struct rename_entry
+	{
+		enum mode_t {
+			// the string is the full path, to be appended to the torrent name
+			full_path,
+			// the string is a full path relative to the save path, not the torrent name
+			no_root_path,
+			// the string is an absolute path
+			absolute_path
+		};
+
+		mode_t mode;
+		std::string path;
+	};
+}
+
+	// this is a wrapper around file_storage for renaming files without having
+	// to mutate the file_storage object itself.
+	struct TORRENT_EXPORT renamed_files
+	{
+		// returns information about the file at ``index`` in ``fs``,
+		// honoring any rename recorded in this object.
+		// ``file_path()`` returns the full on-disk path (prepending
+		// ``save_path`` to relative paths). ``file_name()`` returns
+		// just the leaf filename. ``file_absolute_path()`` returns
+		// true if the recorded rename is an absolute path (in which
+		// case ``save_path`` is ignored).
+		std::string file_path(file_storage const& fs, file_index_t index, std::string const& save_path = "") const;
+		string_view file_name(file_storage const& fs, file_index_t index) const;
+		bool file_absolute_path(file_storage const& fs, file_index_t index) const;
+
+		// records that the file at ``index`` in ``fs`` should be
+		// renamed to ``new_filename`` on disk. The underlying
+		// ``file_storage`` is not modified.
+		void rename_file(file_storage const& fs, file_index_t index, std::string const& new_filename);
+
+		// bulk import or export the set of file renames recorded in
+		// this object. ``import_filenames()`` adds the given renames
+		// (dropping entries whose file index is out of range).
+		// ``export_filenames()`` returns the current renames as a map
+		// suitable for serializing and later passing back to
+		// ``import_filenames()``.
+		void import_filenames(file_storage const& fs, std::map<file_index_t, std::string> const& renamed_files);
+		std::map<file_index_t, std::string> export_filenames(file_storage const& fs) const;
+	private:
+		std::unordered_map<file_index_t, aux::rename_entry> m_renamed_files;
+	};
+
+	// a lightweight view that pairs a ``file_storage`` with the rename
+	// overrides in a ``renamed_files``. It exposes the read-only subset
+	// of ``file_storage`` that downstream code (e.g. the disk I/O
+	// backends) needs, with file paths automatically resolved through
+	// the rename layer.
+	struct TORRENT_EXPORT filenames
+	{
+		// construct a view over ``fs`` with the renames recorded in
+		// ``rf`` applied. Both references must outlive the view.
+		filenames(file_storage const& fs, renamed_files const& rf)
+			: m_files(fs)
+			, m_renames(rf)
+		{}
+
+		// returns the file flags for the file at ``index``
+		file_flags_t file_flags(file_index_t const index) const
+		{ return m_files.file_flags(index); }
+
+		// one past-the-end file index
+		file_index_t end_file() const noexcept { return m_files.end_file(); }
+
+		// returns true if the file at ``index`` is a pad file
+		bool pad_file_at(file_index_t const index) const { return m_files.pad_file_at(index); }
+
+		// returns the file size or file offset for the file at ``index``. The
+		// file offset is in the torrent space, of all files in the torrent, in
+		// the order they are defined.
+		std::int64_t file_size(file_index_t const index) const
+		{
+			return m_files.file_size(index);
+		}
+		std::int64_t file_offset(file_index_t const index) const
+		{
+			return m_files.file_offset(index);
+		}
+
+		// returns the on-disk path for the file at ``index``, applying
+		// any rename recorded in the underlying ``renamed_files``. If
+		// ``save_path`` is non-empty it is prepended to relative
+		// paths. ``file_absolute_path()`` returns true if the recorded
+		// rename is an absolute path (in which case ``save_path`` is
+		// ignored).
+		// file_name() returns the filename (the leaf, not the full path) for
+		// the file at ``index``, applying any rename recorded in the
+		// underlying ``renamed_files``.
+		std::string file_path(file_index_t const index, std::string const& save_path = "") const
+		{
+			return m_renames.file_path(m_files, index, save_path);
+		}
+		string_view file_name(file_index_t const index) const
+		{
+			return m_renames.file_name(m_files, index);
+		}
+		bool file_absolute_path(file_index_t const index) const
+		{
+			return m_renames.file_absolute_path(m_files, index);
+		}
+
+		// If the file at ``index`` is a symbolic link, its link target is returned.
+		// otherwise an empty string.
+		std::string symlink(file_index_t const index) const { return m_files.symlink(index); }
+
+		// all file indices in the underlying file_storage. Convenient in
+		// range-for loops.
+		index_range<file_index_t> file_range() const noexcept
+		{
+			return m_files.file_range();
+		}
+
+		// the number of files in the underlying file_storage, the
+		// number of pieces, and the one-past-the-end piece index.
+		int num_files() const noexcept { return m_files.num_files(); }
+		piece_index_t end_piece() const
+		{
+			return m_files.end_piece();
+		}
+		int num_pieces() const { return m_files.num_pieces(); }
+
+		// returns the list of file slices that make up the piece at
+		// ``piece``, starting at ``offset`` into the piece and
+		// covering ``size`` bytes. Each entry identifies one file and
+		// the byte range within it that contributes to the requested
+		// block.
+		std::vector<file_slice> map_block(piece_index_t const piece, std::int64_t const offset
+			, std::int64_t const size) const
+		{
+			return m_files.map_block(piece, offset, size);
+		}
+
+		// inverse of ``map_block()``: maps a byte range within the
+		// file at ``file`` (starting at ``offset``, of length
+		// ``size``) to a ``peer_request`` identifying the piece,
+		// piece-offset and length in torrent space.
+		peer_request map_file(file_index_t const file, std::int64_t const offset, int const size) const
+		{
+			return m_files.map_file(file, offset, size);
+		}
+
+		// returns the v2 merkle root (``pieces root``) for the file
+		// at ``index``. Returns a zero hash for v1-only torrents.
+		sha256_hash root(file_index_t const index) const
+		{
+			return m_files.root(index);
+		}
+
+		// the piece size, in bytes. All pieces have this size except
+		// the last, which may be shorter.
+		int piece_length() const
+		{
+			return m_files.piece_length();
+		}
+
+	private:
+		file_storage const& m_files;
+		renamed_files const& m_renames;
 	};
 
 namespace aux {
@@ -702,20 +939,32 @@ namespace aux {
 
 	// returns the piece range that entirely falls within the specified file. the
 	// end piece is one-past the last piece that entirely falls within the file.
-	// i.e. They can conveniently be used as loop boundaries. No edge partial
-	// pieces will be included.
-	TORRENT_EXTRA_EXPORT std::tuple<piece_index_t, piece_index_t>
-	file_piece_range_exclusive(file_storage const& fs, file_index_t file);
+	// i.e. the range can conveniently be iterated over. No edge partial pieces
+	// will be included.
+	// these are templated on the file-layout type so they accept both a
+	// file_storage and a filenames view (which exposes the same map_file(),
+	// file_size(), piece_length(), num_files() and num_pieces() members). the
+	// rename layer in filenames only affects file paths, not the piece layout,
+	// so the result is identical for either. The instantiations are defined in
+	// file_storage.cpp.
+	template <typename FileStorage>
+	TORRENT_EXTRA_EXPORT index_range<piece_index_t> file_piece_range_exclusive(
+		FileStorage const& fs, file_index_t file);
 
 	// returns the piece range of pieces that overlaps with the specified file.
-	// the end piece is one-past the last piece. i.e. They can conveniently be
-	// used as loop boundaries.
-	TORRENT_EXTRA_EXPORT std::tuple<piece_index_t, piece_index_t>
-	file_piece_range_inclusive(file_storage const& fs, file_index_t file);
+	// the end piece is one-past the last piece. i.e. the range can conveniently
+	// be iterated over.
+	template <typename FileStorage>
+	TORRENT_EXTRA_EXPORT index_range<piece_index_t> file_piece_range_inclusive(
+		FileStorage const& fs, file_index_t file);
 
-	TORRENT_EXTRA_EXPORT
-	std::int64_t size_on_disk(file_storage const& fs);
-
+	// only the instantiations explicitly defined in file_storage.cpp are used
+	extern template index_range<piece_index_t> file_piece_range_exclusive(
+		file_storage const&, file_index_t);
+	extern template index_range<piece_index_t> file_piece_range_inclusive(
+		file_storage const&, file_index_t);
+	extern template index_range<piece_index_t> file_piece_range_inclusive(
+		filenames const&, file_index_t);
 } // namespace aux
 } // namespace libtorrent
 

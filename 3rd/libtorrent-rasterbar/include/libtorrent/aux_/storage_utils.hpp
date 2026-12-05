@@ -14,42 +14,38 @@ see LICENSE file.
 #include <cstdint>
 #include <string>
 #include <functional>
+#include <vector>
 
 #include "libtorrent/config.hpp"
 #include "libtorrent/fwd.hpp"
 #include "libtorrent/span.hpp"
-#include "libtorrent/span.hpp"
 #include "libtorrent/units.hpp"
-#include "libtorrent/storage_defs.hpp" // for status_t
+#include "libtorrent/disk_interface.hpp" // for status_t
 #include "libtorrent/session_types.hpp"
 #include "libtorrent/error_code.hpp"
+#include "libtorrent/aux_/disk_job.hpp"
+#include "libtorrent/aux_/disk_io_thread_pool.hpp"
+#include "libtorrent/string_view.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	struct stat_cache;
 
-	// TODO: 3 remove this typedef, and use span<char const> for disk write
-	// operations
-	using iovec_t = span<char>;
-
-namespace aux {
-
-	// this is a read or write operation so that readwrite() knows
-	// what to do when it's actually touching the file
-	using fileop = std::function<int(file_index_t, std::int64_t, span<char>, storage_error&)>;
-
-	// this function is responsible for turning read and write operations in the
-	// torrent space (pieces) into read and write operations in the filesystem
-	// space (files on disk).
-	TORRENT_EXTRA_EXPORT int readwrite(file_storage const& files
-		, span<char> buf, piece_index_t piece, int offset
-		, storage_error& ec, fileop op);
+	// scratch space for copy_file(), reused across calls to avoid
+	// re-allocating (and, on POSIX, re-querying the filesystem block size
+	// for) the copy buffer for every file. Construct one instance per
+	// higher-level operation (e.g. once per move_storage() call, covering
+	// all its files) and pass it to every copy_file() call it makes
+	struct TORRENT_EXTRA_EXPORT copy_file_buffer
+	{
+		std::vector<char> buffer;
+	};
 
 	// moves the files in file_storage f from ``save_path`` to
 	// ``destination_save_path`` according to the rules defined by ``flags``.
 	// returns the status code and the new save_path.
 	TORRENT_EXTRA_EXPORT std::pair<status_t, std::string>
-	move_storage(file_storage const& f
+	move_storage(filenames const& f
 		, std::string save_path
 		, std::string const& destination_save_path
 		, std::function<void(std::string const&, lt::error_code&)> const& move_partfile
@@ -58,13 +54,26 @@ namespace aux {
 	// deletes the files on fs from save_path according to options. Options may
 	// opt to only delete the partfile
 	TORRENT_EXTRA_EXPORT void
-	delete_files(file_storage const& fs, std::string const& save_path
-		, std::string const& part_file_name, remove_flags_t options, storage_error& ec);
+	delete_files(filenames const& fs, std::string const& save_path
+		, std::string const& part_file, remove_flags_t options, storage_error& ec);
+
+	// renames the file at ``index`` to ``new_filename`` on disk (or, if the
+	// file doesn't exist on disk yet, just records the rename in
+	// ``renamed`` so it's created under the new name later). A rename that
+	// fails because the source and destination are on different
+	// filesystems falls back to copying the file and removing the
+	// original.
+	TORRENT_EXTRA_EXPORT void rename_file(file_storage const& fs,
+		renamed_files& renamed,
+		file_index_t index,
+		std::string const& new_filename,
+		std::string const& save_path,
+		storage_error& ec);
 
 	TORRENT_EXTRA_EXPORT bool
 	verify_resume_data(add_torrent_params const& rd
 		, aux::vector<std::string, file_index_t> const& links
-		, file_storage const& fs
+		, filenames const& fs
 		, aux::vector<download_priority_t, file_index_t> const& file_priority
 		, stat_cache& stat
 		, std::string const& save_path
@@ -73,7 +82,7 @@ namespace aux {
 	// given the save_path, stat all files on file_storage until one exists. If a
 	// file exists, return true, otherwise return false.
 	TORRENT_EXTRA_EXPORT bool has_any_file(
-		file_storage const& fs
+		filenames const& fs
 		, std::string const& save_path
 		, stat_cache& cache
 		, storage_error& ec);
@@ -83,7 +92,7 @@ namespace aux {
 	TORRENT_EXTRA_EXPORT int hash_zeroes(hasher& ph, std::int64_t size);
 
 	TORRENT_EXTRA_EXPORT void initialize_storage(
-		file_storage const& fs
+		filenames const& fs
 		, std::string const& save_path
 		, stat_cache& sc
 		, aux::vector<download_priority_t, file_index_t> const& file_priority
@@ -97,11 +106,57 @@ namespace aux {
 		, std::string const& link
 		, storage_error& ec);
 
-	TORRENT_EXTRA_EXPORT void move_file(std::string const& f
-		, std::string const& newf, storage_error& se);
+#if TORRENT_HAS_SYMLINK
+	// each leading ".." of target steps out of one directory of the link's
+	// path. The target only resolves as intended if none of those directories
+	// is a symlink on disk
+	TORRENT_EXTRA_EXPORT bool target_traverses_symlink(string_view target, string_view link);
+#endif
 
-	TORRENT_EXTRA_EXPORT void copy_file(std::string const& f
-		, std::string const& newf, storage_error& ec);
-}}
+	TORRENT_EXTRA_EXPORT void move_file(
+		std::string const& f, std::string const& newf, storage_error& se);
+
+	TORRENT_EXTRA_EXPORT void copy_file(
+		std::string const& f, std::string const& newf, storage_error& se, copy_file_buffer& buf);
+
+	// upper bound on how many job::read jobs collect_read_batch() merges into
+	// one read call, bounding the iovec array and the queue scan regardless
+	// of queue depth.
+	constexpr int max_read_batch_blocks = 128;
+
+	// pulls other queued job::read jobs with the same storage, piece and a
+	// contiguous offset into batch, stopping at the first non-matching job
+	// instead of scanning further, since an unbounded scan held the job
+	// mutex long enough to stall hash-thread dispatch and regress v2
+	// torrents. Safe to merge since every job here is a cache miss reading
+	// flushed, immutable data, so nothing races a buffered write. DiskJob
+	// only needs a `storage` member comparable via get().
+	// precondition: the job mutex must be held when this is called
+	template <typename DiskJob>
+	void collect_read_batch(DiskJob* first, disk_io_thread_pool& pool, jobqueue_t& batch)
+	{
+		auto const& fa = std::get<job::read>(first->action);
+		auto const storage = first->storage.get();
+		piece_index_t const piece = fa.piece;
+		std::int32_t end_offset = fa.offset + std::int32_t(fa.buffer_size);
+
+		pool.extract_matching(batch, max_read_batch_blocks - 1, [&](disk_job* j) {
+			if (j->get_type() != job_action_t::read)
+				return false;
+			if (j->flags & disk_job::aborted)
+				return false;
+			auto* const pj = static_cast<DiskJob*>(j);
+			if (pj->storage.get() != storage)
+				return false;
+			auto const& a = std::get<job::read>(j->action);
+			if (a.piece != piece)
+				return false;
+			if (a.offset != end_offset)
+				return false;
+			end_offset += std::int32_t(a.buffer_size);
+			return true;
+		});
+	}
+}
 
 #endif

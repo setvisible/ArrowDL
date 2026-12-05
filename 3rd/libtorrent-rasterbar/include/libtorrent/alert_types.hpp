@@ -38,12 +38,11 @@ see LICENSE file.
 #include "libtorrent/operations.hpp" // for operation_t enum
 #include "libtorrent/close_reason.hpp"
 #include "libtorrent/piece_block.hpp"
-#include "libtorrent/aux_/escape_string.hpp" // for convert_from_native
 #include "libtorrent/string_view.hpp"
 #include "libtorrent/aux_/stack_allocator.hpp"
 #include "libtorrent/aux_/noexcept_movable.hpp"
 #include "libtorrent/portmap.hpp" // for portmap_transport
-#include "libtorrent/aux_/tracker_manager.hpp" // for event_t
+#include "libtorrent/tracker_event.hpp" // for event_t enum
 #include "libtorrent/socket_type.hpp"
 #include "libtorrent/client_data.hpp"
 #include "libtorrent/peer_info.hpp" // for peer_info
@@ -69,6 +68,8 @@ namespace libtorrent {
 	TORRENT_DEPRECATED_EXPORT char const* operation_name(int op);
 #endif
 
+	using peer_endpoint_t = std::variant<aux::noexcept_movable<tcp::endpoint>, sha256_hash>;
+
 	// internal
 	TORRENT_EXPORT char const* alert_name(int alert_type);
 
@@ -76,7 +77,7 @@ namespace libtorrent {
 	constexpr int user_alert_id = 10000;
 
 	// this constant represents "max_alert_index" + 1
-	constexpr int num_alert_types = 105;
+	constexpr int num_alert_types = 108;
 
 	// internal
 	constexpr int abi_alert_count = 128;
@@ -97,14 +98,14 @@ namespace libtorrent {
 	{
 		// the total number of nodes and replacement nodes
 		// in the routing table
-		int num_nodes;
-		int num_replacements;
+		int num_nodes = 0;
+		int num_replacements = 0;
 
 		// number of seconds since last activity
-		int last_active;
+		int last_active = 0;
 	};
 
-TORRENT_VERSION_NAMESPACE_3
+TORRENT_VERSION_NAMESPACE_4
 
 	// This is a base class for alerts that are associated with a
 	// specific torrent. It contains a handle to the torrent.
@@ -128,12 +129,16 @@ TORRENT_VERSION_NAMESPACE_3
 		// alert is associated with.
 		torrent_handle handle;
 
-		char const* torrent_name() const;
+#if TORRENT_ABI_VERSION < 4
+		TORRENT_DEPRECATED char const* torrent_name() const;
+#endif
 
 	protected:
 		std::reference_wrapper<aux::stack_allocator const> m_alloc;
 	private:
+#if TORRENT_ABI_VERSION < 4
 		aux::allocation_slot m_name_idx;
+#endif
 #if TORRENT_ABI_VERSION == 1
 	public:
 		TORRENT_DEPRECATED std::string name;
@@ -146,7 +151,7 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT peer_alert(aux::stack_allocator& alloc, torrent_handle const& h,
-			tcp::endpoint const& i, peer_id const& pi);
+			peer_endpoint_t ep_, peer_id const& pi);
 		TORRENT_UNEXPORT peer_alert(peer_alert&& rhs) noexcept = default;
 
 #if TORRENT_ABI_VERSION == 1
@@ -155,11 +160,22 @@ TORRENT_VERSION_NAMESPACE_3
 
 		std::string message() const override;
 
-		// The peer's IP address and port.
-		aux::noexcept_movable<tcp::endpoint> endpoint;
+		enum endpoint_type_t : unsigned
+		{
+			ip_endpoint,
+			i2p_endpoint,
+		};
+
+		// The peer's endpoint, either IP address and port or i2p destination
+		// hash.
+		peer_endpoint_t ep;
 
 		// the peer ID, if known.
 		peer_id pid;
+
+#if TORRENT_ABI_VERSION < 4
+		aux::noexcept_movable<tcp::endpoint> endpoint;
+#endif
 
 #if TORRENT_ABI_VERSION == 1
 		// The peer's IP address and port.
@@ -174,7 +190,7 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT tracker_alert(aux::stack_allocator& alloc, torrent_handle const& h
-			, tcp::endpoint const& ep, string_view u);
+			, tcp::endpoint const& ep, protocol_version v, string_view u);
 
 #if TORRENT_ABI_VERSION == 1
 		TORRENT_DEPRECATED static int const alert_type = 2;
@@ -190,8 +206,10 @@ TORRENT_VERSION_NAMESPACE_3
 
 	private:
 		aux::allocation_slot m_url_idx;
-#if TORRENT_ABI_VERSION == 1
 	public:
+		// the bittorrent protocol version that was announced
+		protocol_version version;
+#if TORRENT_ABI_VERSION == 1
 		// The tracker URL
 		TORRENT_DEPRECATED std::string url;
 #endif
@@ -227,7 +245,7 @@ TORRENT_VERSION_NAMESPACE_3
 		TORRENT_UNEXPORT torrent_added_alert(aux::stack_allocator& alloc, torrent_handle const& h);
 
 		TORRENT_DEFINE_ALERT(torrent_added_alert, 3)
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 	};
 
@@ -262,7 +280,7 @@ TORRENT_VERSION_NAMESPACE_3
 			, torrent_handle const& h, info_hash_t const& ih, client_data_t userdata);
 
 		TORRENT_DEFINE_ALERT_PRIO(torrent_removed_alert, 4, alert_priority::critical)
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 #if TORRENT_ABI_VERSION < 3
 		TORRENT_DEPRECATED sha1_hash info_hash;
@@ -293,7 +311,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(read_piece_alert, 5, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::storage;
+		static inline constexpr alert_category_t static_category = alert_category::storage;
 		std::string message() const override;
 
 		error_code const error;
@@ -318,7 +336,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 #include "libtorrent/aux_/disable_deprecation_warnings_push.hpp"
 
-		static constexpr alert_category_t static_category =
+		static inline constexpr alert_category_t static_category =
 			alert_category::file_progress
 			PROGRESS_NOTIFICATION
 		;
@@ -340,7 +358,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(file_renamed_alert, 7, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::storage;
+		static inline constexpr alert_category_t static_category = alert_category::storage;
 		std::string message() const override;
 
 		// returns the new and previous file name, respectively.
@@ -375,7 +393,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(file_rename_failed_alert, 8, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::storage;
+		static inline constexpr alert_category_t static_category = alert_category::storage;
 
 		std::string message() const override;
 
@@ -482,7 +500,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(performance_alert, 9)
 
-		static constexpr alert_category_t static_category = alert_category::performance_warning;
+		static inline constexpr alert_category_t static_category = alert_category::performance_warning;
 
 		std::string message() const override;
 
@@ -499,7 +517,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(state_changed_alert, 10, alert_priority::high)
 
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 
 		std::string message() const override;
 
@@ -523,7 +541,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(tracker_error_alert, 11, alert_priority::high)
 
-		static constexpr alert_category_t static_category = alert_category::tracker | alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::tracker | alert_category::error;
 		std::string message() const override;
 
 		// This member says how many times in a row this tracker has failed.
@@ -551,9 +569,6 @@ TORRENT_VERSION_NAMESPACE_3
 		TORRENT_DEPRECATED int const status_code;
 		TORRENT_DEPRECATED std::string msg;
 #endif
-	public:
-		// the bittorrent protocol version that was announced
-		protocol_version version;
 	};
 
 	// This alert is triggered if the tracker reply contains a warning field.
@@ -568,7 +583,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(tracker_warning_alert, 12)
 
-		static constexpr alert_category_t static_category = alert_category::tracker | alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::tracker | alert_category::error;
 		std::string message() const override;
 
 		// the message associated with this warning
@@ -581,9 +596,6 @@ TORRENT_VERSION_NAMESPACE_3
 		// contains the warning message from the tracker.
 		TORRENT_DEPRECATED std::string msg;
 #endif
-	public:
-		// the bittorrent protocol version that was announced
-		protocol_version version;
 	};
 
 	// This alert is generated when a scrape request succeeds.
@@ -596,16 +608,13 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(scrape_reply_alert, 13, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::tracker;
+		static inline constexpr alert_category_t static_category = alert_category::tracker;
 		std::string message() const override;
 
 		// the data returned in the scrape response. These numbers
 		// may be -1 if the response was malformed.
 		int const incomplete;
 		int const complete;
-
-		// the bittorrent protocol version that was scraped
-		protocol_version version;
 	};
 
 	// If a scrape request fails, this alert is generated. This might be due
@@ -616,14 +625,14 @@ TORRENT_VERSION_NAMESPACE_3
 		// internal
 		TORRENT_UNEXPORT scrape_failed_alert(aux::stack_allocator& alloc
 			, torrent_handle const& h, tcp::endpoint const& ep
-			, string_view u, protocol_version v, error_code const& e);
+			, protocol_version v, string_view u, error_code const& e);
 		TORRENT_UNEXPORT scrape_failed_alert(aux::stack_allocator& alloc
 			, torrent_handle const& h, tcp::endpoint const& ep
-			, string_view u, string_view m);
+			, protocol_version v, string_view u, string_view m);
 
 		TORRENT_DEFINE_ALERT_PRIO(scrape_failed_alert, 14, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::tracker | alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::tracker | alert_category::error;
 		std::string message() const override;
 
 		// the error itself. This may indicate that the tracker sent an error
@@ -642,9 +651,6 @@ TORRENT_VERSION_NAMESPACE_3
 		// contains a message describing the error.
 		TORRENT_DEPRECATED std::string msg;
 #endif
-	public:
-		// the bittorrent protocol version that was scraped
-		protocol_version version;
 	};
 
 	// This alert is only for informational purpose. It is generated when a tracker announce
@@ -659,16 +665,13 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(tracker_reply_alert, 15)
 
-		static constexpr alert_category_t static_category = alert_category::tracker;
+		static inline constexpr alert_category_t static_category = alert_category::tracker;
 		std::string message() const override;
 
 		// tells how many peers the tracker returned in this response. This is
 		// not expected to be greater than the ``num_want`` settings. These are not necessarily
 		// all new peers, some of them may already be connected.
 		int const num_peers;
-
-		// the bittorrent protocol version that was announced
-		protocol_version version;
 	};
 
 	// This alert is generated each time the DHT receives peers from a node. ``num_peers``
@@ -684,7 +687,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(dht_reply_alert, 16)
 
-		static constexpr alert_category_t static_category = alert_category::dht | alert_category::tracker;
+		static inline constexpr alert_category_t static_category = alert_category::dht | alert_category::tracker;
 		std::string message() const override;
 
 		int const num_peers;
@@ -702,14 +705,11 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(tracker_announce_alert, 17)
 
-		static constexpr alert_category_t static_category = alert_category::tracker;
+		static inline constexpr alert_category_t static_category = alert_category::tracker;
 		std::string message() const override;
 
 		// specifies what event was sent to the tracker. See event_t.
 		event_t const event;
-
-		// the bittorrent protocol version that is announced
-		protocol_version version;
 	};
 
 	// This alert is generated when a finished piece fails its hash check. You can get the handle
@@ -722,7 +722,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(hash_failed_alert, 18)
 
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 
 		piece_index_t const piece_index;
@@ -734,11 +734,11 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT peer_ban_alert(aux::stack_allocator& alloc, torrent_handle h
-			, tcp::endpoint const& ep, peer_id const& peer_id);
+			, peer_endpoint_t const& ep, peer_id const& peer_id);
 
 		TORRENT_DEFINE_ALERT(peer_ban_alert, 19)
 
-		static constexpr alert_category_t static_category = alert_category::peer;
+		static inline constexpr alert_category_t static_category = alert_category::peer;
 		std::string message() const override;
 	};
 
@@ -748,11 +748,11 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT peer_unsnubbed_alert(aux::stack_allocator& alloc, torrent_handle h
-			, tcp::endpoint const& ep, peer_id const& peer_id);
+			, peer_endpoint_t const& ep, peer_id const& peer_id);
 
 		TORRENT_DEFINE_ALERT(peer_unsnubbed_alert, 20)
 
-		static constexpr alert_category_t static_category = alert_category::peer;
+		static inline constexpr alert_category_t static_category = alert_category::peer;
 		std::string message() const override;
 	};
 
@@ -762,11 +762,11 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT peer_snubbed_alert(aux::stack_allocator& alloc, torrent_handle h
-			, tcp::endpoint const& ep, peer_id const& peer_id);
+			, peer_endpoint_t const& ep, peer_id const& peer_id);
 
 		TORRENT_DEFINE_ALERT(peer_snubbed_alert, 21)
 
-		static constexpr alert_category_t static_category = alert_category::peer;
+		static inline constexpr alert_category_t static_category = alert_category::peer;
 		std::string message() const override;
 	};
 
@@ -776,12 +776,12 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT peer_error_alert(aux::stack_allocator& alloc, torrent_handle const& h
-			, tcp::endpoint const& ep, peer_id const& peer_id, operation_t op
+			, peer_endpoint_t const& ep, peer_id const& peer_id, operation_t op
 			, error_code const& e);
 
 		TORRENT_DEFINE_ALERT(peer_error_alert, 22)
 
-		static constexpr alert_category_t static_category = alert_category::peer;
+		static inline constexpr alert_category_t static_category = alert_category::peer;
 		std::string message() const override;
 
 		// a 0-terminated string of the low-level operation that failed, or nullptr if
@@ -807,11 +807,11 @@ TORRENT_VERSION_NAMESPACE_3
 
 		// internal
 		TORRENT_UNEXPORT peer_connect_alert(aux::stack_allocator& alloc, torrent_handle h
-			, tcp::endpoint const& ep, peer_id const& peer_id, socket_type_t type, direction_t direction);
+			, peer_endpoint_t const& ep, peer_id const& peer_id, socket_type_t type, direction_t direction);
 
 		TORRENT_DEFINE_ALERT(peer_connect_alert, 23)
 
-		static constexpr alert_category_t static_category = alert_category::connect;
+		static inline constexpr alert_category_t static_category = alert_category::connect;
 		std::string message() const override;
 
 		// Tells you if the peer was incoming or outgoing
@@ -826,13 +826,13 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT peer_disconnected_alert(aux::stack_allocator& alloc
-			, torrent_handle const& h, tcp::endpoint const& ep
+			, torrent_handle const& h, peer_endpoint_t const& ep
 			, peer_id const& peer_id, operation_t op, socket_type_t type, error_code const& e
 			, close_reason_t r);
 
 		TORRENT_DEFINE_ALERT(peer_disconnected_alert, 24)
 
-		static constexpr alert_category_t static_category = alert_category::connect;
+		static inline constexpr alert_category_t static_category = alert_category::connect;
 		std::string message() const override;
 
 		// the kind of socket this peer was connected over
@@ -861,13 +861,13 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT invalid_request_alert(aux::stack_allocator& alloc
-			, torrent_handle const& h, tcp::endpoint const& ep
+			, torrent_handle h, peer_endpoint_t const& ep
 			, peer_id const& peer_id, peer_request const& r
 			, bool we_have, bool peer_interested, bool withheld);
 
 		TORRENT_DEFINE_ALERT(invalid_request_alert, 25)
 
-		static constexpr alert_category_t static_category = alert_category::peer;
+		static inline constexpr alert_category_t static_category = alert_category::peer;
 		std::string message() const override;
 
 		// the request we received from the peer
@@ -896,7 +896,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(torrent_finished_alert, 26, alert_priority::high)
 
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 	};
 
@@ -916,7 +916,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 #include "libtorrent/aux_/disable_deprecation_warnings_push.hpp"
 
-		static constexpr alert_category_t static_category =
+		static inline constexpr alert_category_t static_category =
 			alert_category::piece_progress
 			PROGRESS_NOTIFICATION
 		;
@@ -933,13 +933,13 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT request_dropped_alert(aux::stack_allocator& alloc, torrent_handle h
-			, tcp::endpoint const& ep, peer_id const& peer_id, int block_num
+			, peer_endpoint_t const& ep, peer_id const& peer_id, int block_num
 			, piece_index_t piece_num);
 
 		TORRENT_DEFINE_ALERT(request_dropped_alert, 28)
 
 #include "libtorrent/aux_/disable_deprecation_warnings_push.hpp"
-		static constexpr alert_category_t static_category =
+		static inline constexpr alert_category_t static_category =
 			alert_category::block_progress
 			| alert_category::peer
 			PROGRESS_NOTIFICATION
@@ -957,13 +957,13 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT block_timeout_alert(aux::stack_allocator& alloc, torrent_handle h
-			, tcp::endpoint const& ep, peer_id const& peer_id, int block_num
+			, peer_endpoint_t const& ep, peer_id const& peer_id, int block_num
 			, piece_index_t piece_num);
 
 		TORRENT_DEFINE_ALERT(block_timeout_alert, 29)
 
 #include "libtorrent/aux_/disable_deprecation_warnings_push.hpp"
-		static constexpr alert_category_t static_category =
+		static inline constexpr alert_category_t static_category =
 			alert_category::block_progress
 			| alert_category::peer
 			PROGRESS_NOTIFICATION
@@ -981,13 +981,13 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT block_finished_alert(aux::stack_allocator& alloc, torrent_handle h
-			, tcp::endpoint const& ep, peer_id const& peer_id, int block_num
+			, peer_endpoint_t const& ep, peer_id const& peer_id, int block_num
 			, piece_index_t piece_num);
 
 		TORRENT_DEFINE_ALERT(block_finished_alert, 30)
 
 #include "libtorrent/aux_/disable_deprecation_warnings_push.hpp"
-		static constexpr alert_category_t static_category =
+		static inline constexpr alert_category_t static_category =
 			alert_category::block_progress
 			PROGRESS_NOTIFICATION
 		;
@@ -1004,13 +1004,13 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT block_downloading_alert(aux::stack_allocator& alloc, torrent_handle h
-			, tcp::endpoint const& ep
+			, peer_endpoint_t const& ep
 			, peer_id const& peer_id, int block_num, piece_index_t piece_num);
 
 		TORRENT_DEFINE_ALERT(block_downloading_alert, 31)
 
 #include "libtorrent/aux_/disable_deprecation_warnings_push.hpp"
-		static constexpr alert_category_t static_category =
+		static inline constexpr alert_category_t static_category =
 			alert_category::block_progress
 			PROGRESS_NOTIFICATION
 		;
@@ -1030,12 +1030,12 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT unwanted_block_alert(aux::stack_allocator& alloc, torrent_handle h
-			, tcp::endpoint const& ep
+			, peer_endpoint_t const& ep
 			, peer_id const& peer_id, int block_num, piece_index_t piece_num);
 
 		TORRENT_DEFINE_ALERT(unwanted_block_alert, 32)
 
-		static constexpr alert_category_t static_category = alert_category::peer;
+		static inline constexpr alert_category_t static_category = alert_category::peer;
 		std::string message() const override;
 
 		int const block_index;
@@ -1055,7 +1055,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(storage_moved_alert, 33, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::storage;
+		static inline constexpr alert_category_t static_category = alert_category::storage;
 		std::string message() const override;
 
 		// the path the torrent was moved to and from, respectively.
@@ -1082,7 +1082,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(storage_moved_failed_alert, 34, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::storage;
+		static inline constexpr alert_category_t static_category = alert_category::storage;
 		std::string message() const override;
 
 		error_code const error;
@@ -1114,7 +1114,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(torrent_deleted_alert, 35, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::storage;
+		static inline constexpr alert_category_t static_category = alert_category::storage;
 		std::string message() const override;
 
 #if TORRENT_ABI_VERSION < 3
@@ -1138,7 +1138,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(torrent_delete_failed_alert, 36, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::storage
+		static inline constexpr alert_category_t static_category = alert_category::storage
 			| alert_category::error;
 		std::string message() const override;
 
@@ -1170,7 +1170,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(save_resume_data_alert, 37, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::storage;
+		static inline constexpr alert_category_t static_category = alert_category::storage;
 		std::string message() const override;
 
 		// the ``params`` object is populated with the torrent file whose resume
@@ -1198,7 +1198,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(save_resume_data_failed_alert, 38, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::storage
+		static inline constexpr alert_category_t static_category = alert_category::storage
 			| alert_category::error;
 		std::string message() const override;
 
@@ -1220,7 +1220,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(torrent_paused_alert, 39, alert_priority::high)
 
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 	};
 
@@ -1233,7 +1233,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(torrent_resumed_alert, 40, alert_priority::high)
 
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 	};
 
@@ -1246,7 +1246,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(torrent_checked_alert, 41, alert_priority::high)
 
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 	};
 
@@ -1261,7 +1261,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(url_seed_alert, 42)
 
-		static constexpr alert_category_t static_category = alert_category::peer | alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::peer | alert_category::error;
 		std::string message() const override;
 
 		// the error the web seed encountered. If this is not set, the server
@@ -1299,7 +1299,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(file_error_alert, 43, alert_priority::high)
 
-		static constexpr alert_category_t static_category = alert_category::status
+		static inline constexpr alert_category_t static_category = alert_category::status
 			| alert_category::error
 			| alert_category::storage;
 		std::string message() const override;
@@ -1336,7 +1336,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(metadata_failed_alert, 44)
 
-		static constexpr alert_category_t static_category = alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::error;
 		std::string message() const override;
 
 		// indicates what failed when parsing the metadata. This error is
@@ -1346,28 +1346,37 @@ TORRENT_VERSION_NAMESPACE_3
 
 	// This alert is generated when the metadata has been completely received and the torrent
 	// can start downloading. It is not generated on torrents that are started with metadata, but
-	// only those that needs to download it from peers (when utilizing the libtorrent extension).
+	// only those that needs to download it from peers (via ut_metadata).
 	//
 	// There are no additional data members in this alert.
 	//
-	// Typically, when receiving this alert, you would want to save the torrent file in order
-	// to load it back up again when the session is restarted. Here's an example snippet of
-	// code to do that:
-	//
+	// Typically, when receiving this alert, you would want to trigger saving
+	// its resume data. You do that by calling save_resume_data() on the torrent
+	// handle, like this:
 	// .. code:: c++
 	//
 	//	torrent_handle h = alert->handle;
-	//	std::shared_ptr<torrent_info const> ti = h.torrent_file();
-	//	create_torrent ct(*ti);
-	//	entry te = ct.generate();
-	//	std::vector<char> buffer;
-	//	bencode(std::back_inserter(buffer), te);
-	//	FILE* f = fopen((to_hex(ti->info_hashes().get_best().to_string()) + ".torrent").c_str(), "wb+");
-	//	if (f) {
-	//		fwrite(&buffer[0], 1, buffer.size(), f);
-	//		fclose(f);
-	//	}
+	//	h.save_resume_data(torrent_handle::save_info_dict);
 	//
+	// In the handler for the save_resume_alert, you can save the resume data
+	// but also a copy of torrent file:
+	// .. code:: c++
+	//
+	//	save_resume_data_alert* alert = ...;
+	//	std::vector<char> buf = write_resume_data_buf(alert->params);
+	//	std::ofstream f("resume-data");
+	//	f.write(buf.data(), buf.size());
+	//
+	// If writing a .torrent file that may be a v2 torrent and may not yet have
+	// downloaded the piece layers from its peers, you need to specify the
+	// allow_missing_piece_layer flag.
+	//
+	// .. code: c++
+	//
+	//	std::vector<char> buf = write_torrent_file_buf(alert->params
+	//	    , write_flags::allow_missing_piece_layer);
+	//	std::ofstream f("resume-data");
+	//	f.write(buf.data(), buf.size());
 	struct TORRENT_EXPORT metadata_received_alert final : torrent_alert
 	{
 		// internal
@@ -1376,7 +1385,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(metadata_received_alert, 45)
 
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 	};
 
@@ -1394,7 +1403,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(udp_error_alert, 46)
 
-		static constexpr alert_category_t static_category = alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::error;
 		std::string message() const override;
 
 		// the source address associated with the error (if any)
@@ -1418,7 +1427,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(external_ip_alert, 47)
 
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 
 		// the IP address that is believed to be our external IP
@@ -1469,7 +1478,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(listen_failed_alert, 48, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::status | alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::status | alert_category::error;
 		std::string message() const override;
 
 		// the network device libtorrent attempted to listen on, or the IP address
@@ -1551,7 +1560,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(listen_succeeded_alert, 49, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 
 		// the address libtorrent ended up listening on. This address
@@ -1588,7 +1597,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(portmap_error_alert, 50)
 
-		static constexpr alert_category_t static_category = alert_category::port_mapping
+		static inline constexpr alert_category_t static_category = alert_category::port_mapping
 			| alert_category::error;
 		std::string message() const override;
 
@@ -1624,7 +1633,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(portmap_alert, 51)
 
-		static constexpr alert_category_t static_category = alert_category::port_mapping;
+		static inline constexpr alert_category_t static_category = alert_category::port_mapping;
 		std::string message() const override;
 
 		// refers to the mapping index of the port map that failed, i.e.
@@ -1670,7 +1679,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(portmap_log_alert, 52)
 
-		static constexpr alert_category_t static_category = alert_category::port_mapping_log;
+		static inline constexpr alert_category_t static_category = alert_category::port_mapping_log;
 		std::string message() const override;
 
 		portmap_transport const map_transport;
@@ -1706,7 +1715,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(fastresume_rejected_alert, 53, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::status
+		static inline constexpr alert_category_t static_category = alert_category::status
 			| alert_category::error;
 		std::string message() const override;
 
@@ -1744,11 +1753,11 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT peer_blocked_alert(aux::stack_allocator& alloc, torrent_handle const& h
-			, tcp::endpoint const& ep, int r);
+			, peer_endpoint_t const& ep, int r);
 
 		TORRENT_DEFINE_ALERT(peer_blocked_alert, 54)
 
-		static constexpr alert_category_t static_category = alert_category::ip_block;
+		static inline constexpr alert_category_t static_category = alert_category::ip_block;
 		std::string message() const override;
 
 		enum reason_t
@@ -1778,7 +1787,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(dht_announce_alert, 55)
 
-		static constexpr alert_category_t static_category = alert_category::dht;
+		static inline constexpr alert_category_t static_category = alert_category::dht;
 		std::string message() const override;
 
 		aux::noexcept_movable<address> ip;
@@ -1795,7 +1804,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(dht_get_peers_alert, 56)
 
-		static constexpr alert_category_t static_category = alert_category::dht;
+		static inline constexpr alert_category_t static_category = alert_category::dht;
 		std::string message() const override;
 
 		sha1_hash info_hash;
@@ -1813,11 +1822,11 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT stats_alert(aux::stack_allocator& alloc, torrent_handle const& h, int interval
-			, stat const& s);
+			, aux::stat const& s);
 
 		TORRENT_DEFINE_ALERT(stats_alert, 57)
 
-		static constexpr alert_category_t static_category = alert_category::stats;
+		static inline constexpr alert_category_t static_category = alert_category::stats;
 		std::string message() const override;
 
 		enum stats_channel
@@ -1872,7 +1881,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(cache_flushed_alert, 58, alert_priority::high)
 
-		static constexpr alert_category_t static_category = alert_category::storage;
+		static inline constexpr alert_category_t static_category = alert_category::storage;
 	};
 
 #if TORRENT_ABI_VERSION == 1
@@ -1891,7 +1900,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(anonymous_mode_alert, 59)
 
-		static constexpr alert_category_t static_category = alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::error;
 		std::string message() const override;
 
 		enum kind_t
@@ -1917,11 +1926,11 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT lsd_peer_alert(aux::stack_allocator& alloc, torrent_handle const& h
-			, tcp::endpoint const& i);
+			, peer_endpoint_t const& i);
 
 		TORRENT_DEFINE_ALERT(lsd_peer_alert, 60)
 
-		static constexpr alert_category_t static_category = alert_category::peer;
+		static inline constexpr alert_category_t static_category = alert_category::peer;
 		std::string message() const override;
 	};
 
@@ -1932,11 +1941,11 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT trackerid_alert(aux::stack_allocator& alloc, torrent_handle const& h
-			, tcp::endpoint const& ep , string_view u, const std::string& id);
+			, tcp::endpoint const& ep, protocol_version v, string_view u, const std::string& id);
 
 		TORRENT_DEFINE_ALERT(trackerid_alert, 61)
 
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 
 		// The tracker ID returned by the tracker
@@ -1959,7 +1968,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(dht_bootstrap_alert, 62)
 
-		static constexpr alert_category_t static_category = alert_category::dht;
+		static inline constexpr alert_category_t static_category = alert_category::dht;
 		std::string message() const override;
 	};
 
@@ -1975,7 +1984,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(torrent_error_alert, 64, alert_priority::high)
 
-		static constexpr alert_category_t static_category = alert_category::error | alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::error | alert_category::status;
 		std::string message() const override;
 
 		// specifies which error the torrent encountered.
@@ -2006,7 +2015,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(torrent_need_cert_alert, 65, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 #if TORRENT_ABI_VERSION == 1
 		TORRENT_DEPRECATED error_code const error;
@@ -2027,7 +2036,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(incoming_connection_alert, 66)
 
-		static constexpr alert_category_t static_category = alert_category::peer;
+		static inline constexpr alert_category_t static_category = alert_category::peer;
 		std::string message() const override;
 
 		// tells you what kind of socket the connection was accepted
@@ -2054,7 +2063,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(add_torrent_alert, 67, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 
 		// This contains copies of the most important fields from the original
@@ -2091,7 +2100,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(state_update_alert, 68, alert_priority::high)
 
-		static constexpr alert_category_t static_category = alert_category::status;
+		static inline constexpr alert_category_t static_category = alert_category::status;
 		std::string message() const override;
 
 		// contains the torrent status of all torrents that changed since last
@@ -2110,7 +2119,7 @@ TORRENT_VERSION_NAMESPACE_3
 			, error_code const& ec);
 		TORRENT_DEFINE_ALERT(mmap_cache_alert, 69)
 
-		static constexpr alert_category_t static_category = alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::error;
 		std::string message() const override;
 
 		error_code const error;
@@ -2143,7 +2152,7 @@ TORRENT_VERSION_NAMESPACE_3
 #include "libtorrent/aux_/disable_warnings_pop.hpp"
 #endif
 
-		static constexpr alert_category_t static_category = {};
+		static inline constexpr alert_category_t static_category = {};
 		std::string message() const override;
 
 		// An array are a mix of *counters* and *gauges*, which meanings can be
@@ -2176,7 +2185,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(dht_error_alert, 73)
 
-		static constexpr alert_category_t static_category = alert_category::error | alert_category::dht;
+		static inline constexpr alert_category_t static_category = alert_category::error | alert_category::dht;
 		std::string message() const override;
 
 		// the error code
@@ -2207,7 +2216,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(dht_immutable_item_alert, 74, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::dht;
+		static inline constexpr alert_category_t static_category = alert_category::dht;
 
 		std::string message() const override;
 
@@ -2230,7 +2239,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(dht_mutable_item_alert, 75, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::dht;
+		static inline constexpr alert_category_t static_category = alert_category::dht;
 		std::string message() const override;
 
 		// the public key that was looked up
@@ -2271,7 +2280,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(dht_put_alert, 76)
 
-		static constexpr alert_category_t static_category = alert_category::dht;
+		static inline constexpr alert_category_t static_category = alert_category::dht;
 		std::string message() const override;
 
 		// the target hash the item was stored under if this was an *immutable*
@@ -2300,7 +2309,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(i2p_alert, 77)
 
-		static constexpr alert_category_t static_category = alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::error;
 		std::string message() const override;
 
 		// the error that occurred in the i2p SAM connection
@@ -2318,7 +2327,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(dht_outgoing_get_peers_alert, 78)
 
-		static constexpr alert_category_t static_category = alert_category::dht;
+		static inline constexpr alert_category_t static_category = alert_category::dht;
 		std::string message() const override;
 
 		// the info_hash of the torrent we're looking for peers for.
@@ -2349,7 +2358,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(log_alert, 79)
 
-		static constexpr alert_category_t static_category = alert_category::session_log;
+		static inline constexpr alert_category_t static_category = alert_category::session_log;
 		std::string message() const override;
 
 		// returns the log message
@@ -2378,7 +2387,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(torrent_log_alert, 80)
 
-		static constexpr alert_category_t static_category = alert_category::torrent_log;
+		static inline constexpr alert_category_t static_category = alert_category::torrent_log;
 		std::string message() const override;
 
 		// returns the log message
@@ -2402,7 +2411,7 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// describes whether this log refers to in-flow or out-flow of the
 		// peer. The exception is ``info`` which is neither incoming or outgoing.
-		enum direction_t
+		enum direction_t : std::uint8_t
 		{
 			incoming_message,
 			outgoing_message,
@@ -2411,20 +2420,176 @@ TORRENT_VERSION_NAMESPACE_3
 			info
 		};
 
+		enum event_t : std::uint8_t {
+			tracker_response, // responses from trackers
+			allowed, // log related to sending the ALLOWED (fast) message
+			seed,
+			cancel_all_requests,
+			short_lived_disconnect,
+			graceful_pause,
+			request_time,
+			connection,
+			set_peer_class,
+			peer_class,
+			local_endpoint,
+			update_interest,
+			init,
+			received, // incoming piece
+			attach,
+			construct,
+			encryption,
+			extensions,
+			upload_only,
+			share_mode,
+			send_barrier,
+			piece_picker,
+			duplicate_peer,
+			duplicate_peer_resolution,
+			super_seeding,
+			merging_requests,
+			predictive_have,
+			banning_peer,
+			choking_peer,
+			torrent,
+			optimistic_unchoke,
+			max_out_queue_size,
+			update_queue_size,
+			last_activity,
+			mutual_no_interest,
+			slow_start,
+			send_buffer_watermark,
+			torrent_aborted,
+			piece_failed,
+			request_bandwidth,
+			assign_bandwidth,
+			waiting_for_disk,
+			close_reason,
+
+			// protocol errors
+			peer_error,
+			no_handshake,
+			no_request,
+			piece_request_timed_out,
+			invalid_cancel,
+			invalid_request,
+			invalid_piece,
+			invalid_suggest,
+			invalid_have,
+			invalid_allowed_fast,
+			exception,
+
+			// NAT hole punching
+			holepunch,
+			holepunch_mode,
+
+			// socket buffers
+			send_buffer_depleted,
+			available,
+			grow_buffer,
+
+			// socket I/O
+			async_write,
+			async_read,
+			sync_read,
+			cannot_write,
+			cannot_read,
+			on_receive_data,
+			on_send_data,
+			wrote,
+			read,
+			corked_write,
+
+			// file I/O
+			file_async_write,
+			file_async_write_complete,
+			file_async_read,
+			file_async_read_complete,
+			seed_mode_file_async_hash,
+			seed_mode_file_hash,
+			disk_buffer, // disk write buffer
+			on_files_checked,
+
+			// socket level
+			open,
+			bind,
+			socket_buffer,
+			set_non_blocking,
+			set_dscp,
+			async_connect,
+			connection_failed,
+			connection_closed,
+			closing_connection,
+			connect_failed,
+			on_connected,
+			connection_established,
+
+			// metadata transfer
+			ut_metadata,
+			on_metadata,
+
+			// peer exchange
+			pex,
+			pex_diff,
+			pex_full,
+			i2p_pex,
+			i2p_pex_diff,
+			i2p_pex_full,
+
+			// web seed
+			web_seed,
+			save_restart_data,
+			restart_data,
+			location,
+			missing_file,
+			receive_bytes,
+			status,
+			invalid_http_response,
+			chunked_encoding,
+			incoming_payload,
+			incoming_zeroes,
+			pop_request,
+			handle_padfile,
+
+			// messages
+			allowed_fast,
+			have_none,
+			have_all,
+			have,
+			dont_have,
+			dht_port,
+			cancel,
+			reject,
+			interested,
+			not_interested,
+			keepalive,
+			choke,
+			unchoke,
+			suggest_piece,
+			bitfield,
+			request,
+			handshake,
+			hash_request,
+			hashes,
+			hash_reject,
+			extension_message,
+			extended_handshake,
+			piece,
+		};
+
 		// internal
 		TORRENT_UNEXPORT peer_log_alert(aux::stack_allocator& alloc, torrent_handle const& h
-			, tcp::endpoint const& i, peer_id const& pi
+			, peer_endpoint_t const& ep, peer_id const& pi
 			, peer_log_alert::direction_t dir
-			, char const* event, char const* fmt, va_list v);
+			, event_t event, char const* fmt, va_list v);
 
 		TORRENT_DEFINE_ALERT(peer_log_alert, 81)
 
-		static constexpr alert_category_t static_category = alert_category::peer_log;
+		static inline constexpr alert_category_t static_category = alert_category::peer_log;
 		std::string message() const override;
 
-		// string literal indicating the kind of event. For messages, this is the
+		// enum indicating the kind of event. For messages, this is the
 		// message name.
-		char const* event_type;
+		event_t event_type;
 
 		direction_t direction;
 
@@ -2451,7 +2616,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(lsd_error_alert, 82)
 
-		static constexpr alert_category_t static_category = alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::error;
 		std::string message() const override;
 
 		// the local network the corresponding local service discovery is running
@@ -2521,7 +2686,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(dht_stats_alert, 83)
 
-		static constexpr alert_category_t static_category = {};
+		static inline constexpr alert_category_t static_category = {};
 		std::string message() const override;
 
 		// a vector of the currently running DHT lookups.
@@ -2547,9 +2712,9 @@ TORRENT_VERSION_NAMESPACE_3
 		// internal
 		TORRENT_UNEXPORT incoming_request_alert(aux::stack_allocator& alloc
 			, peer_request r, torrent_handle h
-			, tcp::endpoint const& ep, peer_id const& peer_id);
+			, peer_endpoint_t const& ep, peer_id const& peer_id);
 
-		static constexpr alert_category_t static_category = alert_category::incoming_request;
+		static inline constexpr alert_category_t static_category = alert_category::incoming_request;
 		TORRENT_DEFINE_ALERT(incoming_request_alert, 84)
 
 		std::string message() const override;
@@ -2575,7 +2740,7 @@ TORRENT_VERSION_NAMESPACE_3
 		TORRENT_UNEXPORT dht_log_alert(aux::stack_allocator& alloc
 			, dht_module_t m, char const* fmt, va_list v);
 
-		static constexpr alert_category_t static_category = alert_category::dht_log;
+		static inline constexpr alert_category_t static_category = alert_category::dht_log;
 		TORRENT_DEFINE_ALERT(dht_log_alert, 85)
 
 		std::string message() const override;
@@ -2603,7 +2768,7 @@ TORRENT_VERSION_NAMESPACE_3
 		TORRENT_UNEXPORT dht_pkt_alert(aux::stack_allocator& alloc, span<char const> buf
 			, dht_pkt_alert::direction_t d, udp::endpoint const& ep);
 
-		static constexpr alert_category_t static_category = alert_category::dht_log;
+		static inline constexpr alert_category_t static_category = alert_category::dht_log;
 		TORRENT_DEFINE_ALERT(dht_pkt_alert, 86)
 
 		std::string message() const override;
@@ -2640,7 +2805,7 @@ TORRENT_VERSION_NAMESPACE_3
 			, sha1_hash const& ih
 			, std::vector<tcp::endpoint> const& peers);
 
-		static constexpr alert_category_t static_category = alert_category::dht_operation;
+		static inline constexpr alert_category_t static_category = alert_category::dht_operation;
 		TORRENT_DEFINE_ALERT(dht_get_peers_reply_alert, 87)
 
 		std::string message() const override;
@@ -2678,7 +2843,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT_PRIO(dht_direct_response_alert, 88, alert_priority::critical)
 
-		static constexpr alert_category_t static_category = alert_category::dht;
+		static inline constexpr alert_category_t static_category = alert_category::dht;
 		std::string message() const override;
 
 		client_data_t userdata;
@@ -2706,35 +2871,35 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT picker_log_alert(aux::stack_allocator& alloc, torrent_handle const& h
-			, tcp::endpoint const& ep, peer_id const& peer_id, picker_flags_t flags
+			, peer_endpoint_t const& ep, peer_id const& peer_id, picker_flags_t flags
 			, span<piece_block const> blocks);
 
 		TORRENT_DEFINE_ALERT(picker_log_alert, 89)
 
-		static constexpr alert_category_t static_category = alert_category::picker_log;
+		static inline constexpr alert_category_t static_category = alert_category::picker_log;
 		std::string message() const override;
 
-		static constexpr picker_flags_t partial_ratio = 0_bit;
-		static constexpr picker_flags_t prioritize_partials = 1_bit;
-		static constexpr picker_flags_t rarest_first_partials = 2_bit;
-		static constexpr picker_flags_t rarest_first = 3_bit;
-		static constexpr picker_flags_t reverse_rarest_first = 4_bit;
-		static constexpr picker_flags_t suggested_pieces = 5_bit;
-		static constexpr picker_flags_t prio_sequential_pieces = 6_bit;
-		static constexpr picker_flags_t sequential_pieces = 7_bit;
-		static constexpr picker_flags_t reverse_pieces = 8_bit;
-		static constexpr picker_flags_t time_critical = 9_bit;
-		static constexpr picker_flags_t random_pieces = 10_bit;
-		static constexpr picker_flags_t prefer_contiguous = 11_bit;
-		static constexpr picker_flags_t reverse_sequential = 12_bit;
-		static constexpr picker_flags_t backup1 = 13_bit;
-		static constexpr picker_flags_t backup2 = 14_bit;
-		static constexpr picker_flags_t end_game = 15_bit;
-		static constexpr picker_flags_t extent_affinity = 16_bit;
+		static inline constexpr picker_flags_t partial_ratio = 0_bit;
+		static inline constexpr picker_flags_t prioritize_partials = 1_bit;
+		static inline constexpr picker_flags_t rarest_first_partials = 2_bit;
+		static inline constexpr picker_flags_t rarest_first = 3_bit;
+		static inline constexpr picker_flags_t reverse_rarest_first = 4_bit;
+		static inline constexpr picker_flags_t suggested_pieces = 5_bit;
+		static inline constexpr picker_flags_t prio_sequential_pieces = 6_bit;
+		static inline constexpr picker_flags_t sequential_pieces = 7_bit;
+		static inline constexpr picker_flags_t reverse_pieces = 8_bit;
+		static inline constexpr picker_flags_t time_critical = 9_bit;
+		static inline constexpr picker_flags_t random_pieces = 10_bit;
+		static inline constexpr picker_flags_t prefer_contiguous = 11_bit;
+		static inline constexpr picker_flags_t reverse_sequential = 12_bit;
+		static inline constexpr picker_flags_t backup1 = 13_bit;
+		static inline constexpr picker_flags_t backup2 = 14_bit;
+		static inline constexpr picker_flags_t end_game = 15_bit;
+		static inline constexpr picker_flags_t extent_affinity = 16_bit;
 
 		// this is a bitmask of which features were enabled for this particular
 		// pick. The bits are defined in the picker_flags_t enum.
-		picker_flags_t const picker_flags;
+		picker_flags_t picker_flags;
 
 		std::vector<piece_block> blocks() const;
 
@@ -2753,7 +2918,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(session_error_alert, 90)
 
-		static constexpr alert_category_t static_category = alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::error;
 		std::string message() const override;
 
 		// The error code, if one is associated with this error
@@ -2776,7 +2941,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 		TORRENT_DEFINE_ALERT(dht_live_nodes_alert, 91)
 
-		static constexpr alert_category_t static_category = alert_category::dht;
+		static inline constexpr alert_category_t static_category = alert_category::dht;
 		std::string message() const override;
 
 		// the local DHT node's node-ID this routing table belongs to
@@ -2809,7 +2974,7 @@ TORRENT_VERSION_NAMESPACE_3
 		explicit TORRENT_UNEXPORT session_stats_header_alert(aux::stack_allocator& alloc);
 		TORRENT_DEFINE_ALERT(session_stats_header_alert, 92)
 
-		static constexpr alert_category_t static_category = {};
+		static inline constexpr alert_category_t static_category = {};
 		std::string message() const override;
 	};
 
@@ -2826,7 +2991,7 @@ TORRENT_VERSION_NAMESPACE_3
 			, std::vector<sha1_hash> const& samples
 			, std::vector<std::pair<sha1_hash, udp::endpoint>> const& nodes);
 
-		static constexpr alert_category_t static_category = alert_category::dht_operation;
+		static inline constexpr alert_category_t static_category = alert_category::dht_operation;
 		TORRENT_DEFINE_ALERT(dht_sample_infohashes_alert, 93)
 
 		std::string message() const override;
@@ -2863,7 +3028,7 @@ TORRENT_VERSION_NAMESPACE_3
 
 	private:
 		std::reference_wrapper<aux::stack_allocator> m_alloc;
-		int const m_num_samples;
+		int m_num_samples;
 		aux::allocation_slot m_samples_idx;
 		int m_v4_num_nodes = 0;
 		int m_v6_num_nodes = 0;
@@ -2879,13 +3044,13 @@ TORRENT_VERSION_NAMESPACE_3
 	{
 		// internal
 		TORRENT_UNEXPORT block_uploaded_alert(aux::stack_allocator& alloc, torrent_handle h
-			, tcp::endpoint const& ep, peer_id const& peer_id, int block_num
+			, peer_endpoint_t const& ep, peer_id const& peer_id, int block_num
 			, piece_index_t piece_num);
 
 		TORRENT_DEFINE_ALERT(block_uploaded_alert, 94)
 
 #include "libtorrent/aux_/disable_deprecation_warnings_push.hpp"
-		static constexpr alert_category_t static_category =
+		static inline constexpr alert_category_t static_category =
 			alert_category::upload
 			PROGRESS_NOTIFICATION
 		;
@@ -2907,7 +3072,7 @@ TORRENT_VERSION_NAMESPACE_3
 			, std::bitset<abi_alert_count> const&);
 		TORRENT_DEFINE_ALERT_PRIO(alerts_dropped_alert, 95, alert_priority::meta)
 
-		static constexpr alert_category_t static_category = alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::error;
 		std::string message() const override;
 
 		// a bitmask indicating which alerts were dropped. Each bit represents the
@@ -2926,7 +3091,7 @@ TORRENT_VERSION_NAMESPACE_3
 			, tcp::endpoint const& ep, operation_t operation, error_code const& ec);
 		TORRENT_DEFINE_ALERT(socks5_alert, 96)
 
-		static constexpr alert_category_t static_category = alert_category::error;
+		static inline constexpr alert_category_t static_category = alert_category::error;
 		std::string message() const override;
 
 		// the error
@@ -2960,27 +3125,30 @@ TORRENT_VERSION_NAMESPACE_3
 		operation_t op;
 	};
 
-TORRENT_VERSION_NAMESPACE_3_END
+TORRENT_VERSION_NAMESPACE_4_END
 
-	// this alert may be posted when the initial checking of resume data and files
-	// on disk (just existence, not piece hashes) completes. If a file belonging
-	// to the torrent is found on disk, but is larger than the file in the
-	// torrent, that's when this alert is posted.
-	// the client may want to call truncate_files() in that case, or perhaps
-	// interpret it as a sign that some other file is in the way, that shouldn't
-	// be overwritten.
-	struct TORRENT_EXPORT oversized_file_alert final : torrent_alert
-	{
-		// internal
-		explicit oversized_file_alert(aux::stack_allocator& alloc, torrent_handle h);
-		TORRENT_DEFINE_ALERT(oversized_file_alert, 98)
+// this alert may be posted when the initial checking of resume data and files
+// on disk (just existence, not piece hashes) completes. If a file belonging
+// to the torrent is found on disk, but is larger than the file in the
+// torrent, that's when this alert is posted.
+// the client may want to call truncate_files() in that case, or perhaps
+// interpret it as a sign that some other file is in the way, that shouldn't
+// be overwritten. If files in the torrent have been renamed, pass a
+// filenames view (built from torrent_handle::get_renamed_files()) rather
+// than the torrent_info's file_storage directly, to truncate the files at
+// their current on-disk paths.
+struct TORRENT_EXPORT oversized_file_alert final : torrent_alert
+{
+	// internal
+	explicit oversized_file_alert(aux::stack_allocator& alloc, torrent_handle h);
+	TORRENT_DEFINE_ALERT(oversized_file_alert, 98)
 
-		static constexpr alert_category_t static_category = alert_category::storage;
-		std::string message() const override;
+	static constexpr alert_category_t static_category = alert_category::storage;
+	std::string message() const override;
 
-		// hidden
-		file_index_t reserved;
-	};
+	// hidden
+	file_index_t reserved;
+};
 
 	// this alert is posted when two separate torrents (magnet links) resolve to
 	// the same torrent, thus causing the same torrent being added twice. In
@@ -2988,7 +3156,6 @@ TORRENT_VERSION_NAMESPACE_3_END
 	// as the error code. This alert is posted containing the metadata. For more
 	// information, see BitTorrent-v2-torrents_.
 	// The torrent this alert originated from was the one that downloaded the
-	//
 	// metadata (i.e. the `handle` member from the torrent_alert base class).
 	struct TORRENT_EXPORT torrent_conflict_alert final : torrent_alert
 	{
@@ -3087,6 +3254,53 @@ TORRENT_VERSION_NAMESPACE_3_END
 
 		// list of trackers and their status for the torrent
 		std::vector<announce_entry> trackers;
+	};
+
+	// posted when torrent_handle::post_file_priorities() is called
+	struct TORRENT_EXPORT file_priorities_alert final : torrent_alert
+	{
+		// internal
+		TORRENT_UNEXPORT file_priorities_alert(aux::stack_allocator& alloc, torrent_handle h
+			, aux::vector<download_priority_t, file_index_t> p);
+		TORRENT_DEFINE_ALERT_PRIO(file_priorities_alert, 105, alert_priority::critical)
+
+		static constexpr alert_category_t static_category = alert_category::status;
+		std::string message() const override;
+
+		// the download priority of each file in the torrent
+		std::vector<download_priority_t> priorities;
+	};
+
+	// posted when torrent_handle::post_file_status() is called
+	struct TORRENT_EXPORT file_status_alert final : torrent_alert
+	{
+		// internal
+		TORRENT_UNEXPORT file_status_alert(aux::stack_allocator& alloc, torrent_handle h
+			, std::vector<open_file_state> s);
+		TORRENT_DEFINE_ALERT_PRIO(file_status_alert, 106, alert_priority::critical)
+
+		static constexpr alert_category_t static_category = alert_category::status;
+		std::string message() const override;
+
+		// the open-file state of each currently open file in the torrent.
+		// Files that are not open are not included. Each entry's ``file_index``
+		// field identifies which file it refers to.
+		std::vector<open_file_state> state;
+	};
+
+	// This alert is generated when libtorrent internally bans an IP address.
+	// The banned IP address can be accessed through the ``banned_address`` member.
+	struct TORRENT_EXPORT ip_ban_alert final : alert
+	{
+		// internal
+		TORRENT_UNEXPORT ip_ban_alert(aux::stack_allocator& alloc, address const& addr);
+		TORRENT_DEFINE_ALERT(ip_ban_alert, 107)
+
+		static constexpr alert_category_t static_category = alert_category::ip_block;
+		std::string message() const override;
+
+		// the IP address that was banned
+		aux::noexcept_movable<address> banned_address;
 	};
 
 	// internal

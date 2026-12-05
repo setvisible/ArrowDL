@@ -17,7 +17,7 @@ see LICENSE file.
 #include "libtorrent/assert.hpp"
 #include "libtorrent/string_view.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	enum
 	{
@@ -43,6 +43,5 @@ namespace libtorrent {
 	TORRENT_EXTRA_EXPORT void xml_parse(string_view input
 		, std::function<void(int, string_view, string_view)> callback);
 }
-
 
 #endif

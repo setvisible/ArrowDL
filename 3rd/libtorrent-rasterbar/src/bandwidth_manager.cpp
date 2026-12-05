@@ -15,8 +15,7 @@ see LICENSE file.
 #include <climits>
 #endif
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
 
 	bandwidth_manager::bandwidth_manager(int channel)
 		: m_queued_bytes(0)
@@ -66,19 +65,20 @@ namespace aux {
 	// others will cut in front of the non-prioritized peers.
 	// this is used by web seeds
 	int bandwidth_manager::request_bandwidth(std::shared_ptr<bandwidth_socket> peer
-		, int const blk, int const priority, bandwidth_channel** chan, int const num_channels)
+		, int const blk, int const priority, span<bandwidth_channel*> channels)
 	{
 		INVARIANT_CHECK;
 		if (m_abort) return 0;
 
 		TORRENT_ASSERT(blk > 0);
 		TORRENT_ASSERT(priority > 0);
+		TORRENT_ASSERT(channels.size() <= bw_request::max_bandwidth_channels);
 
 		// if this assert is hit, the peer is requesting more bandwidth before
 		// being assigned bandwidth for an already outstanding request
 		TORRENT_ASSERT(!is_queued(peer.get()));
 
-		if (num_channels == 0)
+		if (channels.empty())
 		{
 			// the connection is not rate limited by any of its
 			// bandwidth channels, or it doesn't belong to any
@@ -89,10 +89,10 @@ namespace aux {
 
 		int k = 0;
 		bw_request bwr(std::move(peer), blk, priority);
-		for (int i = 0; i < num_channels; ++i)
+		for (auto const& c : channels)
 		{
-			if (chan[i]->need_queueing(blk))
-				bwr.channel[k++] = chan[i];
+			if (c->need_queueing(blk))
+				bwr.channel[k++] = c;
 		}
 
 		if (k == 0) return blk;
@@ -198,5 +198,4 @@ namespace aux {
 			queue.pop_back();
 		}
 	}
-}
 }

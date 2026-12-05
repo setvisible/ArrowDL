@@ -19,7 +19,7 @@ see LICENSE file.
 #include "libtorrent/aux_/parse_url.hpp"
 #include "libtorrent/aux_/udp_tracker_connection.hpp"
 #include "libtorrent/hex.hpp"
-#include "libtorrent/random.hpp"
+#include "libtorrent/aux_/random.hpp"
 #include "libtorrent/aux_/session_settings.hpp"
 #include "libtorrent/aux_/resolver_interface.hpp"
 #include "libtorrent/ip_filter.hpp"
@@ -28,12 +28,13 @@ see LICENSE file.
 #include "libtorrent/aux_/ip_helpers.hpp" // for is_v6
 #include "libtorrent/aux_/peer.hpp"
 #include "libtorrent/error_code.hpp"
+#include "libtorrent/aux_/string_util.hpp" // for is_i2p_url
 
 #ifndef TORRENT_DISABLE_LOGGING
-#include "libtorrent/socket_io.hpp"
+#include "libtorrent/aux_/socket_io.hpp"
 #endif
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	std::map<address, udp_tracker_connection::connection_cache_entry>
 		udp_tracker_connection::m_connection_cache;
@@ -71,6 +72,19 @@ namespace libtorrent {
 			tracker_connection::fail(ec, operation_t::parse_address);
 			return;
 		}
+
+#if TORRENT_USE_I2P
+		// TODO: the UDP tracker protocol cannot be carried over I2P here: I2P
+		// only exposes SAM STREAM (TCP-like) sessions in this codebase, not
+		// SAM DATAGRAM sessions, which would be required. Fail immediately,
+		// rather than leaking the .i2p hostname to the regular resolver.
+		if (is_i2p_url(tracker_req().url))
+		{
+			tracker_connection::fail(
+				error_code(errors::unsupported_url_protocol), operation_t::hostname_lookup);
+			return;
+		}
+#endif
 
 		aux::session_settings const& settings = m_man.settings();
 
@@ -119,9 +133,10 @@ namespace libtorrent {
 
 		if (i != m_endpoints.end()) m_endpoints.erase(i);
 
-		// if that was the last one, or the listen socket was closed
-		// fail the whole announce
-		if (m_endpoints.empty() || !tracker_req().outgoing_socket)
+		// if we were explicitly told to give up (as opposed to this
+		// particular endpoint failing), if that was the last endpoint, or
+		// if the listen socket was closed, fail the whole announce
+		if (ec == errors::announce_skipped || m_endpoints.empty() || !tracker_req().outgoing_socket)
 		{
 			tracker_connection::fail(ec, op, msg, interval, min_interval);
 			return;
@@ -355,8 +370,7 @@ namespace libtorrent {
 		if (m_transaction_id != transaction)
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-		if (cb) cb->debug_log("*** UDP_TRACKER_PACKET [ tid: %x ]"
-				, int(transaction));
+		if (cb) cb->debug_log("*** UDP_TRACKER_PACKET [ tid: %x ]", transaction);
 #endif
 			return false;
 		}
@@ -382,8 +396,7 @@ namespace libtorrent {
 
 #ifndef TORRENT_DISABLE_LOGGING
 		if (cb)
-			cb->debug_log("*** UDP_TRACKER_RESPONSE [ tid: %x ]"
-				, int(transaction));
+			cb->debug_log("*** UDP_TRACKER_RESPONSE [ tid: %x ]", transaction);
 #endif
 
 		switch (m_state)
@@ -556,7 +569,10 @@ namespace libtorrent {
 
 		tracker_response resp;
 
-		resp.interval = seconds32(aux::read_int32(buf));
+		// the interval is added to the current time. Limit it to a week, to not
+		// overflow
+		resp.interval = std::max(seconds32(std::min(aux::read_int32(buf), 7 * 24 * 60 * 60)),
+			seconds32(m_man.settings().get_int(settings_pack::min_announce_interval)));
 		resp.min_interval = seconds32(60);
 		resp.incomplete = aux::read_int32(buf);
 		resp.complete = aux::read_int32(buf);
@@ -579,6 +595,7 @@ namespace libtorrent {
 
 		if (!cb)
 		{
+			m_req_pending = false;
 			close();
 			return true;
 		}
@@ -613,6 +630,11 @@ namespace libtorrent {
 		std::transform(m_endpoints.begin(), m_endpoints.end(), std::back_inserter(ip_list)
 			, [](tcp::endpoint const& ep) { return ep.address(); } );
 
+		// about to report the response below; mark it as no longer pending
+		// first, so a fail() already posted (e.g. by
+		// tracker_manager::abort_all_requests() racing this response) finds
+		// nothing left to report when it runs.
+		m_req_pending = false;
 		cb->tracker_response(tracker_req(), m_target.address(), ip_list, resp);
 
 		close();
@@ -657,10 +679,13 @@ namespace libtorrent {
 		std::shared_ptr<request_callback> cb = requester();
 		if (!cb)
 		{
+			m_req_pending = false;
 			close();
 			return true;
 		}
 
+		// see the equivalent comment in on_announce_response()
+		m_req_pending = false;
 		cb->tracker_scrape_response(tracker_req()
 			, complete, incomplete, downloaded, -1);
 

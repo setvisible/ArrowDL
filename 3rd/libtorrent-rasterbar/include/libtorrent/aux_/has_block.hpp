@@ -14,7 +14,7 @@ see LICENSE file.
 #include "libtorrent/piece_block.hpp"
 #include "libtorrent/aux_/peer_connection.hpp" // for pending_block
 
-namespace libtorrent { namespace aux {
+namespace libtorrent::aux {
 
 	struct has_block
 	{
@@ -29,6 +29,6 @@ namespace libtorrent { namespace aux {
 		piece_block const& block;
 	};
 
-}}
+}
 
 #endif

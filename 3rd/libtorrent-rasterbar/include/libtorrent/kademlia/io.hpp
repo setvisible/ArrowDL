@@ -15,8 +15,7 @@ see LICENSE file.
 #include "libtorrent/kademlia/node_id.hpp"
 #include "libtorrent/aux_/socket_io.hpp"
 
-namespace libtorrent {
-namespace dht {
+namespace libtorrent::dht {
 
 	struct node_endpoint
 	{
@@ -37,7 +36,6 @@ namespace dht {
 		return ep;
 	}
 
-}
 }
 
 #endif

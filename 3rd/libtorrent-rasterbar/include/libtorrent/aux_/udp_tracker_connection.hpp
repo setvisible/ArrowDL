@@ -25,7 +25,7 @@ see LICENSE file.
 #include "libtorrent/span.hpp"
 #include "libtorrent/string_view.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	class TORRENT_EXTRA_EXPORT udp_tracker_connection: public tracker_connection
 	{

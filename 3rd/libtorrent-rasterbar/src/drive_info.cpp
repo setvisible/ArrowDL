@@ -36,6 +36,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <iostream>
 #include <thread>
 #include <string>
+#include <optional>
+#include <cstdint>
+#include <type_traits>
 
 #ifdef TORRENT_LINUX
 #include <sys/vfs.h>
@@ -47,8 +50,6 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <unistd.h>
 
 #include "libtorrent/aux_/file_descriptor.hpp"
-
-#include "libtorrent/optional.hpp"
 
 namespace {
 
@@ -65,19 +66,19 @@ private:
 	DIR* ptr;
 };
 
-boost::optional<std::string> read_file(char const* dev_name, char const* path)
+std::optional<std::string> read_file(char const* dev_name, char const* path)
 {
 	char p[300];
 	std::snprintf(p, sizeof(p), "/sys/block/%s/%s", dev_name, path);
 
 	lt::aux::file_descriptor f = ::open(p, 0);
 	if (f.fd() == -1)
-		return boost::none;
+		return std::nullopt;
 
 
 	auto size = ::read(f.fd(), p, sizeof(p));
 	if (size <= 0 || size > static_cast<decltype(size)>(sizeof(p)))
-		return boost::none;
+		return std::nullopt;
 
 	return std::string(p, std::size_t(size));
 }
@@ -88,8 +89,6 @@ boost::optional<std::string> read_file(char const* dev_name, char const* path)
 #include "libtorrent/aux_/windows.hpp"
 #include "libtorrent/aux_/path.hpp"
 #include "libtorrent/aux_/win_file_handle.hpp"
-
-#include "libtorrent/aux_/optional.hpp"
 
 #endif
 
@@ -102,22 +101,32 @@ drive_info get_drive_info(std::string const& path)
 	// make a conservative default assumption
 	drive_info const def = drive_info::spinning;
 
-	struct statfs stfs{};
-	if (statfs(path.c_str(), &stfs) != 0)
-	{
-		if (stfs.f_type == TMPFS_MAGIC
-			|| stfs.f_type == RAMFS_MAGIC)
-			return drive_info::ssd_dax;
+	// filesystem magic numbers from linux/magic.h. They are defined locally
+	// since some are missing from older kernel headers.
+	constexpr std::uint32_t fuse_super_magic = 0x65735546;
+	constexpr std::uint32_t smb_super_magic = 0x517B;
+	constexpr std::uint32_t cifs_magic_number = 0xFF534D42;
+	constexpr std::uint32_t smb2_magic_number = 0xFE534D42;
 
-#ifndef FUSE_SUPER_MAGIC
-#define FUSE_SUPER_MAGIC      0x65735546
-#endif
+	struct statfs stfs{};
+	if (statfs(path.c_str(), &stfs) == 0)
+	{
+		// f_type is signed (__fsword_t) but the magic constants are
+		// (sometimes unsigned) non-negative values. Compare against an
+		// unsigned copy to avoid a sign-compare warning on 32-bit.
+		auto const f_type = static_cast<std::make_unsigned_t<decltype(stfs.f_type)>>(stfs.f_type);
+
+		// tmpfs and ramfs are backed by RAM, so memory mapping them is as
+		// efficient as it gets. Treat them like DAX.
+		if (f_type == TMPFS_MAGIC || f_type == RAMFS_MAGIC) return drive_info::ssd_dax;
 
 		// most fuse-based filesystems are probably not remote
 		// but sshfs is and fuse appears to not like memory mapped files very
 		// much. So this is a conservative assumption.
-		if (stfs.f_type == FUSE_SUPER_MAGIC
-			|| stfs.f_type == NFS_SUPER_MAGIC)
+		// SMB/CIFS and NFS are network filesystems that don't handle memory
+		// mapped files well.
+		if (f_type == fuse_super_magic || f_type == NFS_SUPER_MAGIC || f_type == smb_super_magic
+			|| f_type == cifs_magic_number || f_type == smb2_magic_number)
 			return drive_info::remote;
 	}
 
@@ -225,7 +234,7 @@ drive_info get_drive_info(std::string const& path)
 		, nullptr, 0, &extents, sizeof(extents), &output_len, nullptr))
 		return def;
 
-	boost::optional<bool> seek_penalty;
+	std::optional<bool> seek_penalty;
 	// a volume may span multiple physical disks, since we won't
 	// know which physical disk we will access, make the
 	// conservative assumption that we'll be on the worst one. If

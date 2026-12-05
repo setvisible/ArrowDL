@@ -14,7 +14,7 @@ see LICENSE file.
 #include "libtorrent/assert.hpp"
 #include <utility> // for std::move
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	template <typename T>
 	struct tailqueue_node
@@ -125,6 +125,8 @@ namespace libtorrent {
 
 		T* pop_front()
 		{
+			TORRENT_ASSERT(m_size > 0);
+			TORRENT_ASSERT(m_first != nullptr);
 			TORRENT_ASSERT(m_last == nullptr || m_last->next == nullptr);
 			T* e = m_first;
 			m_first = m_first->next;
@@ -181,7 +183,7 @@ namespace libtorrent {
 namespace std {
 
 template <typename T>
-void swap(libtorrent::tailqueue<T>& lhs, libtorrent::tailqueue<T>& rhs)
+void swap(libtorrent::aux::tailqueue<T>& lhs, libtorrent::aux::tailqueue<T>& rhs)
 {
 	lhs.swap(rhs);
 }

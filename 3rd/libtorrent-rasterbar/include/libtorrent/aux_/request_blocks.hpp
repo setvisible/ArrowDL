@@ -13,10 +13,10 @@ see LICENSE file.
 
 #include "libtorrent/peer_info.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
-	struct torrent;
 	struct peer_connection;
+	struct torrent;
 
 	// returns false if the piece picker was not invoked, because
 	// of an early exit condition. In this case, the stats counter

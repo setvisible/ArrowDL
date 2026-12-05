@@ -20,7 +20,7 @@ see LICENSE file.
 #include <sys/socket.h> // for SO_BINDTODEVICE
 #endif
 
-#include <boost/optional.hpp>
+#include <optional>
 
 #include "libtorrent/aux_/disable_warnings_pop.hpp"
 
@@ -34,7 +34,7 @@ see LICENSE file.
 
 #include <vector>
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	// internal
 using interface_flags = flags::bitfield_flag<std::uint32_t, struct interface_flags_tag>;
@@ -119,7 +119,7 @@ enum class if_state : std::uint8_t {
 
 	// return the gateway for the given ip_interface, if there is one. Otherwise
 	// return nullopt.
-	TORRENT_EXTRA_EXPORT boost::optional<address> get_gateway(
+	TORRENT_EXTRA_EXPORT std::optional<address> get_gateway(
 		ip_interface const& iface, span<ip_route const> routes);
 
 	// returns whether there is a route to the specified device for for any global
@@ -144,7 +144,9 @@ enum class if_state : std::uint8_t {
 		, tcp const& protocol
 		, char const* device_name, int port, error_code& ec)
 	{
-		tcp::endpoint bind_ep(address_v4::any(), std::uint16_t(port));
+		tcp::endpoint bind_ep(protocol == boost::asio::ip::tcp::v6() ? address(address_v6::any())
+																	 : address(address_v4::any()),
+			std::uint16_t(port));
 
 		address ip = make_address(device_name, ec);
 		if (!ec)

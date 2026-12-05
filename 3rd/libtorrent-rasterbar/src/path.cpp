@@ -45,11 +45,12 @@ see LICENSE file.
 #include "libtorrent/config.hpp"
 #include "libtorrent/aux_/alloca.hpp"
 #include "libtorrent/aux_/path.hpp"
-#include "libtorrent/aux_/directory.hpp"
 #include "libtorrent/aux_/string_util.hpp"
 #include <cstring>
+#include <algorithm> // for std::replace
+#include <vector>
 
-#include "libtorrent/aux_/escape_string.hpp" // for convert_to_native
+#include "libtorrent/aux_/escape_string.hpp" // for convert_to_wstring
 #include "libtorrent/assert.hpp"
 #include "libtorrent/aux_/throw.hpp"
 
@@ -61,7 +62,6 @@ see LICENSE file.
 #ifdef TORRENT_WINDOWS
 // windows part
 
-#include "libtorrent/aux_/utf8.hpp"
 #include "libtorrent/aux_/win_util.hpp"
 
 #include "libtorrent/aux_/windows.hpp"
@@ -76,6 +76,7 @@ see LICENSE file.
 // posix part
 
 #include <unistd.h>
+#include <fcntl.h> // for AT_FDCWD, AT_SYMLINK_FOLLOW
 #include <sys/types.h>
 #include <cerrno>
 #include <dirent.h>
@@ -86,6 +87,12 @@ see LICENSE file.
 #include "libtorrent/aux_/disable_warnings_pop.hpp"
 #include "libtorrent/aux_/storage_utils.hpp" // copy_file
 
+#if defined(TORRENT_WINDOWS) || defined(TORRENT_OS2)
+#define TORRENT_SEPARATOR "\\"
+#else
+#define TORRENT_SEPARATOR "/"
+#endif
+
 namespace libtorrent {
 
 #if defined TORRENT_WINDOWS
@@ -95,7 +102,7 @@ namespace libtorrent {
 		return convert_from_wstring(s);
 	}
 #else
-	std::string convert_from_native_path(char const* s) { return convert_from_native(s); }
+std::string convert_from_native_path(char const* s) { return s; }
 #endif
 
 namespace {
@@ -129,10 +136,10 @@ namespace {
 		s.atime = file_time_to_posix(last_access);
 		s.mtime = file_time_to_posix(last_write);
 
-		s.mode = (file_attributes & FILE_ATTRIBUTE_DIRECTORY)
-			? file_status::directory
-			: (file_attributes & FILE_ATTRIBUTE_DEVICE)
-			? file_status::character_special : file_status::regular_file;
+		s.mode = ((file_attributes & FILE_ATTRIBUTE_DIRECTORY)
+				? file_status::directory : file_attributes_t{})
+			| ((file_attributes & FILE_ATTRIBUTE_HIDDEN)
+				? file_status::hidden : file_attributes_t{});
 	}
 
 	void fill_file_status(file_status & s, DWORD file_size_low, DWORD file_size_high, DWORD file_attributes, FILETIME creation_time, FILETIME last_access, FILETIME last_write)
@@ -177,13 +184,14 @@ namespace {
 #else
 		return convert_to_wstring(path);
 #endif
-#else // TORRENT_WINDOWS
-		return convert_to_native(path);
+#else
+		// filenames are passed through as UTF-8, independent of the locale
+		return path;
 #endif
 	}
 
 	void stat_file(std::string const& inf, file_status* s
-		, error_code& ec, int const flags)
+		, error_code& ec, file_status_flag_t const flags)
 	{
 		ec.clear();
 		native_path_string f = convert_to_native_path_string(inf);
@@ -293,13 +301,10 @@ namespace {
 		s->mtime = std::uint64_t(ret.st_mtime);
 		s->ctime = std::uint64_t(ret.st_ctime);
 
-		s->mode = (S_ISREG(ret.st_mode) ? file_status::regular_file : 0)
-			| (S_ISDIR(ret.st_mode) ? file_status::directory : 0)
-			| (S_ISLNK(ret.st_mode) ? file_status::link : 0)
-			| (S_ISFIFO(ret.st_mode) ? file_status::fifo : 0)
-			| (S_ISCHR(ret.st_mode) ? file_status::character_special : 0)
-			| (S_ISBLK(ret.st_mode) ? file_status::block_special : 0)
-			| (S_ISSOCK(ret.st_mode) ? file_status::socket : 0);
+		s->mode = (S_ISDIR(ret.st_mode) ? file_status::directory : file_attributes_t{})
+			| (S_ISLNK(ret.st_mode) ? file_status::symlink : file_attributes_t{})
+			| ((ret.st_mode & S_IXUSR) ? file_status::executable : file_attributes_t{})
+		;
 
 #endif // TORRENT_WINDOWS
 	}
@@ -372,49 +377,84 @@ namespace {
 		native_path_string n_link = convert_to_native_path_string(link);
 #ifdef TORRENT_WINDOWS
 #ifndef TORRENT_WINRT
-
-		BOOL ret = CreateHardLinkW(n_link.c_str(), n_exist.c_str(), nullptr);
-		if (ret)
+		WIN32_FILE_ATTRIBUTE_DATA attr{};
+		if (!GetFileAttributesExW(n_exist.c_str(), GetFileExInfoStandard, &attr))
 		{
-			ec.clear();
-			return;
-		}
-		// something failed. Does the filesystem not support hard links?
-		DWORD const error = GetLastError();
-		if (error != ERROR_INVALID_FUNCTION)
-		{
-			// it's possible CreateHardLink will copy the file internally too,
-			// if the filesystem does not support it.
 			ec.assign(GetLastError(), system_category());
 			return;
+		}
+		// a hard link to a symlink would resolve its relative target from the
+		// new location, copy_file() follows it from the original location
+		if (!(attr.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+		{
+			BOOL const ret = CreateHardLinkW(n_link.c_str(), n_exist.c_str(), nullptr);
+			if (ret)
+			{
+				ec.clear();
+				return;
+			}
+			// something failed. Does the filesystem not support hard links?
+			DWORD const error = GetLastError();
+			if (error != ERROR_INVALID_FUNCTION)
+			{
+				// it's possible CreateHardLink will copy the file internally too,
+				// if the filesystem does not support it.
+				ec.assign(error, system_category());
+				return;
+			}
 		}
 
 		// fall back to making a copy
 #endif
 #else
-		// assume posix's link() function exists
-		int ret = ::link(n_exist.c_str(), n_link.c_str());
 
-		if (ret == 0)
+#if TORRENT_HAS_LINKAT && defined AT_SYMLINK_FOLLOW
+		bool const try_link = true;
+#else
+		struct ::stat st
+		{};
+		if (::lstat(n_exist.c_str(), &st) < 0)
 		{
-			ec.clear();
-			return;
-		}
-
-		// most errors are passed through, except for the ones that indicate that
-		// hard links are not supported and require a copy.
-		// TODO: 2 test this on a FAT volume to see what error we get!
-		if (errno != EMLINK
-			&& errno != EXDEV
-#ifdef TORRENT_BEOS
-			// haiku returns EPERM when the filesystem doesn't support hard link
-			&& errno != EPERM
-#endif
-			)
-		{
-			// some error happened, report up to the caller
 			ec.assign(errno, system_category());
 			return;
+		}
+		// link() may create a link to the symlink itself, whose relative target
+		// would resolve from the new location, copy_file() follows it from the
+		// original location
+		bool const try_link = S_ISREG(st.st_mode);
+#endif
+
+		if (try_link)
+		{
+#if TORRENT_HAS_LINKAT && defined AT_SYMLINK_FOLLOW
+			int const ret =
+				::linkat(AT_FDCWD, n_exist.c_str(), AT_FDCWD, n_link.c_str(), AT_SYMLINK_FOLLOW);
+#else
+			// assume posix's link() function exists
+			int const ret = ::link(n_exist.c_str(), n_link.c_str());
+#endif
+
+			if (ret == 0)
+			{
+				ec.clear();
+				return;
+			}
+
+			// most errors are passed through, except for the ones that indicate that
+			// hard links are not supported and require a copy.
+			// TODO: 2 test this on a FAT volume to see what error we get!
+			if (errno != EMLINK
+				&& errno != EXDEV
+#ifdef TORRENT_BEOS
+				// haiku returns EPERM when the filesystem doesn't support hard link
+				&& errno != EPERM
+#endif
+			)
+			{
+				// some error happened, report up to the caller
+				ec.assign(errno, system_category());
+				return;
+			}
 		}
 
 		// fall back to making a copy
@@ -423,7 +463,8 @@ namespace {
 
 		// if we get here, we should copy the file
 		storage_error se;
-		aux::copy_file(file, link, se);
+		aux::copy_file_buffer buf;
+		aux::copy_file(file, link, se, buf);
 		ec = se.ec;
 	}
 
@@ -444,7 +485,7 @@ namespace {
 		{
 			auto const idx = static_cast<std::size_t>(i);
 			if (f[idx] == '/') break;
-#ifdef TORRENT_WINDOWS
+#if defined(TORRENT_WINDOWS) || defined(TORRENT_OS2)
 			if (f[idx] == '\\') break;
 #endif
 			if (f[idx] != '.') continue;
@@ -456,7 +497,7 @@ namespace {
 	std::string remove_extension(std::string const& f)
 	{
 		char const* slash = std::strrchr(f.c_str(), '/');
-#ifdef TORRENT_WINDOWS
+#if defined(TORRENT_WINDOWS) || defined(TORRENT_OS2)
 		slash = std::max((char const*)std::strrchr(f.c_str(), '\\'), slash);
 #endif
 		char const* ext = std::strrchr(f.c_str(), '.');
@@ -474,7 +515,7 @@ namespace {
 		if (f == "\\\\") return true;
 		int i = 0;
 		// match the xx:\ or xx:/ form
-		while (f[i] && is_alpha(f[i])) ++i;
+		while (f[i] && aux::is_alpha(f[i])) ++i;
 		if (i == int(f.size()-2) && f[i] == ':' && (f[i+1] == '\\' || f[i+1] == '/'))
 			return true;
 		// match network paths \\computer_name\ form
@@ -563,7 +604,7 @@ namespace {
 	{
 		if (f.empty()) return f;
 
-#ifdef TORRENT_WINDOWS
+#if defined(TORRENT_WINDOWS) || defined(TORRENT_OS2)
 		if (f == "\\\\") return "";
 #endif
 		if (f == "/") return "";
@@ -574,12 +615,15 @@ namespace {
 		while (len > 0)
 		{
 			--len;
-			if (f[std::size_t(len)] == '/' || f[std::size_t(len)] == '\\')
-				break;
+#if defined(TORRENT_WINDOWS) || defined(TORRENT_OS2)
+			if (f[std::size_t(len)] == '/' || f[std::size_t(len)] == '\\') break;
+#else
+			if (f[std::size_t(len)] == '/') break;
+#endif
 		}
 
 		if (f[std::size_t(len)] == '/' || f[std::size_t(len)] == '\\') ++len;
-		return std::string(f.c_str(), std::size_t(len));
+		return {f.c_str(), std::size_t(len)};
 	}
 
 	std::string filename(std::string const& f)
@@ -606,13 +650,13 @@ namespace {
 					|| *sep == '\\'
 #endif
 					)
-					return std::string(sep + 1, std::size_t(len));
+					return {sep + 1, std::size_t(len)};
 				++len;
 			}
-			return std::string(first, std::size_t(len));
+			return {first, std::size_t(len)};
 
 		}
-		return std::string(sep + 1);
+		return {sep + 1};
 	}
 
 	void append_path(std::string& branch, string_view leaf)
@@ -641,24 +685,19 @@ namespace {
 	std::string combine_path(string_view lhs, string_view rhs)
 	{
 		TORRENT_ASSERT(!is_complete(rhs));
-		if (lhs.empty() || lhs == ".") return rhs.to_string();
-		if (rhs.empty() || rhs == ".") return lhs.to_string();
+		if (lhs.empty() || lhs == ".") return std::string(rhs);
+		if (rhs.empty() || rhs == ".") return std::string(lhs);
 
 #if defined(TORRENT_WINDOWS) || defined(TORRENT_OS2)
-#define TORRENT_SEPARATOR "\\"
-		bool const need_sep = lhs[lhs.size() - 1] != '\\' && lhs[lhs.size() - 1] != '/';
+		bool const need_sep = lhs.back() != '\\' && lhs.back() != '/';
 #else
-#define TORRENT_SEPARATOR "/"
-		bool const need_sep = lhs[lhs.size() - 1] != '/';
+		bool const need_sep = lhs.back() != '/';
 #endif
 		std::string ret;
-		std::size_t target_size = lhs.size() + rhs.size() + 2;
-		ret.resize(target_size);
-		target_size = aux::numeric_cast<std::size_t>(std::snprintf(&ret[0], target_size, "%*s%s%*s"
-			, int(lhs.size()), lhs.data()
-			, (need_sep ? TORRENT_SEPARATOR : "")
-			, int(rhs.size()), rhs.data()));
-		ret.resize(target_size);
+		ret.reserve(lhs.size() + rhs.size() + (need_sep ? 1 : 0));
+		ret.append(lhs.data(), lhs.size());
+		if (need_sep) ret += TORRENT_SEPARATOR_CHAR;
+		ret.append(rhs.data(), rhs.size());
 		return ret;
 	}
 
@@ -679,8 +718,8 @@ namespace {
 
 			string_view base_element;
 			string_view target_element;
-			std::tie(base_element, base) = split_string(base, TORRENT_SEPARATOR_CHAR);
-			std::tie(target_element, target) = split_string(target, TORRENT_SEPARATOR_CHAR);
+			std::tie(base_element, base) = aux::split_string(base, TORRENT_SEPARATOR_CHAR);
+			std::tie(target_element, target) = aux::split_string(target, TORRENT_SEPARATOR_CHAR);
 			if (base_element == target_element) continue;
 
 			base = prev_base;
@@ -699,7 +738,53 @@ namespace {
 		for (int i = 0; i < num_steps; ++i)
 			ret += ".." TORRENT_SEPARATOR;
 
-		ret += target.to_string();
+		ret += target;
+		return ret;
+	}
+
+	std::string lexically_relative_normal(string_view base, string_view target, error_code& ec)
+	{
+		// strip shared leading components from base and target
+		auto b = lsplit_path(base);
+		auto t = lsplit_path(target);
+		while (!b.first.empty() && b.first == t.first)
+		{
+			b = lsplit_path(b.second);
+			t = lsplit_path(t.second);
+		}
+
+		// any leftover in base means target lies outside base (sibling,
+		// ancestor, or different root)
+		if (!b.first.empty())
+		{
+			ec = make_error_code(boost::system::errc::invalid_argument);
+			return {};
+		}
+
+		// resolve the remainder of target into a component stack
+		std::vector<string_view> components;
+		for (; !t.first.empty(); t = lsplit_path(t.second))
+		{
+			if (t.first == ".") continue;
+			if (t.first == "..")
+			{
+				if (components.empty())
+				{
+					ec = make_error_code(boost::system::errc::invalid_argument);
+					return {};
+				}
+				components.pop_back();
+				continue;
+			}
+			components.push_back(t.first);
+		}
+
+		std::string ret;
+		for (auto const& c : components)
+		{
+			if (!ret.empty()) ret += TORRENT_SEPARATOR_CHAR;
+			ret.append(c.data(), c.size());
+		}
 		return ret;
 	}
 
@@ -710,7 +795,7 @@ namespace {
 #else
 #define GetCurrentDir_ ::getcwd
 #endif
-		auto cwd = GetCurrentDir_(nullptr, 0);
+		auto* const cwd = GetCurrentDir_(nullptr, 0);
 		if (cwd == nullptr)
 			aux::throw_ex<system_error>(error_code(errno, generic_category()));
 		auto holder = make_free_holder(cwd);
@@ -780,10 +865,10 @@ namespace {
 		return ret;
 	}
 #endif
-	bool exists(std::string const& f, error_code& ec)
+	bool exists(std::string const& f, error_code& ec, file_status_flag_t const flags)
 	{
 		file_status s;
-		stat_file(f, &s, ec);
+		stat_file(f, &s, ec, flags);
 		if (ec)
 		{
 			// if the filename is too long, the file also cannot exist
@@ -825,28 +910,6 @@ namespace {
 			return;
 		}
 #endif // TORRENT_WINDOWS
-	}
-
-	void remove_all(std::string const& f, error_code& ec)
-	{
-		ec.clear();
-
-		file_status s;
-		stat_file(f, &s, ec);
-		if (ec) return;
-
-		if (s.mode & file_status::directory)
-		{
-			for (aux::directory i(f, ec); !i.done(); i.next(ec))
-			{
-				if (ec) return;
-				std::string p = i.file();
-				if (p == "." || p == "..") continue;
-				remove_all(combine_path(f, p), ec);
-				if (ec) return;
-			}
-		}
-		remove(f, ec);
 	}
 
 	std::pair<string_view, string_view> rsplit_path(string_view p)
@@ -893,9 +956,9 @@ namespace {
 		)
 		{ p.remove_prefix(1); if (pos > 0) --pos; }
 #if defined(TORRENT_WINDOWS) || defined(TORRENT_OS2)
-		auto const sep = find_first_of(p, "/\\", std::string::size_type(pos));
+		auto const sep = p.find_first_of("/\\", std::string::size_type(pos));
 #else
-		auto const sep = find_first_of(p, TORRENT_SEPARATOR_CHAR, std::string::size_type(pos));
+		auto const sep = p.find_first_of(TORRENT_SEPARATOR_CHAR, std::string::size_type(pos));
 #endif
 		if (sep == string_view::npos) return {p, {}};
 		return { p.substr(0, sep), p.substr(sep + 1) };
@@ -903,7 +966,7 @@ namespace {
 
 	std::string complete(string_view f)
 	{
-		if (is_complete(f)) return f.to_string();
+		if (is_complete(f)) return std::string(f);
 		auto parts = lsplit_path(f);
 		if (parts.first == ".") f = parts.second;
 		return combine_path(current_working_directory(), f);
@@ -913,19 +976,17 @@ namespace {
 	{
 		if (f.empty()) return false;
 #if defined(TORRENT_WINDOWS) || defined(TORRENT_OS2)
-		int i = 0;
+		std::size_t i = 0;
 		// match the xx:\ or xx:/ form
-		while (f[i] && is_alpha(f[i])) ++i;
-		if (i < int(f.size()-1) && f[i] == ':' && (f[i+1] == '\\' || f[i+1] == '/'))
-			return true;
+		while (i < f.size() && aux::is_alpha(f[i]))
+			++i;
+		if (i + 1 < f.size() && f[i] == ':' && (f[i + 1] == '\\' || f[i + 1] == '/')) return true;
 
 		// match the \\ form
-		if (int(f.size()) >= 2 && f[0] == '\\' && f[1] == '\\')
-			return true;
+		if (f.size() >= 2 && f[0] == '\\' && f[1] == '\\') return true;
 		return false;
 #else
-		if (f[0] == '/') return true;
-		return false;
+		return f[0] == '/';
 #endif
 	}
 }

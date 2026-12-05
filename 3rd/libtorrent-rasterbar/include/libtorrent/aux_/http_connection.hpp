@@ -17,6 +17,8 @@ see LICENSE file.
 #include <functional>
 #include <vector>
 #include <string>
+#include <optional>
+#include <memory>
 
 #include "libtorrent/socket.hpp"
 #include "libtorrent/error_code.hpp"
@@ -27,21 +29,17 @@ see LICENSE file.
 #include "libtorrent/aux_/socket_type.hpp"
 #include "libtorrent/aux_/vector.hpp"
 #include "libtorrent/aux_/resolver_interface.hpp"
-#include "libtorrent/aux_/optional.hpp"
 #include "libtorrent/aux_/ssl.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 struct http_connection;
-namespace aux { struct resolver_interface; }
-
-struct close_visitor;
 
 // internal
 constexpr int default_max_bottled_buffer_size = 2 * 1024 * 1024;
 
 using http_handler = std::function<void(error_code const&
-	, http_parser const&, span<char const> data, http_connection&)>;
+	, aux::http_parser const&, span<char const> data, http_connection&)>;
 
 using http_connect_handler = std::function<void(http_connection&)>;
 
@@ -58,17 +56,13 @@ struct bind_info_t
 	}
 };
 
-// when bottled, the last two arguments to the handler
-// will always be 0
 struct TORRENT_EXTRA_EXPORT http_connection
 	: std::enable_shared_from_this<http_connection>
 {
-	friend struct close_visitor;
 
 	http_connection(io_context& ios
 		, aux::resolver_interface& resolver
 		, http_handler handler
-		, bool bottled
 		, int max_bottled_buffer_size
 		, http_connect_handler ch
 		, http_filter_handler fh
@@ -84,17 +78,12 @@ struct TORRENT_EXTRA_EXPORT http_connection
 
 	virtual ~http_connection();
 
-	void rate_limit(int limit);
-
-	int rate_limit() const
-	{ return m_rate_limit; }
-
 	std::string m_sendbuffer;
 
 	void get(std::string const& url, time_duration timeout = seconds(30)
 		, aux::proxy_settings const* ps = nullptr, int handle_redirects = 5
 		, std::string const& user_agent = std::string()
-		, boost::optional<bind_info_t> const& bind_addr = boost::none
+		, std::optional<bind_info_t> const& bind_addr = std::nullopt
 		, aux::resolver_flags resolve_flags = aux::resolver_flags{}, std::string const& auth_ = std::string()
 #if TORRENT_USE_I2P
 		, i2p_connection* i2p_conn = nullptr
@@ -104,7 +93,7 @@ struct TORRENT_EXTRA_EXPORT http_connection
 	void start(std::string const& hostname, int port
 		, time_duration timeout, aux::proxy_settings const* ps = nullptr
 		, bool ssl = false, int handle_redirect = 5
-		, boost::optional<bind_info_t> const& bind_addr = boost::none
+		, std::optional<bind_info_t> const& bind_addr = std::nullopt
 		, aux::resolver_flags resolve_flags = aux::resolver_flags{}
 #if TORRENT_USE_I2P
 		, i2p_connection* i2p_conn = nullptr
@@ -128,12 +117,14 @@ private:
 #endif
 	void on_resolve(error_code const& e, std::vector<address> const& addresses);
 	void connect();
+	void create_socket(std::string const& hostname, error_code& ec);
+	void reconnect();
+	void socket_op_started();
+	void socket_op_completed();
 	void on_connect(error_code const& e);
 	void on_write(error_code const& e);
 	void on_read(error_code const& e, std::size_t bytes_transferred);
-	static void on_timeout(std::weak_ptr<http_connection> p
-		, error_code const& e);
-	void on_assign_bandwidth(error_code const& e);
+	static void on_timeout(std::weak_ptr<http_connection> p, error_code const& e);
 
 	void callback(error_code e, span<char> data = {});
 
@@ -150,7 +141,9 @@ private:
 	// endpoint with this index (in m_endpoints) next
 	int m_next_ep;
 
-	boost::optional<aux::socket_type> m_sock;
+	// heap allocated so a replaced socket keeps its address until it is
+	// destroyed, see create_socket()
+	std::unique_ptr<aux::socket_type> m_sock;
 
 #if TORRENT_USE_SSL
 	ssl::context* m_ssl_ctx;
@@ -161,7 +154,7 @@ private:
 #endif
 	aux::resolver_interface& m_resolver;
 
-	http_parser m_parser;
+	aux::http_parser m_parser;
 	http_handler m_handler;
 	http_connect_handler m_connect_handler;
 	http_filter_handler m_filter_handler;
@@ -170,10 +163,6 @@ private:
 
 	time_duration m_completion_timeout;
 
-	// the timer fires every 250 millisecond as long
-	// as all the quota was used.
-	deadline_timer m_limiter_timer;
-
 	time_point m_last_receive;
 	time_point m_start_time;
 
@@ -181,8 +170,12 @@ private:
 	// configured to use a proxy
 	aux::proxy_settings m_proxy;
 
+	// the proxy the socket is instantiated with, which may differ from
+	// m_proxy (e.g. for i2p, or HTTP proxies without SSL)
+	aux::proxy_settings m_sock_proxy;
+
 	// the address and/or device to bind to. unset means do not bind
-	boost::optional<bind_info_t> m_bind_addr;
+	std::optional<bind_info_t> m_bind_addr;
 
 	// if username password was passed in, remember it in case we need to
 	// re-issue the request for a redirect
@@ -193,34 +186,20 @@ private:
 	// the number of redirects to follow (in sequence)
 	int m_redirects;
 
+	// m_redirects as passed to start(), restored when failing over to the
+	// next endpoint
+	int m_max_redirects = 5;
+
 	// maximum size of bottled buffer
 	int m_max_bottled_buffer_size;
-
-	// the current download limit, in bytes per second
-	// 0 is unlimited.
-	int m_rate_limit;
-
-	// the number of bytes we are allowed to receive
-	int m_download_quota;
 
 	// used for DNS lookups
 	aux::resolver_flags m_resolve_flags;
 
 	std::uint16_t m_port;
 
-	// bottled means that the handler is called once, when
-	// everything is received (and buffered in memory).
-	// non bottled means that once the headers have been
-	// received, data is streamed to the handler
-	bool m_bottled;
-
 	// set to true the first time the handler is called
 	bool m_called = false;
-
-	// only hand out new quota 4 times a second if the
-	// quota is 0. If it isn't 0 wait for it to reach
-	// 0 and continue to hand out quota at that time.
-	bool m_limiter_timer_active = false;
 
 	// true if the connection is using ssl
 	bool m_ssl = false;
@@ -229,6 +208,14 @@ private:
 
 	// true while waiting for an async_connect
 	bool m_connecting = false;
+
+	// set when the current endpoint timed out. The completion handler of
+	// the outstanding socket operation moves on to the next endpoint
+	bool m_failover = false;
+
+#if TORRENT_USE_ASSERTS
+	int m_socket_ops = 0;
+#endif
 
 	// true while resolving hostname
 	bool m_resolving_host = false;

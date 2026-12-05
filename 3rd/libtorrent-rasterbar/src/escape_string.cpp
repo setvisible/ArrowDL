@@ -13,10 +13,10 @@ see LICENSE file.
 #include "libtorrent/config.hpp"
 
 #include <string>
-#include <cctype>
 #include <algorithm>
 #include <mutex>
 #include <cstring>
+#include <iterator>
 #include <vector>
 
 #ifdef TORRENT_WINDOWS
@@ -27,19 +27,19 @@ see LICENSE file.
 
 #include "libtorrent/assert.hpp"
 #include "libtorrent/aux_/parse_url.hpp"
+#include "libtorrent/hasher.hpp"
 
 #include "libtorrent/aux_/utf8.hpp"
 #include "libtorrent/aux_/escape_string.hpp"
 #include "libtorrent/aux_/string_util.hpp" // for to_string
 #include "libtorrent/aux_/array.hpp"
-#include "libtorrent/aux_/byteswap.hpp"
 
 namespace libtorrent {
 
 	// defined in hex.cpp
 	namespace aux {
 
-		extern const char hex_chars[];
+		extern const aux::array<char, 16> hex_chars;
 	}
 
 	std::string unescape_string(string_view s, error_code& ec)
@@ -184,17 +184,15 @@ namespace libtorrent {
 		return ret;
 	}
 
-	std::string maybe_url_encode(std::string const& url)
+	std::string maybe_url_encode(string_view url)
 	{
-		std::string protocol, host, auth, path;
-		int port;
 		error_code ec;
-		std::tie(protocol, auth, host, port, path) = parse_url_components(url, ec);
-		if (ec) return url;
+		auto const [protocol, auth, host, port, path] = aux::parse_url_components(url, ec);
+		if (ec) return std::string(url);
 
 		// first figure out if this url contains unencoded characters
 		if (!need_encoding(path.c_str(), int(path.size())))
-			return url;
+			return std::string(url);
 
 		std::string msg;
 		std::string escaped_path { escape_path(path) };
@@ -216,7 +214,7 @@ namespace libtorrent {
 		if (port != -1)
 		{
 			msg.append(":");
-			msg.append(to_string(port).data());
+			msg.append(aux::to_string(port).data());
 		}
 		msg.append(escaped_path);
 
@@ -225,7 +223,7 @@ namespace libtorrent {
 
 	std::string base64encode(const std::string& s)
 	{
-		static char const base64_table[] =
+		static aux::array<char, 64> const base64_table{
 		{
 			'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
 			'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
@@ -235,7 +233,7 @@ namespace libtorrent {
 			'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
 			'w', 'x', 'y', 'z', '0', '1', '2', '3',
 			'4', '5', '6', '7', '8', '9', '+', '/'
-		};
+		}};
 
 		aux::array<std::uint8_t, 3> inbuf;
 		aux::array<std::uint8_t, 4> outbuf;
@@ -292,54 +290,103 @@ namespace {
 	}
 }
 
-	// this decodes the i2p alphabet
 	std::vector<char> base64decode_i2p(string_view s)
 	{
-		std::uint32_t output = 0;
+		// the encoding is always a whole number of 4-character groups, which
+		// rejects both missing and excessive padding
+		if (s.size() % 4 != 0)
+			throw system_error(error_code(lt::errors::invalid_escaped_string));
+
+		// a single sextet cannot encode a whole byte, so at most two padding
+		// characters are meaningful. A '=' anywhere else in the string fails
+		// the alphabet lookup below. If the string is all '=', npos + 1 wraps to
+		// 0, which is the intended data length
+		std::size_t const data_len = s.find_last_not_of('=') + 1;
+		if (s.size() - data_len > 2)
+			throw system_error(error_code(lt::errors::invalid_escaped_string));
+		s = s.substr(0, data_len);
 
 		std::vector<char> ret;
-		int bit_offset = 18;
-		for (auto const c : s)
+		ret.reserve(s.size() * 3 / 4);
+
+		std::uint32_t pending = 0;
+		int pending_bits = 0;
+		for (char const c : s)
 		{
-			if (c == '=') break;
-			output |= map_base64_char(c) << bit_offset;
-			if (bit_offset == 0)
+			pending = (pending << 6) | map_base64_char(c);
+			pending_bits += 6;
+			if (pending_bits >= 8)
 			{
-				output = aux::host_to_network(output);
-				aux::array<char, 4> tmp;
-				std::memcpy(tmp.data(), &output, 4);
-				ret.push_back(tmp[1]);
-				ret.push_back(tmp[2]);
-				ret.push_back(tmp[3]);
-				output = 0;
-				bit_offset = 18;
-			}
-			else
-			{
-				bit_offset -= 6;
+				pending_bits -= 8;
+				ret.push_back(char((pending >> pending_bits) & 0xff));
+				pending &= (1u << pending_bits) - 1;
 			}
 		}
-		if (bit_offset < 18)
-		{
-			output = aux::host_to_network(output);
-			aux::array<char, 4> tmp;
-			std::memcpy(tmp.data(), &output, 4);
-			ret.push_back(tmp[1]);
-			if (bit_offset < 6)
-				ret.push_back(tmp[2]);
-		}
+
+		// the bits of the last sextet that don't belong to any byte are required
+		// to be zero, otherwise multiple encodings would decode to the same
+		// bytes
+		if (pending != 0)
+			throw system_error(error_code(lt::errors::invalid_escaped_string));
+
 		return ret;
+	}
+
+	namespace {
+	// a 256 byte public key, a 128 byte signing key and a certificate. The
+	// certificate is a type byte and a big-endian 2 byte payload length
+	bool valid_i2p_destination(span<char const> const d)
+	{
+		constexpr std::ptrdiff_t cert_offset = 384;
+		if (d.size() < cert_offset + 3)
+			return false;
+		auto const cert_len = (std::ptrdiff_t(std::uint8_t(d[cert_offset + 1])) << 8)
+			| std::uint8_t(d[cert_offset + 2]);
+		return d.size() == cert_offset + 3 + cert_len;
+	}
+	}
+
+	bool is_valid_i2p_destination(string_view const dest)
+	{
+		// the certificate length allows destinations of almost 64 kiB, but we
+		// couldn't connect to one larger than this
+		if (dest.size() > aux::max_i2p_destination_len)
+			return false;
+
+		try
+		{
+			return valid_i2p_destination(base64decode_i2p(dest));
+		}
+		catch (system_error const&)
+		{
+			return false;
+		}
+	}
+
+	sha256_hash i2p_destination_hash(string_view const dest)
+	{
+		try
+		{
+			std::vector<char> const decoded = base64decode_i2p(dest);
+			TORRENT_ASSERT(valid_i2p_destination(decoded));
+			return hasher256(decoded).final();
+		}
+		catch (system_error const&)
+		{
+			TORRENT_ASSERT_FAIL();
+			return {};
+		}
 	}
 
 	std::string base32encode_i2p(span<char const> s)
 	{
-		static char const base32_table[] =
+		static aux::array<char, 32> const base32_table{
 		{
 			'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h',
 			'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p',
 			'q', 'r', 's', 't', 'u', 'v', 'w', 'x',
 			'y', 'z', '2', '3', '4', '5', '6', '7'
-		};
+		}};
 
 		static aux::array<int, 6> const input_output_mapping{{{0, 2, 4, 5, 7, 8}}};
 
@@ -395,7 +442,13 @@ namespace {
 			inbuf.fill(0);
 			for (int j = 0; j < available_input; ++j)
 			{
-				char const in = char(std::toupper(*i++));
+				// uppercase the ASCII range directly. the input can come from
+				// untrusted sources (e.g. the base32 info-hash in a magnet link)
+				// and may contain bytes with the high bit set, which are left
+				// untouched here and rejected as invalid base32 below. this keeps
+				// the decoding independent of the current locale.
+				char const c = *i++;
+				char const in = (c >= 'a' && c <= 'z') ? char(c - 'a' + 'A') : c;
 				if (in >= 'A' && in <= 'Z')
 					inbuf[j] = (in - 'A') & 0xff;
 				else if (in >= '2' && in <= '7')
@@ -408,7 +461,10 @@ namespace {
 				else if (in == '1')
 					inbuf[j] = 'I' - 'A';
 				else
-					return std::string();
+				{
+					ret.clear();
+					goto done;
+				}
 				TORRENT_ASSERT(inbuf[j] == (inbuf[j] & 0x1f));
 			}
 
@@ -432,6 +488,7 @@ namespace {
 			// write output
 			std::copy(outbuf.begin(), outbuf.begin() + num_out, std::back_inserter(ret));
 		}
+done:
 		return ret;
 	}
 
@@ -501,11 +558,6 @@ namespace {
 	}
 } // anonymous namespace
 
-	std::string convert_to_native(std::string const& s)
-	{
-		return convert_impl(s, CP_UTF8, CP_ACP);
-	}
-
 	std::string convert_from_native(std::string const& s)
 	{
 		return convert_impl(s, CP_ACP, CP_UTF8);
@@ -513,66 +565,10 @@ namespace {
 
 #else
 
-namespace {
-
-	bool ends_with(string_view s, string_view suffix)
-	{
-		return s.size() >= suffix.size()
-			&& s.substr(s.size() - suffix.size()) == suffix;
-	}
-
-	bool has_utf8_locale()
-	{
-		char const* lang = std::getenv("LANG");
-		if (lang == nullptr) return false;
-		return ends_with(lang, ".UTF-8");
-	}
-
-	bool need_conversion()
-	{
-		static bool const ret = has_utf8_locale();
-		return !ret;
-	}
-}
-
-	std::string convert_to_native(std::string const& s)
-	{
-		if (!need_conversion()) return s;
-
-		std::mbstate_t state{};
-		std::string ret;
-		string_view ptr = s;
-		while (!ptr.empty())
-		{
-			std::int32_t codepoint;
-			int len;
-
-			// decode a single utf-8 character
-			std::tie(codepoint, len) = parse_utf8_codepoint(ptr);
-
-			if (codepoint == -1)
-				codepoint = '.';
-
-			ptr = ptr.substr(std::size_t(len));
-
-			char out[10];
-			std::size_t const size = std::wcrtomb(out, static_cast<wchar_t>(codepoint), &state);
-			if (size == static_cast<std::size_t>(-1))
-			{
-				ret += '.';
-				state = std::mbstate_t{};
-			}
-			else
-				for (std::size_t i = 0; i < size; ++i)
-					ret += out[i];
-		}
-		return ret;
-	}
-
+	// the message text is encoded according to the process locale, which is
+	// also what mbrtowc() decodes
 	std::string convert_from_native(std::string const& s)
 	{
-		if (!need_conversion()) return s;
-
 		std::mbstate_t state{};
 		std::string ret;
 		string_view ptr = s;
@@ -580,15 +576,15 @@ namespace {
 		{
 			wchar_t codepoint;
 			std::size_t const size = std::mbrtowc(&codepoint, ptr.data(), ptr.size(), &state);
-			if (size == static_cast<std::size_t>(-1))
+			if (size == static_cast<std::size_t>(-1) || size == static_cast<std::size_t>(-2))
 			{
-				ret.push_back('.');
+				ret.push_back('_');
 				state = std::mbstate_t{};
 				ptr = ptr.substr(1);
 			}
 			else
 			{
-				append_utf8_codepoint(ret, static_cast<std::int32_t>(codepoint));
+				aux::append_utf8_codepoint(ret, static_cast<std::int32_t>(codepoint));
 				ptr = ptr.substr(size < 1 ? 1 : size);
 			}
 		}

@@ -58,6 +58,7 @@ see LICENSE file.
 #include "libtorrent/alert_types.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
 #include "libtorrent/aux_/bt_peer_connection.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
 #include "libtorrent/peer_connection_handle.hpp"
 #include "libtorrent/ip_filter.hpp"
 #include "libtorrent/socket.hpp"
@@ -68,13 +69,13 @@ see LICENSE file.
 #include "libtorrent/kademlia/node_entry.hpp"
 #endif
 #include "libtorrent/aux_/enum_net.hpp"
-#include "libtorrent/aux_/utf8.hpp"
+#include "libtorrent/aux_/escape_string.hpp" // for is_valid_i2p_destination
 #include "libtorrent/upnp.hpp"
 #include "libtorrent/natpmp.hpp"
 #include "libtorrent/aux_/lsd.hpp"
 #include "libtorrent/aux_/instantiate_connection.hpp"
 #include "libtorrent/peer_info.hpp"
-#include "libtorrent/random.hpp"
+#include "libtorrent/aux_/random.hpp"
 #include "libtorrent/magnet_uri.hpp"
 #include "libtorrent/aux_/session_settings.hpp"
 #include "libtorrent/aux_/torrent_peer.hpp"
@@ -93,10 +94,10 @@ see LICENSE file.
 
 #ifndef TORRENT_DISABLE_LOGGING
 
-#include "libtorrent/socket_io.hpp"
+#include "libtorrent/aux_/socket_io.hpp"
 
 // for logging stat layout
-#include "libtorrent/stat.hpp"
+#include "libtorrent/aux_/stat.hpp"
 
 #include <cstdarg> // for va_list
 
@@ -109,8 +110,8 @@ see LICENSE file.
 #include <libtorrent/kademlia/item.hpp>
 #endif // TORRENT_DISABLE_DHT
 
-#include "libtorrent/http_tracker_connection.hpp"
-#include "libtorrent/udp_tracker_connection.hpp"
+#include "libtorrent/aux_/http_tracker_connection.hpp"
+#include "libtorrent/aux_/udp_tracker_connection.hpp"
 
 #endif // TORRENT_DISABLE_LOGGING
 
@@ -162,7 +163,7 @@ namespace boost {
 }
 #endif
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 #if defined TORRENT_ASIO_DEBUGGING
 	std::map<std::string, async_t> _async_ops;
@@ -174,18 +175,6 @@ namespace libtorrent {
 	std::mutex _handler_storage_mutex;
 	bool _handler_logger_registered = false;
 #endif
-
-namespace aux {
-
-	constexpr listen_socket_flags_t listen_socket_t::accept_incoming;
-	constexpr listen_socket_flags_t listen_socket_t::local_network;
-	constexpr listen_socket_flags_t listen_socket_t::was_expanded;
-	constexpr listen_socket_flags_t listen_socket_t::proxy;
-
-	constexpr ip_source_t session_interface::source_dht;
-	constexpr ip_source_t session_interface::source_peer;
-	constexpr ip_source_t session_interface::source_tracker;
-	constexpr ip_source_t session_interface::source_router;
 
 void apply_deprecated_dht_settings(settings_pack& sett, bdecode_node const& s)
 {
@@ -307,14 +296,12 @@ void apply_deprecated_dht_settings(settings_pack& sett, bdecode_node const& s)
 				// if "routes" does not contain a single route to the internet,
 				// we don't use the last case. On MacOS, we can be notified of
 				// network changes *before* the routing table is updated
-				bool const local
-					= ipface.interface_address.is_loopback()
+				bool const local = ipface.interface_address.is_loopback()
 					|| is_link_local(ipface.interface_address)
 					|| (ipface.flags & if_flags::loopback)
-					|| (!is_global(ipface.interface_address)
-						&& !(ipface.flags & if_flags::pointopoint)
-						&& has_any_internet_route(routes)
-						&& !has_internet_route(ipface.name, family(ipface.interface_address), routes));
+					|| (!is_global(ipface.interface_address) && has_any_internet_route(routes)
+						&& !has_internet_route(
+							ipface.name, family(ipface.interface_address), routes));
 
 				eps.emplace_back(ipface.interface_address, uep.port, uep.device
 					, uep.ssl, uep.flags | listen_socket_t::was_expanded
@@ -482,7 +469,7 @@ int ssl_server_name_callback(SSL* s, int*, void* arg)
 #elif defined TORRENT_USE_GNUTLS
 bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string const& name, void* arg)
 {
-	session_impl* si = reinterpret_cast<session_impl*>(arg);
+	auto* si = reinterpret_cast<session_impl*>(arg);
 	return ssl_server_name_callback_impl(stream_handle, name, si);
 }
 #endif
@@ -520,6 +507,7 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 		, m_work(make_work_guard(m_io_context))
 #if TORRENT_USE_I2P
 		, m_i2p_conn(m_io_context)
+		, m_i2p_reconnect_timer(m_io_context)
 #endif
 		, m_created(clock_type::now())
 		, m_last_tick(m_created)
@@ -550,6 +538,7 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 #if !defined TORRENT_DISABLE_LOGGING || TORRENT_USE_ASSERTS
 		validate_settings();
 #endif
+		sanitize_settings();
 	}
 
 	template <typename Fun, typename... Args>
@@ -585,6 +574,12 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 
 #if TORRENT_USE_SSL
 		error_code ec;
+		m_ssl_ctx.set_options(ssl::no_legacy_tls_versions, ec);
+#ifndef TORRENT_DISABLE_LOGGING
+		if (ec)
+			session_log("SSL set_options failed: %s", ec.message().c_str());
+		ec.clear();
+#endif
 		m_ssl_ctx.set_default_verify_paths(ec);
 #ifndef TORRENT_DISABLE_LOGGING
 		if (ec) session_log("SSL set_default verify_paths failed: %s", ec.message().c_str());
@@ -622,17 +617,32 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 		m_ssl_ctx.load_verify_file("/etc/ssl/cert.pem", ec);
 #ifndef TORRENT_DISABLE_LOGGING
 		if (ec) session_log("SSL load_verify_file failed: %s", ec.message().c_str());
-		ec.clear();
 #endif
+		ec.clear();
 		m_ssl_ctx.add_verify_path("/etc/ssl/certs", ec);
 #ifndef TORRENT_DISABLE_LOGGING
 		if (ec) session_log("SSL add_verify_path failed: %s", ec.message().c_str());
-		ec.clear();
 #endif
+		ec.clear();
 #endif // __APPLE__
+#ifdef __linux__
+		// Debian, Ubuntu, Alpine, openSUSE
+		m_ssl_ctx.load_verify_file("/etc/ssl/certs/ca-certificates.crt", ec);
+#ifndef TORRENT_DISABLE_LOGGING
+		if (ec) session_log("SSL load_verify_file failed: %s", ec.message().c_str());
+#endif
+		ec.clear();
+		// RHEL, Fedora, CentOS
+		m_ssl_ctx.load_verify_file("/etc/pki/tls/certs/ca-bundle.crt", ec);
+#ifndef TORRENT_DISABLE_LOGGING
+		if (ec) session_log("SSL load_verify_file failed: %s", ec.message().c_str());
+#endif
+		ec.clear();
+#endif // __linux__
 #endif // TORRENT_USE_SSL
 #ifdef TORRENT_SSL_PEERS
 		m_peer_ssl_ctx.set_verify_mode(ssl::context::verify_none, ec);
+		m_peer_ssl_ctx.set_options(ssl::no_legacy_tls_versions, ec);
 		ssl::set_server_name_callback(ssl::get_handle(m_peer_ssl_ctx), ssl_server_name_callback, this, ec);
 #endif // TORRENT_SSL_PEERS
 
@@ -710,15 +720,6 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 		add_outstanding_async("session_impl::on_tick");
 #endif
 		post(m_io_context, [this]{ wrap(&session_impl::on_tick, error_code()); });
-
-		int const lsd_announce_interval
-			= m_settings.get_int(settings_pack::local_service_announce_interval);
-		int const delay = std::max(lsd_announce_interval
-			/ std::max(static_cast<int>(m_torrents.size()), 1), 1);
-		m_lsd_announce_timer.expires_after(seconds(delay));
-		ADD_OUTSTANDING_ASYNC("session_impl::on_lsd_announce");
-		m_lsd_announce_timer.async_wait([this](error_code const& e) {
-			wrap(&session_impl::on_lsd_announce, e); } );
 
 #ifndef TORRENT_DISABLE_LOGGING
 		session_log(" done starting session");
@@ -812,11 +813,11 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 					val = settings.dict_find_int("proxy_peer_connections");
 					if (val) s.set_bool(settings_pack::proxy_peer_connections, val.int_value() != 0);
 					val = settings.dict_find_string("hostname");
-					if (val) s.set_str(settings_pack::proxy_hostname, val.string_value().to_string());
+					if (val) s.set_str(settings_pack::proxy_hostname, std::string(val.string_value()));
 					val = settings.dict_find_string("password");
-					if (val) s.set_str(settings_pack::proxy_password, val.string_value().to_string());
+					if (val) s.set_str(settings_pack::proxy_password, std::string(val.string_value()));
 					val = settings.dict_find_string("username");
-					if (val) s.set_str(settings_pack::proxy_username, val.string_value().to_string());
+					if (val) s.set_str(settings_pack::proxy_username, std::string(val.string_value()));
 				});
 				need_update_proxy = true;
 			}
@@ -837,13 +838,12 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 				val = settings.dict_find_int("allowed_enc_level");
 				if (val) s.set_int(settings_pack::allowed_enc_level, int(val.int_value()));
 			});
+			sanitize_settings();
 		}
 #endif
 
 		if ((flags & session_handle::save_settings)
-#if TORRENT_ABI_VERSION <= 2
 			|| (flags & session_handle::save_dht_settings)
-#endif
 			)
 		{
 			settings = e->dict_find_dict("settings");
@@ -867,9 +867,7 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 			}
 		}
 
-#if TORRENT_ABI_VERSION <= 2
 		if (flags & session_handle::save_dht_settings)
-#endif
 		{
 			// This is here for backwards compatibility, to support loading state
 			// files in the previous file format, where the DHT settings were in
@@ -891,12 +889,10 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 #endif
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
-#if TORRENT_ABI_VERSION <= 2
 		for (auto& ext : m_ses_extensions[plugins_all_idx])
 		{
 			ext->load_state(*e);
 		}
-#endif
 #endif
 	}
 #endif
@@ -1022,10 +1018,6 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 		session_log(" *** ABORT CALLED ***");
 #endif
 
-		// at this point we cannot call the notify function anymore, since the
-		// session will become invalid.
-		m_alerts.set_notify_function({});
-
 #ifndef TORRENT_DISABLE_EXTENSIONS
 		for (auto& ext : m_ses_extensions[plugins_all_idx])
 		{
@@ -1049,6 +1041,7 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 		m_timer.cancel();
 
 #if TORRENT_USE_I2P
+		m_i2p_reconnect_timer.cancel();
 		m_i2p_conn.close(ec);
 #endif
 		stop_ip_notifier();
@@ -1062,13 +1055,15 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 		m_lsd_announce_timer.cancel();
 
 #ifdef TORRENT_SSL_PEERS
+		// close(), for a socket with a pending async_accept_handshake(), only
+		// cancels the operation, the completion handler still runs later,
+		// asynchronously, and touches the socket. So it must stay alive in
+		// m_incoming_sockets until ssl_handshake() observes the cancellation
+		// and erases it there
+		for (auto const& s : m_incoming_sockets)
 		{
-			auto const sockets = std::move(m_incoming_sockets);
-			for (auto const& s : sockets)
-			{
-				s->close(ec);
-				TORRENT_ASSERT(!ec);
-			}
+			s->close(ec);
+			TORRENT_ASSERT(!ec);
 		}
 #endif
 
@@ -1198,6 +1193,7 @@ bool ssl_server_name_callback(ssl::stream_handle_type stream_handle, std::string
 		TORRENT_ASSERT(is_single_thread());
 		if (!m_ip_filter) m_ip_filter = std::make_shared<ip_filter>();
 		m_ip_filter->add_rule(addr, addr, ip_filter::blocked);
+		if (m_alerts.should_post<ip_ban_alert>()) m_alerts.emplace_alert<ip_ban_alert>(addr);
 		for (auto& i : m_torrents)
 			i->set_ip_filter(m_ip_filter);
 	}
@@ -1295,7 +1291,12 @@ namespace {
 		}
 		else
 		{
-			TORRENT_ASSERT(req.kind == tracker_request::i2p);
+			// the only request that may legitimately have no outgoing socket
+			// is an i2p announce/scrape; it uses the SAM bridge rather than
+			// one of our listen sockets. Other flags (high_priority,
+			// scrape_request, ...) may be combined with i2p, so check the
+			// bit rather than equality.
+			TORRENT_ASSERT(req.kind & tracker_request::i2p);
 			req.listen_port = 1;
 		}
 		m_tracker_manager.queue_request(get_context(), std::move(req), m_settings, c);
@@ -1338,12 +1339,13 @@ namespace {
 
 		using sock_t = peer_class_type_filter::socket_type_t;
 		// assign peer class based on socket type
-		static aux::array<sock_t, 9, socket_type_t> const mapping{{{
+		static aux::array<sock_t, 10, socket_type_t> const mapping{{{
 			sock_t::tcp_socket
 			, sock_t::tcp_socket
 			, sock_t::tcp_socket
 			, sock_t::utp_socket
 			, sock_t::i2p_socket
+			, sock_t::rtc_socket
 			, sock_t::ssl_tcp_socket
 			, sock_t::ssl_tcp_socket
 			, sock_t::ssl_tcp_socket
@@ -1408,10 +1410,12 @@ namespace {
 	int session_impl::copy_pertinent_channels(peer_class_set const& set
 		, int channel, bandwidth_channel** dst, int const max)
 	{
+		TORRENT_ASSERT(max >= 0);
 		int num_channels = set.num_classes();
 		int num_copied = 0;
 		for (int i = 0; i < num_channels; ++i)
 		{
+			if (num_copied >= max) break;
 			peer_class* pc = m_classes.at(set.class_at(i));
 			TORRENT_ASSERT(pc);
 			if (pc == nullptr) continue;
@@ -1420,7 +1424,6 @@ namespace {
 			if (chan->throttle() == 0) continue;
 			dst[num_copied] = chan;
 			++num_copied;
-			if (num_copied == max) break;
 		}
 		return num_copied;
 	}
@@ -1431,9 +1434,9 @@ namespace {
 		return (ch->throttle() > 0 && ch->throttle() < amount);
 	}
 
-	int session_impl::use_quota_overhead(peer_class_set& set, int const amount_down, int const amount_up)
+	std::uint8_t session_impl::use_quota_overhead(peer_class_set& set, int const amount_down, int const amount_up)
 	{
-		int ret = 0;
+		std::uint8_t ret = 0;
 		int const num = set.num_classes();
 		for (int i = 0; i < num; ++i)
 		{
@@ -1442,10 +1445,10 @@ namespace {
 
 			bandwidth_channel* ch = &p->channel[peer_connection::download_channel];
 			if (use_quota_overhead(ch, amount_down))
-				ret |= 1 << peer_connection::download_channel;
+				ret |= 1u << peer_connection::download_channel;
 			ch = &p->channel[peer_connection::upload_channel];
 			if (use_quota_overhead(ch, amount_up))
-				ret |= 1 << peer_connection::upload_channel;
+				ret |= 1u << peer_connection::upload_channel;
 		}
 		return ret;
 	}
@@ -1528,11 +1531,39 @@ namespace {
 		validate_setting(settings_pack::disk_io_read_mode, 0, 3);
 		validate_setting(settings_pack::disk_io_write_mode, 0, 3);
 		validate_setting(settings_pack::choking_algorithm, 0, 3);
-		validate_setting(settings_pack::seed_choking_algorithm, 0, 3);
+		validate_setting(settings_pack::seed_choking_algorithm, 0, 2);
 		validate_setting(settings_pack::suggest_mode, 0, 1);
 		validate_setting(settings_pack::disk_write_mode, 0, 2);
 	}
 #endif
+
+	void session_impl::sanitize_settings()
+	{
+		// allowed_enc_level is a bitmask of settings_pack::pe_plaintext and
+		// settings_pack::pe_rc4. any bits outside of pe_both, or a value with
+		// neither bit set, are invalid; the PE handshake code relies on this
+		// always being one of pe_plaintext, pe_rc4 or pe_both. fall back to
+		// allowing both.
+		int const enc_level = m_settings.get_int(settings_pack::allowed_enc_level);
+		if (enc_level != settings_pack::pe_plaintext && enc_level != settings_pack::pe_rc4
+			&& enc_level != settings_pack::pe_both)
+			m_settings.set_int(settings_pack::allowed_enc_level, settings_pack::pe_both);
+
+		int const out_policy = m_settings.get_int(settings_pack::out_enc_policy);
+		if (out_policy != settings_pack::pe_forced && out_policy != settings_pack::pe_enabled
+			&& out_policy != settings_pack::pe_disabled)
+			m_settings.set_int(settings_pack::out_enc_policy, settings_pack::pe_disabled);
+
+		int const in_policy = m_settings.get_int(settings_pack::in_enc_policy);
+		if (in_policy != settings_pack::pe_forced && in_policy != settings_pack::pe_enabled
+			&& in_policy != settings_pack::pe_disabled)
+			m_settings.set_int(settings_pack::in_enc_policy, settings_pack::pe_disabled);
+
+		int const seed_choke = m_settings.get_int(settings_pack::seed_choking_algorithm);
+		if (seed_choke != settings_pack::round_robin && seed_choke != settings_pack::fastest_upload
+			&& seed_choke != settings_pack::anti_leech)
+			m_settings.set_int(settings_pack::seed_choking_algorithm, settings_pack::round_robin);
+	}
 
 	void session_impl::apply_settings_pack_impl(settings_pack const& pack)
 	{
@@ -1562,6 +1593,8 @@ namespace {
 		validate_settings();
 #endif
 
+		sanitize_settings();
+
 		m_disk_thread->settings_updated();
 
 		if (!reopen_listen_port)
@@ -1587,6 +1620,7 @@ namespace {
 	{
 		int retries = m_settings.get_int(settings_pack::max_retry_port_bind);
 		tcp::endpoint bind_ep(lep.addr, std::uint16_t(lep.port));
+		udp::endpoint udp_bind_ep(lep.addr, std::uint16_t(lep.port));
 
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log())
@@ -1612,6 +1646,7 @@ namespace {
 			? socket_type_t::tcp_ssl
 			: socket_type_t::tcp;
 
+retry:
 		// if we're in force-proxy mode, don't open TCP listen sockets. We cannot
 		// accept connections on our local machine in this case.
 		// TODO: 3 the logic in this if-block should be factored out into a
@@ -1813,90 +1848,109 @@ namespace {
 			= (lep.ssl == transport::ssl)
 			? socket_type_t::utp_ssl
 			: socket_type_t::utp;
-		udp::endpoint udp_bind_ep(bind_ep.address(), bind_ep.port());
 
-		ret->udp_sock = std::make_shared<session_udp_socket>(m_io_context, ret);
-		ret->udp_sock->sock.open(udp_bind_ep.protocol(), ec);
-		if (ec)
+		if (!ret->udp_sock || udp_bind_ep.port() != bind_ep.port())
 		{
-#ifndef TORRENT_DISABLE_LOGGING
-			if (should_log())
+			udp_bind_ep.port(bind_ep.port());
+
+			ret->udp_sock = std::make_shared<session_udp_socket>(m_io_context, ret);
+			ret->udp_sock->sock.open(udp_bind_ep.protocol(), ec);
+			if (ec)
 			{
-				session_log("failed to open UDP socket: %s: %s"
-					, lep.device.c_str(), ec.message().c_str());
-			}
+#ifndef TORRENT_DISABLE_LOGGING
+				if (should_log())
+				{
+					session_log("failed to open UDP socket: %s: %s"
+						, lep.device.c_str(), ec.message().c_str());
+				}
 #endif
 
-			last_op = operation_t::sock_open;
-			if (m_alerts.should_post<listen_failed_alert>())
-				m_alerts.emplace_alert<listen_failed_alert>(lep.device
-					, bind_ep, last_op, ec, udp_sock_type);
+				last_op = operation_t::sock_open;
+				if (m_alerts.should_post<listen_failed_alert>())
+					m_alerts.emplace_alert<listen_failed_alert>(lep.device
+						, bind_ep, last_op, ec, udp_sock_type);
 
-			return ret;
-		}
+				return ret;
+			}
 
 #if TORRENT_HAS_BINDTODEVICE
-		if (!lep.device.empty())
-		{
-			bind_device(ret->udp_sock->sock, lep.device.c_str(), ec);
-#ifndef TORRENT_DISABLE_LOGGING
-			if (ec && should_log())
+			if (!lep.device.empty())
 			{
-				session_log("bind to device failed (device: %s): %s"
-					, lep.device.c_str(), ec.message().c_str());
-			}
+				bind_device(ret->udp_sock->sock, lep.device.c_str(), ec);
+#ifndef TORRENT_DISABLE_LOGGING
+				if (ec && should_log())
+				{
+					session_log("bind to device failed (device: %s): %s"
+						, lep.device.c_str(), ec.message().c_str());
+				}
 #endif // TORRENT_DISABLE_LOGGING
-			ec.clear();
-		}
+				ec.clear();
+			}
 #endif
-		ret->udp_sock->sock.bind(udp_bind_ep, ec);
+			ret->udp_sock->sock.bind(udp_bind_ep, ec);
 
-		while (ec == error_code(error::address_in_use) && retries > 0)
+			while (ec == error_code(error::address_in_use) && retries > 0)
+			{
+				TORRENT_ASSERT_VAL(ec, ec);
+#ifndef TORRENT_DISABLE_LOGGING
+				if (should_log())
+				{
+					session_log("failed to bind udp socket to: %s on device: %s :"
+						" [%s] (%d) %s (retries: %d)"
+						, print_endpoint(udp_bind_ep).c_str()
+						, lep.device.c_str()
+						, ec.category().name(), ec.value(), ec.message().c_str()
+						, retries);
+				}
+#endif
+				ec.clear();
+				--retries;
+				udp_bind_ep.port(udp_bind_ep.port() + 1);
+				ret->udp_sock->sock.bind(udp_bind_ep, ec);
+			}
+
+			if (ec == error_code(error::address_in_use)
+				&& m_settings.get_bool(settings_pack::listen_system_port_fallback)
+				&& udp_bind_ep.port() != 0)
+			{
+				// instead of giving up, try let the OS pick a port
+				udp_bind_ep.port(0);
+				ec.clear();
+				ret->udp_sock->sock.bind(udp_bind_ep, ec);
+			}
+
+			last_op = operation_t::sock_bind;
+			if (ec)
+			{
+#ifndef TORRENT_DISABLE_LOGGING
+				if (should_log())
+				{
+					session_log("failed to bind UDP socket: %s: %s"
+						, lep.device.c_str(), ec.message().c_str());
+				}
+#endif
+
+				if (m_alerts.should_post<listen_failed_alert>())
+					m_alerts.emplace_alert<listen_failed_alert>(lep.device
+						, udp_bind_ep, last_op, ec, udp_sock_type);
+
+				return ret;
+			}
+
+			if (udp_bind_ep.port() == 0)
+				udp_bind_ep = ret->udp_sock->sock.local_endpoint(ec);
+		}
+
+		if (bind_ep.port() != udp_bind_ep.port())
 		{
-			TORRENT_ASSERT_VAL(ec, ec);
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log())
 			{
-				session_log("failed to bind udp socket to: %s on device: %s :"
-					" [%s] (%d) %s (retries: %d)"
-					, print_endpoint(bind_ep).c_str()
-					, lep.device.c_str()
-					, ec.category().name(), ec.value(), ec.message().c_str()
-					, retries);
+				session_log("TCP and UDP sockets bound to different ports, starting over");
 			}
 #endif
-			ec.clear();
-			--retries;
-			udp_bind_ep.port(udp_bind_ep.port() + 1);
-			ret->udp_sock->sock.bind(udp_bind_ep, ec);
-		}
-
-		if (ec == error_code(error::address_in_use)
-			&& m_settings.get_bool(settings_pack::listen_system_port_fallback)
-			&& udp_bind_ep.port() != 0)
-		{
-			// instead of giving up, try let the OS pick a port
-			udp_bind_ep.port(0);
-			ec.clear();
-			ret->udp_sock->sock.bind(udp_bind_ep, ec);
-		}
-
-		last_op = operation_t::sock_bind;
-		if (ec)
-		{
-#ifndef TORRENT_DISABLE_LOGGING
-			if (should_log())
-			{
-				session_log("failed to bind UDP socket: %s: %s"
-					, lep.device.c_str(), ec.message().c_str());
-			}
-#endif
-
-			if (m_alerts.should_post<listen_failed_alert>())
-				m_alerts.emplace_alert<listen_failed_alert>(lep.device
-					, bind_ep, last_op, ec, udp_sock_type);
-
-			return ret;
+			bind_ep.port(udp_bind_ep.port());
+			goto retry;
 		}
 
 		// if we did not open a TCP listen socket, ret->local_endpoint was never
@@ -2036,8 +2090,30 @@ namespace {
 
 		// if we don't proxy peer connections, don't apply the special logic for
 		// proxies
-		if (m_settings.get_int(settings_pack::proxy_type) != settings_pack::none
-			&& m_settings.get_bool(settings_pack::proxy_peer_connections))
+		bool const use_proxy = m_settings.get_int(settings_pack::proxy_type) != settings_pack::none
+			&& m_settings.get_bool(settings_pack::proxy_peer_connections);
+
+		// the interface list is needed to build per-interface listen endpoints
+		// below (when not proxying peer connections), and to refresh the cache
+		// verify_bound_address() relies on for every peer connection (only
+		// relevant when outgoing_interfaces restricts which interfaces we
+		// bind to). Skip the netlink round-trip when neither applies.
+		std::vector<ip_interface> ifs;
+		if (!use_proxy || !m_outgoing_interfaces.empty())
+		{
+			ifs = enum_net_interfaces(m_io_context, ec);
+			if (ec && m_alerts.should_post<listen_failed_alert>())
+			{
+				m_alerts.emplace_alert<listen_failed_alert>(
+					"", operation_t::enum_if, ec, socket_type_t::tcp);
+			}
+			else if (!ec)
+			{
+				m_cached_interfaces = ifs;
+			}
+		}
+
+		if (use_proxy)
 		{
 			// we will be able to accept incoming connections over UDP. so use
 			// one of the ports the user specified to use a consistent port
@@ -2049,15 +2125,10 @@ namespace {
 			listen_endpoint_t ep(address_v4::any(), port, {}
 				, transport::plaintext, listen_socket_t::proxy);
 			eps.emplace_back(ep);
+			++m_listen_socket_version;
 		}
 		else
 		{
-			std::vector<ip_interface> const ifs = enum_net_interfaces(m_io_context, ec);
-			if (ec && m_alerts.should_post<listen_failed_alert>())
-			{
-				m_alerts.emplace_alert<listen_failed_alert>(""
-					, operation_t::enum_if, ec, socket_type_t::tcp);
-			}
 			auto const routes = enum_routes(m_io_context, ec);
 			if (ec && m_alerts.should_post<listen_failed_alert>())
 			{
@@ -2117,6 +2188,9 @@ namespace {
 		}
 
 		auto remove_iter = partition_listen_sockets(eps, m_listen_sockets);
+
+		if (remove_iter != m_listen_sockets.end() || !eps.empty())
+			++m_listen_socket_version;
 
 		while (remove_iter != m_listen_sockets.end())
 		{
@@ -2288,7 +2362,7 @@ namespace {
 		// it was disabled at. This change would affect the ABI in 1.2, so
 		// should be done in 2.0 or later
 		for (auto& t : m_torrents)
-			t->enable_all_trackers();
+			t->on_listen_sockets_changed();
 	}
 
 	void session_impl::reopen_network_sockets(reopen_network_flags_t const options)
@@ -2338,6 +2412,16 @@ namespace {
 		}
 	}
 
+#if TORRENT_USE_I2P
+
+	namespace {
+		// I2P reconnection timing constants
+		constexpr seconds initial_reconnect_delay = seconds(1);
+		constexpr seconds max_reconnect_delay = minutes(5);
+	}
+
+#endif
+
 	void session_impl::update_i2p_bridge()
 	{
 		// we need this socket to be open before we
@@ -2345,6 +2429,11 @@ namespace {
 		// pause the session now and resume it once we've
 		// established the i2p SAM connection
 #if TORRENT_USE_I2P
+		// Cancel any pending reconnection timer
+		m_i2p_reconnect_timer.cancel();
+		m_i2p_reconnecting = false;
+		m_i2p_reconnect_delay = initial_reconnect_delay;
+
 		if (m_settings.get_str(settings_pack::i2p_hostname).empty())
 		{
 			error_code ec;
@@ -2357,6 +2446,8 @@ namespace {
 			, m_settings.get_int(settings_pack::i2p_outbound_quantity)
 			, m_settings.get_int(settings_pack::i2p_inbound_length)
 			, m_settings.get_int(settings_pack::i2p_outbound_length)
+			, m_settings.get_int(settings_pack::i2p_inbound_length_variance)
+			, m_settings.get_int(settings_pack::i2p_outbound_length_variance)
 		};
 		m_i2p_conn.open(m_settings.get_str(settings_pack::i2p_hostname)
 			, m_settings.get_int(settings_pack::i2p_port)
@@ -2382,8 +2473,13 @@ namespace {
 #endif
 
 #if TORRENT_USE_I2P
+
 	void session_impl::on_i2p_open(error_code const& ec)
 	{
+		// the SAM session was closed or replaced
+		if (ec == boost::asio::error::operation_aborted)
+			return;
+
 		if (ec)
 		{
 			if (m_alerts.should_post<i2p_alert>())
@@ -2393,7 +2489,15 @@ namespace {
 			if (should_log())
 				session_log("i2p open failed (%d) %s", ec.value(), ec.message().c_str());
 #endif
+			// Schedule reconnection attempt with exponential backoff
+			schedule_i2p_reconnect();
+			return;
 		}
+
+		// Connection successful, reset backoff delay
+		m_i2p_reconnecting = false;
+		m_i2p_reconnect_delay = initial_reconnect_delay;
+
 		// now that we have our i2p connection established
 		// it's OK to start torrents and use this socket to
 		// do i2p name lookups
@@ -2412,7 +2516,7 @@ namespace {
 				, nullptr, nullptr, true, false));
 
 		ADD_OUTSTANDING_ASYNC("session_impl::on_i2p_accept");
-		auto& s = boost::get<i2p_stream>(*m_i2p_listen_socket);
+		auto& s = std::get<i2p_stream>(*m_i2p_listen_socket);
 		s.set_command(i2p_stream::cmd_accept);
 		s.set_session_id(m_i2p_conn.session_id());
 
@@ -2438,9 +2542,75 @@ namespace {
 #endif
 			return;
 		}
-		incoming_connection(std::move(*m_i2p_listen_socket));
+
+		// reject before a peer_connection exists, so an invalid destination
+		// cannot trigger the torrent's connection limit eviction
+		if (!is_valid_i2p_destination(std::get<i2p_stream>(*m_i2p_listen_socket).destination()))
+		{
+#ifndef TORRENT_DISABLE_LOGGING
+			if (should_log())
+				session_log(" <== INCOMING CONNECTION [ rejected, invalid i2p destination ]");
+#endif
+		}
+		else
+		{
+			incoming_connection(std::move(*m_i2p_listen_socket));
+		}
 		m_i2p_listen_socket.reset();
 		open_new_incoming_i2p_connection();
+	}
+
+	void session_impl::schedule_i2p_reconnect()
+	{
+		if (m_abort) return;
+
+		// If I2P is not configured, don't schedule reconnection
+		if (m_settings.get_str(settings_pack::i2p_hostname).empty()) return;
+
+		// Already reconnecting
+		if (m_i2p_reconnecting) return;
+
+#ifndef TORRENT_DISABLE_LOGGING
+		if (should_log())
+			session_log("scheduling i2p reconnection in %d seconds", m_i2p_reconnect_delay.count());
+#endif
+
+		m_i2p_reconnecting = true;
+
+		// Cancel any existing timer
+		m_i2p_reconnect_timer.cancel();
+
+		// Schedule reconnection with current delay
+		m_i2p_reconnect_timer.expires_after(m_i2p_reconnect_delay);
+		std::weak_ptr<session_impl> self = shared_from_this();
+		m_i2p_reconnect_timer.async_wait(
+			[self](error_code const& ec) {
+				if (auto sp = self.lock()) {
+					sp->on_i2p_reconnect_timer(ec);
+				}
+			});
+
+		// Apply exponential backoff for next attempt
+		m_i2p_reconnect_delay *= 2;
+		if (m_i2p_reconnect_delay > max_reconnect_delay) m_i2p_reconnect_delay = max_reconnect_delay;
+	}
+
+	void session_impl::on_i2p_reconnect_timer(error_code const& ec)
+	{
+		if (ec == boost::asio::error::operation_aborted) return;
+		if (m_abort) return;
+
+		// Check if I2P is still configured and not already connected
+		if (m_settings.get_str(settings_pack::i2p_hostname).empty()) return;
+		if (m_i2p_conn.is_open()) return;
+
+#ifndef TORRENT_DISABLE_LOGGING
+		if (should_log())
+			session_log("attempting i2p reconnection");
+#endif
+
+		// Attempt to reconnect
+		update_i2p_bridge();
 	}
 #endif
 
@@ -2458,7 +2628,8 @@ namespace {
 			return;
 		}
 
-		auto s = std::static_pointer_cast<aux::listen_socket_t>(si)->udp_sock;
+		auto ls = std::static_pointer_cast<aux::listen_socket_t>(si);
+		auto& s = ls->udp_sock;
 
 		s->sock.send_hostname(hostname, port, p, ec, flags);
 
@@ -2467,8 +2638,11 @@ namespace {
 		{
 			s->write_blocked = true;
 			ADD_OUTSTANDING_ASYNC("session_impl::on_udp_writeable");
-			s->sock.async_write(std::bind(&session_impl::on_udp_writeable
-				, this, s, _1));
+			s->sock.async_write(std::bind(&session_impl::on_udp_writeable,
+				this,
+				std::weak_ptr<listen_socket_t>(ls),
+				ls->ssl,
+				_1));
 		}
 	}
 
@@ -2485,7 +2659,8 @@ namespace {
 			return;
 		}
 
-		auto s = std::static_pointer_cast<aux::listen_socket_t>(si)->udp_sock;
+		auto ls = std::static_pointer_cast<aux::listen_socket_t>(si);
+		auto& s = ls->udp_sock;
 
 		// the destination address family matching the local socket's address
 		// family does not hold for proxies that we talk to over IPv4 but can
@@ -2500,35 +2675,37 @@ namespace {
 		{
 			s->write_blocked = true;
 			ADD_OUTSTANDING_ASYNC("session_impl::on_udp_writeable");
-			s->sock.async_write(std::bind(&session_impl::on_udp_writeable
-				, this, s, _1));
+			s->sock.async_write(std::bind(&session_impl::on_udp_writeable,
+				this,
+				std::weak_ptr<listen_socket_t>(ls),
+				ls->ssl,
+				_1));
 		}
 	}
 
-	void session_impl::on_udp_writeable(std::weak_ptr<session_udp_socket> sock, error_code const& ec)
+	void session_impl::on_udp_writeable(
+		std::weak_ptr<listen_socket_t> ls, transport const ssl, error_code const&)
 	{
 		COMPLETE_ASYNC("session_impl::on_udp_writeable");
-		if (ec) return;
 
-		auto s = sock.lock();
-		if (!s) return;
+		if (auto l = ls.lock())
+		{
+			l->udp_sock->write_blocked = false;
+		}
 
-		s->write_blocked = false;
-
+		// the error is ignored on purpose. Stalled uTP sockets only discover
+		// a closed socket by retrying the send, and they are never deleted
+		// while stalled
 #ifdef TORRENT_SSL_PEERS
-		auto i = std::find_if(
-			m_listen_sockets.begin(), m_listen_sockets.end()
-			, [&s] (std::shared_ptr<listen_socket_t> const& ls) { return ls->udp_sock == s; });
+		if (ssl == transport::ssl)
+		{
+			m_ssl_utp_socket_manager.writable(ls);
+			return;
+		}
+#else
+		TORRENT_UNUSED(ssl);
 #endif
-
-		// notify the utp socket manager it can start sending on the socket again
-		struct utp_socket_manager& mgr =
-#ifdef TORRENT_SSL_PEERS
-			(i != m_listen_sockets.end() && (*i)->ssl == transport::ssl) ? m_ssl_utp_socket_manager :
-#endif
-			m_utp_socket_manager;
-
-		mgr.writable();
+		m_utp_socket_manager.writable(ls);
 	}
 
 
@@ -2849,7 +3026,7 @@ namespace {
 			// for SSL connections, incoming_connection() is called
 			// after the handshake is done
 			ADD_OUTSTANDING_ASYNC("session_impl::ssl_handshake");
-			boost::get<ssl_stream<tcp::socket>>(**iter).async_accept_handshake(
+			std::get<ssl_stream<tcp::socket>>(**iter).async_accept_handshake(
 				[this, sock] (error_code const& err) { ssl_handshake(err, sock); });
 		}
 		else
@@ -2874,7 +3051,7 @@ namespace {
 		// for SSL connections, incoming_connection() is called
 		// after the handshake is done
 		ADD_OUTSTANDING_ASYNC("session_impl::ssl_handshake");
-		boost::get<ssl_stream<utp_stream>>(**iter).async_accept_handshake(
+		std::get<ssl_stream<utp_stream>>(**iter).async_accept_handshake(
 			[this, sock] (error_code const& err) { ssl_handshake(err, sock); });
 	}
 
@@ -2975,7 +3152,7 @@ namespace {
 		}
 
 		if (!m_settings.get_bool(settings_pack::enable_incoming_tcp)
-			&& boost::get<tcp::socket>(&s))
+			&& std::get_if<tcp::socket>(&s))
 		{
 #ifndef TORRENT_DISABLE_LOGGING
 			session_log("<== INCOMING CONNECTION [ rejected TCP connection ]");
@@ -3017,20 +3194,8 @@ namespace {
 						, endp, peer_blocked_alert::invalid_local_interface);
 				return;
 			}
-			if (!verify_bound_address(local.address(), is_utp(s), ec))
+			if (!verify_bound_address(local.address(), is_utp(s)))
 			{
-				if (ec)
-				{
-#ifndef TORRENT_DISABLE_LOGGING
-					if (should_log())
-					{
-						session_log("<== INCOMING CONNECTION [ rejected, not allowed local interface: %s ]"
-							, print_error(ec).c_str());
-					}
-#endif
-					return;
-				}
-
 #ifndef TORRENT_DISABLE_LOGGING
 				if (should_log())
 				{
@@ -3334,7 +3499,7 @@ namespace {
 		int const header = (ipv6 ? 40 : 20) + 20;
 		int const mtu = 1500;
 		int const packet_size = mtu - header;
-		int const overhead = std::max(1, (bytes + packet_size - 1) / packet_size) * header;
+		int const overhead = std::max(1, aux::ceil_div(bytes, packet_size)) * header;
 		m_stats_counters.inc_stats_counter(counters::sent_ip_overhead_bytes
 			, overhead);
 		m_stats_counters.inc_stats_counter(counters::recv_ip_overhead_bytes
@@ -3433,7 +3598,8 @@ namespace {
 		}
 
 		ADD_OUTSTANDING_ASYNC("session_impl::on_tick");
-		milliseconds const tick_interval(m_abort ? 100 : m_settings.get_int(settings_pack::tick_interval));
+		int const raw_tick_ms = m_settings.get_int(settings_pack::tick_interval);
+		milliseconds const tick_interval(m_abort ? 100 : std::max(1, raw_tick_ms));
 		m_timer.expires_at(now + tick_interval);
 		m_timer.async_wait(aux::make_handler([this](error_code const& err)
 		{ wrap(&session_impl::on_tick, err); }, m_tick_handler_storage, *this));
@@ -3448,8 +3614,10 @@ namespace {
 		m_ssl_utp_socket_manager.tick(now);
 #endif
 
-		// only tick the following once per second
-		if (now - m_last_second_tick < seconds(1)) return;
+		// only tick the following once per second; a negative tick_interval bypasses
+		// this gate (intended for testing/fuzzing where the second_tick must fire
+		// on every fast tick)
+		if ((m_abort || raw_tick_ms >= 0) && now - m_last_second_tick < seconds(1)) return;
 
 #ifndef TORRENT_DISABLE_DHT
 		if (m_dht
@@ -3458,9 +3626,30 @@ namespace {
 			update_dht_announce_interval();
 #endif
 
+		if (has_lsd()
+			&& m_lsd_interval_update_torrents < 40
+			&& m_lsd_interval_update_torrents != int(m_torrents.size()))
+			update_lsd_announce_interval();
+
 		m_utp_socket_manager.decay();
 #ifdef TORRENT_SSL_PEERS
 		m_ssl_utp_socket_manager.decay();
+#endif
+
+#if TORRENT_USE_I2P
+		// Check I2P connection health and reconnect if needed
+		// This handles cases where the connection drops during operation
+		// (e.g., after sleep/hibernation or SAM bridge restart)
+		if (!m_settings.get_str(settings_pack::i2p_hostname).empty()
+			&& !m_i2p_conn.is_open()
+			&& !m_i2p_reconnecting)
+		{
+#ifndef TORRENT_DISABLE_LOGGING
+			if (should_log())
+				session_log("i2p connection lost, scheduling reconnection");
+#endif
+			schedule_i2p_reconnect();
+		}
 #endif
 
 		int const tick_interval_ms = aux::numeric_cast<int>(total_milliseconds(now - m_last_second_tick));
@@ -3497,6 +3686,7 @@ namespace {
 		switch (m_settings.get_int(settings_pack::mixed_mode_algorithm))
 		{
 			case settings_pack::prefer_tcp:
+			default:
 				set_upload_rate_limit(m_tcp_peer_class, 0);
 				set_download_rate_limit(m_tcp_peer_class, 0);
 				break;
@@ -3776,7 +3966,7 @@ namespace {
 
 	bool session_impl::has_dht() const
 	{
-		return m_dht.get() != nullptr;
+		return m_dht != nullptr;
 	}
 
 	void session_impl::prioritize_dht(std::weak_ptr<torrent> t)
@@ -3875,13 +4065,23 @@ namespace {
 
 		if (m_abort) return;
 
-		ADD_OUTSTANDING_ASYNC("session_impl::on_lsd_announce");
-		// announce on local network every 5 minutes
-		int const delay = std::max(m_settings.get_int(settings_pack::local_service_announce_interval)
-			/ std::max(int(m_torrents.size()), 1), 1);
-		m_lsd_announce_timer.expires_after(seconds(delay));
-		m_lsd_announce_timer.async_wait([this](error_code const& err) {
-			wrap(&session_impl::on_lsd_announce, err); });
+		update_lsd_announce_interval();
+
+		if (!m_lsd_torrents.empty())
+		{
+			std::shared_ptr<torrent> t;
+			do
+			{
+				t = m_lsd_torrents.front().lock();
+				m_lsd_torrents.pop_front();
+			} while (!t && !m_lsd_torrents.empty());
+
+			if (t)
+			{
+				t->lsd_announce();
+				return;
+			}
+		}
 
 		if (m_torrents.empty()) return;
 
@@ -3891,6 +4091,60 @@ namespace {
 		++m_next_lsd_torrent;
 		if (m_next_lsd_torrent >= m_torrents.size())
 			m_next_lsd_torrent = 0;
+	}
+
+	void session_impl::prioritize_lsd(std::weak_ptr<torrent> t)
+	{
+		TORRENT_ASSERT(!m_abort);
+		if (m_abort) return;
+
+		m_lsd_torrents.push_back(t);
+#ifndef TORRENT_DISABLE_LOGGING
+		std::shared_ptr<torrent> tor = t.lock();
+		if (tor && should_log())
+			session_log("prioritizing LSD announce: \"%s\"", tor->name().c_str());
+#endif
+		// trigger an LSD announce right away if we just added a new torrent and
+		// there's no back-log. in the timer handler, as long as there are more
+		// high priority torrents to be announced to LSD, it will keep the
+		// timer interval short until all torrents have been announced.
+		if (m_lsd_torrents.size() == 1)
+		{
+			ADD_OUTSTANDING_ASYNC("session_impl::on_lsd_announce");
+			m_lsd_announce_timer.expires_after(seconds(0));
+			m_lsd_announce_timer.async_wait([this](error_code const& err) {
+				wrap(&session_impl::on_lsd_announce, err); });
+		}
+	}
+
+	void session_impl::update_lsd_announce_interval()
+	{
+		if (!has_lsd())
+		{
+#ifndef TORRENT_DISABLE_LOGGING
+			session_log("not starting LSD announce timer: LSD disabled");
+#endif
+			return;
+		}
+
+		if (m_abort) return;
+
+		m_lsd_interval_update_torrents = int(m_torrents.size());
+
+		ADD_OUTSTANDING_ASYNC("session_impl::on_lsd_announce");
+		int delay = std::max(1000 * m_settings.get_int(settings_pack::local_service_announce_interval)
+			/ std::max(int(m_torrents.size()), 1), 1);
+
+		if (!m_lsd_torrents.empty())
+		{
+			// we have prioritized torrents that need an initial LSD announce.
+			// Don't wait too long until we announce those.
+			delay = std::min(4000, delay);
+		}
+
+		m_lsd_announce_timer.expires_after(milliseconds(delay));
+		m_lsd_announce_timer.async_wait([this](error_code const& e) {
+			wrap(&session_impl::on_lsd_announce, e); });
 	}
 
 	void session_impl::auto_manage_checking_torrents(std::vector<torrent*>& list
@@ -4021,10 +4275,13 @@ namespace {
 				, [](torrent const* lhs, torrent const* rhs)
 				{ return lhs->sequence_number() < rhs->sequence_number(); });
 
-			std::partial_sort(seeds.begin(), seeds.begin() +
-				std::min(hard_limit, int(seeds.size())), seeds.end()
-				, [this](torrent const* lhs, torrent const* rhs)
-				{ return lhs->seed_rank(m_settings) > rhs->seed_rank(m_settings); });
+			time_point32 const now = aux::time_now32();
+			std::partial_sort(seeds.begin(),
+				seeds.begin() + std::min(hard_limit, int(seeds.size())),
+				seeds.end(),
+				[this, now](torrent const* lhs, torrent const* rhs) {
+					return lhs->seed_rank(m_settings, now) > rhs->seed_rank(m_settings, now);
+				});
 		}
 
 		auto_manage_checking_torrents(checking, checking_limit);
@@ -4138,7 +4395,7 @@ namespace {
 		// collect the n best candidates. maybe just a queue of peers would make
 		// even more sense, just pick the next peer in the queue for unchoking. It
 		// would be O(1).
-		for (auto& i : m_connections)
+		for (auto const& i : m_connections)
 		{
 			peer_connection* const p = i.get();
 			TORRENT_ASSERT(p);
@@ -4202,7 +4459,7 @@ namespace {
 			if (pi->optimistically_unchoked)
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-					p->peer_log(peer_log_alert::info, "OPTIMISTIC UNCHOKE"
+					p->peer_log(peer_log_alert::info, peer_log_alert::optimistic_unchoke
 						, "already unchoked | session-time: %d"
 						, pi->last_optimistically_unchoked);
 #endif
@@ -4227,7 +4484,7 @@ namespace {
 					m_stats_counters.inc_stats_counter(counters::num_peers_up_unchoked_optimistic);
 					pi->last_optimistically_unchoked = std::uint16_t(session_time());
 #ifndef TORRENT_DISABLE_LOGGING
-					p->peer_log(peer_log_alert::info, "OPTIMISTIC UNCHOKE"
+					p->peer_log(peer_log_alert::info, peer_log_alert::optimistic_unchoke
 						, "session-time: %d", pi->last_optimistically_unchoked);
 #endif
 				}
@@ -4481,7 +4738,7 @@ namespace {
 
 		// go through all the peers and unchoke the first ones and choke
 		// all the other ones.
-		for (auto p : peers)
+		for (auto* const p : peers)
 		{
 			TORRENT_ASSERT(p != nullptr);
 			TORRENT_ASSERT(!p->ignore_unchoke_slots());
@@ -4543,7 +4800,7 @@ namespace {
 		TORRENT_UNUSED(pc);
 		TORRENT_UNUSED(info_hash);
 #endif
-		return std::shared_ptr<torrent>();
+		return {};
 	}
 
 	// the return value from this function is valid only as long as the
@@ -4564,7 +4821,7 @@ namespace {
 		}
 #endif
 		if (i != nullptr) return i->shared_from_this();
-		return std::weak_ptr<torrent>();
+		return {};
 	}
 
 	void session_impl::insert_torrent(info_hash_t const& ih, std::shared_ptr<torrent> const& t)
@@ -4853,14 +5110,13 @@ namespace {
 		return ret;
 	}
 
-	torrent_handle session_impl::find_torrent_handle(sha1_hash const& info_hash)
+	torrent_handle session_impl::find_torrent_handle(info_hash_t const& info_hash)
 	{
-		return torrent_handle(find_torrent(info_hash_t(info_hash)));
+		return torrent_handle(find_torrent(info_hash));
 	}
 
-	void session_impl::async_add_torrent(add_torrent_params* params)
+	void session_impl::async_add_torrent(std::unique_ptr<add_torrent_params> params)
 	{
-		std::unique_ptr<add_torrent_params> holder(params);
 		error_code ec;
 		add_torrent(std::move(*params), ec);
 	}
@@ -4887,11 +5143,6 @@ namespace {
 		// the scope
 		auto abort_torrent = aux::scope_end([&]{ if (torrent_ptr) torrent_ptr->abort(); });
 
-#ifndef TORRENT_DISABLE_EXTENSIONS
-		auto extensions = std::move(params.extensions);
-		auto const userdata = std::move(params.userdata);
-#endif
-
 		// copy the most important fields from params to pass back in the
 		// add_torrent_alert
 		add_torrent_params alert_params;
@@ -4901,6 +5152,11 @@ namespace {
 		alert_params.save_path = params.save_path;
 		alert_params.userdata = params.userdata;
 		alert_params.trackerid = params.trackerid;
+
+#ifndef TORRENT_DISABLE_EXTENSIONS
+		auto extensions = std::move(params.extensions);
+		auto const userdata = params.userdata;
+#endif
 
 		auto const flags = params.flags;
 
@@ -4995,7 +5251,7 @@ namespace {
 		using ret_t = std::tuple<std::shared_ptr<torrent>, info_hash_t, bool>;
 
 #if TORRENT_ABI_VERSION == 1
-		if (string_begins_no_case("magnet:", params.url.c_str()))
+		if (string_begins_no_case("magnet:", params.url))
 		{
 			parse_magnet_uri(params.url, params, ec);
 			if (ec) return ret_t{ptr_t(), params.info_hashes, false};
@@ -5025,14 +5281,27 @@ namespace {
 		}
 
 #ifndef TORRENT_DISABLE_DHT
-		// add params.dht_nodes to the DHT, if enabled
-		for (auto const& n : params.dht_nodes)
-			add_dht_node_name(n);
-
-		if (params.ti)
+#if TORRENT_USE_I2P
+		// pinging nodes supplied by the torrent's creator would reveal our
+		// IP to them, deanonymizing us for an i2p torrent
+		bool const skip_dht_nodes = !m_settings.get_bool(settings_pack::allow_i2p_mixed)
+			&& ((params.flags & torrent_flags::i2p_torrent) || (params.ti && params.ti->is_i2p()));
+#else
+		bool const skip_dht_nodes = false;
+#endif
+		if (!skip_dht_nodes)
 		{
-			for (auto const& n : params.ti->nodes())
+			// add params.dht_nodes to the DHT, if enabled
+			for (auto const& n : params.dht_nodes)
 				add_dht_node_name(n);
+
+#if TORRENT_ABI_VERSION < 4
+			if (params.ti)
+			{
+				for (auto const& n : params.ti->nodes())
+					add_dht_node_name(n);
+			}
+#endif
 		}
 #endif
 
@@ -5056,8 +5325,17 @@ namespace {
 
 		if (!params.info_hashes.has_v1() && !params.info_hashes.has_v2())
 		{
-			ec = errors::missing_info_hash_in_uri;
-			return ret_t{ptr_t(), params.info_hashes, false};
+#if TORRENT_ABI_VERSION < 3
+			if (!params.info_hash.is_all_zeros())
+			{
+				params.info_hashes.v1 = params.info_hash;
+			}
+			else
+#endif
+			{
+				ec = errors::missing_info_hash_in_uri;
+				return ret_t{ptr_t(), params.info_hashes, false};
+			}
 		}
 
 		// is the torrent already active?
@@ -5081,6 +5359,13 @@ namespace {
 			l.reserve(num_torrents + 1);
 		}
 
+		// the torrent may have inserted itself into any of m_torrent_lists,
+		// so we must abort() before the torrent destructs, to avoid a dangling
+		// pointer in the list
+		auto abort_partial = aux::scope_end([&] {
+			if (torrent_ptr) torrent_ptr->abort();
+		});
+
 		try
 		{
 			torrent_ptr = std::make_shared<torrent>(*this, m_paused, std::move(params));
@@ -5091,6 +5376,8 @@ namespace {
 			ec = e.code();
 			return ret_t{ptr_t(), params.info_hashes, false};
 		}
+
+		abort_partial.disarm();
 
 		// it's fine to copy this moved-from info_hash_t object, since its move
 		// construction is just a copy.
@@ -5143,18 +5430,18 @@ namespace {
 			utp_socket_impl* impl = nullptr;
 			transport ssl = transport::plaintext;
 #if TORRENT_USE_SSL
-			if (boost::get<ssl_stream<utp_stream>>(&s) != nullptr)
+			if (std::get_if<ssl_stream<utp_stream>>(&s.var()) != nullptr)
 			{
-				impl = boost::get<ssl_stream<utp_stream>>(s).next_layer().get_impl();
+				impl = std::get<ssl_stream<utp_stream>>(s).next_layer().get_impl();
 				ssl = transport::ssl;
 			}
 			else
 #endif
-				impl = boost::get<utp_stream>(s).get_impl();
+				impl = std::get<utp_stream>(s).get_impl();
 
 			std::vector<std::shared_ptr<listen_socket_t>> with_gateways;
 			std::shared_ptr<listen_socket_t> match;
-			for (auto& ls : m_listen_sockets)
+			for (auto const& ls : m_listen_sockets)
 			{
 				// this is almost, but not quite, like can_route()
 				if (!(ls->flags & listen_socket_t::proxy)
@@ -5209,7 +5496,7 @@ namespace {
 	}
 
 	// verify that ``addr``s interface allows incoming connections
-	bool session_impl::verify_incoming_interface(address const& addr)
+	bool session_impl::verify_incoming_interface(address const& addr) const
 	{
 		auto const iter = std::find_if(m_listen_sockets.begin(), m_listen_sockets.end()
 			, [&addr](std::shared_ptr<listen_socket_t> const& s)
@@ -5227,8 +5514,7 @@ namespace {
 	// sure one of the allowed interfaces exists and maybe that it's the
 	// default route. For systems that have SO_BINDTODEVICE, it should be
 	// enough to just know that one of the devices exist
-	bool session_impl::verify_bound_address(address const& addr, bool utp
-		, error_code& ec)
+	bool session_impl::verify_bound_address(address const& addr, bool utp)
 	{
 		TORRENT_UNUSED(utp);
 
@@ -5245,12 +5531,15 @@ namespace {
 		}
 
 		// we didn't find the address as an IP in the interface list. Now,
-		// resolve which device (if any) has this IP address.
-		std::string const device = device_for_address(addr, m_io_context, ec);
-		if (ec) return false;
+		// resolve which device (if any) has this IP address. Cached, since
+		// this runs on every incoming and outgoing peer connection.
+		auto const iter = std::find_if(m_cached_interfaces.begin(),
+			m_cached_interfaces.end(),
+			[&addr](ip_interface const& iface) { return iface.interface_address == addr; });
 
 		// if no device was found to have this address, we fail
-		if (device.empty()) return false;
+		if (iter == m_cached_interfaces.end()) return false;
+		std::string const device = iter->name;
 
 		return std::any_of(m_outgoing_interfaces.begin(), m_outgoing_interfaces.end()
 			, [&device](std::string const& s) { return s == device; });
@@ -5563,9 +5852,9 @@ namespace {
 		return 0;
 	}
 
-	int session_impl::get_listen_port(transport const ssl, aux::listen_socket_handle const& s)
+	int session_impl::get_listen_port(transport const ssl, aux::listen_socket_handle const& s) const
 	{
-		auto socket = s.get();
+		auto* socket = s.get();
 		if (socket->ssl != ssl)
 		{
 			auto alt_socket = std::find_if(m_listen_sockets.begin(), m_listen_sockets.end()
@@ -5581,7 +5870,7 @@ namespace {
 		return socket->udp_external_port();
 	}
 
-	int session_impl::listen_port(transport const ssl, address const& local_addr)
+	int session_impl::listen_port(transport const ssl, address const& local_addr) const
 	{
 		auto socket = std::find_if(m_listen_sockets.begin(), m_listen_sockets.end()
 			, [&](std::shared_ptr<listen_socket_t> const& e)
@@ -5616,7 +5905,7 @@ namespace {
 		std::shared_ptr<torrent> t = find_torrent(info_hash_t(ih)).lock();
 		if (!t) return;
 		// don't add peers from lsd to private torrents
-		if (t->torrent_file().priv() || (t->torrent_file().is_i2p()
+		if (t->torrent_file().priv() || (t->is_i2p()
 			&& !m_settings.get_bool(settings_pack::allow_i2p_mixed))) return;
 
 		protocol_version const v = ih == t->torrent_file().info_hashes().v1
@@ -5649,13 +5938,22 @@ namespace {
 		{
 			// the natpmp constructor may fail and call the callbacks
 			// into the session_impl.
-			s->natpmp_mapper = std::make_shared<natpmp>(m_io_context, *this, listen_socket_handle(s));
+			s->natpmp_mapper = std::make_shared<natpmp>(m_io_context, m_settings, *this, listen_socket_handle(s));
 			ip_interface ip;
 			ip.interface_address = s->local_endpoint.address();
 			ip.netmask = s->netmask;
 			std::strncpy(ip.name, s->device.c_str(), sizeof(ip.name) - 1);
 			ip.name[sizeof(ip.name) - 1] = '\0';
-			s->natpmp_mapper->start(ip);
+
+			std::string gateway = m_settings.get_str(settings_pack::natpmp_gateway);
+			std::optional<address> gateway_addr = std::nullopt;
+			if (!gateway.empty())
+			{
+				error_code ec;
+				gateway_addr = make_address(gateway, ec);
+				if (ec) gateway_addr.reset();
+			}
+			s->natpmp_mapper->start(ip, gateway_addr);
 		}
 	}
 
@@ -5685,7 +5983,9 @@ namespace {
 		{
 			// TODO: 1 report the proper address of the router as the source IP of
 			// this vote of our external address, instead of the empty address
-			listen_socket->external_address.cast_vote(external_ip, source_router, address());
+			auto sock = ls.m_sock.lock();
+			TORRENT_ASSERT(sock);
+			if (sock) set_external_address(sock, external_ip, source_router, address());
 		}
 
 		// need to check whether this mapping is for one of session ports (it could also be a user mapping)
@@ -5921,7 +6221,6 @@ namespace {
 #if TORRENT_ABI_VERSION <= 2
 	void session_impl::set_dht_settings(dht::dht_settings const& settings)
 	{
-#ifndef TORRENT_DISABLE_DHT
 #define SET_BOOL(name) m_settings.set_bool(settings_pack::dht_ ## name, settings.name)
 #define SET_INT(name) m_settings.set_int(settings_pack::dht_ ## name, settings.name)
 
@@ -5949,13 +6248,11 @@ namespace {
 #undef SET_BOOL
 #undef SET_INT
 		update_dht_upload_rate_limit();
-#endif
 	}
 
 	dht::dht_settings session_impl::get_dht_settings() const
 	{
 		dht::dht_settings sett;
-#ifndef TORRENT_DISABLE_DHT
 #define SET_BOOL(name) \
 		sett.name = m_settings.get_bool( settings_pack::dht_ ## name )
 #define SET_INT(name) \
@@ -5984,7 +6281,6 @@ namespace {
 		SET_INT(max_infohashes_sample_count);
 #undef SET_BOOL
 #undef SET_INT
-#endif
 		return sett;
 	}
 #endif
@@ -6236,6 +6532,12 @@ namespace {
 
 	session_impl::~session_impl()
 	{
+		// the network thread has exited by now, so this is the only thread
+		// touching session state. Registering it lets the single thread checks
+		// hold for everything destructed from here, including torrents kept
+		// alive by the disk I/O
+		thread_started();
+
 		// since we're destructing the session, no more alerts will make it out to
 		// the user. So stop posting them now
 		m_alerts.set_alert_mask({});
@@ -6383,7 +6685,7 @@ namespace {
 				{
 					session_log(">>> SET_DSCP [ tcp (%s %d) value: %x e: %s ]"
 						, l->sock->local_endpoint().address().to_string().c_str()
-						, l->sock->local_endpoint().port(), value, ec.message().c_str());
+						, l->sock->local_endpoint().port(), std::uint32_t(value), ec.message().c_str());
 				}
 #endif
 			}
@@ -6399,7 +6701,7 @@ namespace {
 					session_log(">>> SET_DSCP [ udp (%s %d) value: %x e: %s ]"
 						, l->udp_sock->sock.local_endpoint().address().to_string().c_str()
 						, l->udp_sock->sock.local_port()
-						, value, ec.message().c_str());
+						, std::uint32_t(value), ec.message().c_str());
 				}
 #endif
 			}
@@ -6793,7 +7095,7 @@ namespace {
 
 #endif
 
-	alert* session_impl::wait_for_alert(time_duration max_wait)
+	bool session_impl::wait_for_alert(time_duration max_wait)
 	{
 		return m_alerts.wait_for_alert(max_wait);
 	}
@@ -6838,6 +7140,7 @@ namespace {
 				s->lsd.reset();
 			}
 		}
+		update_lsd_announce_interval();
 	}
 
 	void session_impl::start_natpmp()
@@ -6953,7 +7256,7 @@ namespace {
 		}
 	}
 
-	external_ip session_impl::external_address() const
+	aux::external_ip session_impl::external_address() const
 	{
 		address ips[2][2];
 
@@ -7073,6 +7376,8 @@ namespace {
 #endif
 		return false;
 	}
+
+	ip_filter const* session_impl::get_dht_ip_filter() const { return m_ip_filter.get(); }
 
 	void session_impl::set_external_address(
 		tcp::endpoint const& local_endpoint, address const& ip
@@ -7204,6 +7509,8 @@ namespace {
 		int unchokes_all = 0;
 		int num_optimistic = 0;
 		int disk_queue[2] = {0, 0};
+		int peers_up_requests = 0;
+		int peers_down_requests = 0;
 		for (auto const& p : m_connections)
 		{
 			TORRENT_ASSERT(p);
@@ -7215,6 +7522,11 @@ namespace {
 
 			if (p->m_channel_state[0] & peer_info::bw_disk) ++disk_queue[0];
 			if (p->m_channel_state[1] & peer_info::bw_disk) ++disk_queue[1];
+
+			if (!p->upload_queue().empty())
+				++peers_up_requests;
+			if (!p->download_queue().empty())
+				++peers_down_requests;
 
 			if (p->ignore_unchoke_slots())
 			{
@@ -7237,6 +7549,11 @@ namespace {
 
 		for (auto const& p : m_undead_peers)
 		{
+			// disconnected peers have released their requests and stopped
+			// contributing to the request gauges
+			TORRENT_ASSERT(p->upload_queue().empty());
+			TORRENT_ASSERT(p->download_queue().empty());
+
 			if (p->ignore_unchoke_slots())
 			{
 				if (!p->is_choked()) ++unchokes_all;
@@ -7260,6 +7577,11 @@ namespace {
 			== m_stats_counters[counters::num_peers_down_disk]);
 		TORRENT_ASSERT(disk_queue[peer_connection::upload_channel]
 			== m_stats_counters[counters::num_peers_up_disk]);
+		TORRENT_ASSERT_VAL(peers_up_requests == m_stats_counters[counters::num_peers_up_requests],
+			peers_up_requests);
+		TORRENT_ASSERT_VAL(
+			peers_down_requests == m_stats_counters[counters::num_peers_down_requests],
+			peers_down_requests);
 
 		if (m_settings.get_int(settings_pack::num_optimistic_unchoke_slots))
 		{
@@ -7346,4 +7668,4 @@ namespace {
 		}
 		catch (std::exception const&) {}
 #endif // TORRENT_DISABLE_LOGGING
-}}
+}

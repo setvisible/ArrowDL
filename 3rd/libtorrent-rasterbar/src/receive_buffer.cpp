@@ -56,6 +56,9 @@ void receive_buffer::grow(int const limit)
 	int const new_size = (current_size < m_packet_size)
 		? m_packet_size : std::min(current_size * 3 / 2, limit);
 
+	if (new_size <= current_size)
+		return;
+
 	// re-allocate the buffer and copy over the part of it that's used
 	buffer new_buffer(new_size, {m_recv_buffer.data(), m_recv_end});
 	m_recv_buffer = std::move(new_buffer);
@@ -174,7 +177,7 @@ void receive_buffer::normalize(int const force_shrink)
 	}
 	else if (shrink_buffer)
 	{
-		buffer new_buffer(m_watermark.mean(), bytes_to_shift);
+		buffer new_buffer(numeric_cast<std::ptrdiff_t>(m_watermark.mean()), bytes_to_shift);
 		m_recv_buffer = std::move(new_buffer);
 	}
 	else if (m_recv_end > m_recv_start

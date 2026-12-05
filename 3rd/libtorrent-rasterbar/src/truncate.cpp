@@ -20,9 +20,12 @@ see LICENSE file.
 
 namespace libtorrent {
 
+namespace {
+
 #ifdef TORRENT_WINDOWS
 
-void truncate_files(file_storage const& fs, std::string const& save_path, storage_error& ec)
+template <typename FileStorage>
+void truncate_files_impl(FileStorage const& fs, std::string const& save_path, storage_error& ec)
 {
 	for (auto i : fs.file_range())
 	{
@@ -98,14 +101,20 @@ void truncate_files(file_storage const& fs, std::string const& save_path, storag
 
 #else
 
-void truncate_files(file_storage const& fs, std::string const& save_path, storage_error& ec)
+template <typename FileStorage>
+void truncate_files_impl(FileStorage const& fs, std::string const& save_path, storage_error& ec)
 {
 	for (auto i : fs.file_range())
 	{
 		if (fs.pad_file_at(i)) continue;
 		auto const fn = fs.file_path(i, save_path);
 		native_path_string const file_path = convert_to_native_path_string(fn);
-		int const fd = ::open(file_path.c_str(), O_RDWR);
+
+		int flags = O_RDWR;
+#ifdef O_CLOEXEC
+		flags |= O_CLOEXEC;
+#endif
+		int const fd = ::open(file_path.c_str(), flags);
 
 		if (fd < 0)
 		{
@@ -151,4 +160,15 @@ void truncate_files(file_storage const& fs, std::string const& save_path, storag
 
 #endif
 
+} // namespace
+
+void truncate_files(file_storage const& fs, std::string const& save_path, storage_error& ec)
+{
+	truncate_files_impl(fs, save_path, ec);
+}
+
+void truncate_files(filenames const& fs, std::string const& save_path, storage_error& ec)
+{
+	truncate_files_impl(fs, save_path, ec);
+}
 }

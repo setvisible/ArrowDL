@@ -26,7 +26,18 @@ see LICENSE file.
 #include <arm_acle.h>
 #endif
 
-namespace libtorrent {
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
+#endif
+
+// For documentation on GCC's asm blocks, see:
+// https://gcc.gnu.org/onlinedocs/gcc/Extended-Asm.html
+// and the input- and output operand constraints specifically, see:
+// https://gcc.gnu.org/onlinedocs/gcc/Constraints.html
+
+namespace libtorrent::aux {
 
 	std::uint32_t crc32c_32(std::uint32_t v)
 	{
@@ -38,9 +49,7 @@ namespace libtorrent {
 			// we can't use these because then we'd have to tell
 			// -msse4.2 to gcc on the command line
 //			return __builtin_ia32_crc32si(ret, v) ^ 0xffffffff;
-			asm ("crc32l\t" "(%1), %0"
-				: "=r"(ret)
-				: "r"(&v), "0"(ret));
+			asm("crc32l %1, %0" : "+r"(ret) : "r"(v));
 			return ret ^ 0xffffffff;
 #else
 			return _mm_crc32_u32(ret, v) ^ 0xffffffff;
@@ -75,9 +84,7 @@ namespace libtorrent {
 				// we can't use these because then we'd have to tell
 				// -msse4.2 to gcc on the command line
 //				ret = __builtin_ia32_crc32di(ret, buf[i]);
-				__asm__("crc32q\t" "(%1), %0"
-					: "=r"(ret)
-					: "r"(buf+i), "0"(ret));
+				__asm__("crc32q %1, %0" : "+r"(ret) : "r"(buf[i]));
 #else
 				ret = _mm_crc32_u64(ret, buf[i]);
 #endif
@@ -93,12 +100,8 @@ namespace libtorrent {
 				// -msse4.2 to gcc on the command line
 //				ret = __builtin_ia32_crc32si(ret, buf0[i*2]);
 //				ret = __builtin_ia32_crc32si(ret, buf0[i*2+1]);
-				asm ("crc32l\t" "(%1), %0"
-					: "=r"(ret)
-					: "r"(buf0+i*2), "0"(ret));
-				asm ("crc32l\t" "(%1), %0"
-					: "=r"(ret)
-					: "r"(buf0+i*2+1), "0"(ret));
+				asm("crc32l %1, %0" : "+r"(ret) : "r"(buf0[i * 2]));
+				asm("crc32l %1, %0" : "+r"(ret) : "r"(buf0[i * 2 + 1]));
 #else
 				ret = _mm_crc32_u32(ret, buf0[i*2]);
 				ret = _mm_crc32_u32(ret, buf0[i*2+1]);
@@ -126,3 +129,7 @@ namespace libtorrent {
 		return crc.checksum();
 	}
 }
+
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif

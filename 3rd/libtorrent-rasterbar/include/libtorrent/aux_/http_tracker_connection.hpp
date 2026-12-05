@@ -21,10 +21,13 @@ see LICENSE file.
 
 namespace libtorrent {
 
-	class tracker_manager;
+	struct bdecode_node;
+}
+
+namespace libtorrent::aux {
+
 	struct http_connection;
 	class http_parser;
-	struct bdecode_node;
 	struct peer_entry;
 
 	class TORRENT_EXTRA_EXPORT http_tracker_connection
@@ -50,15 +53,15 @@ namespace libtorrent {
 				tracker_connection::shared_from_this());
 		}
 
-		void on_filter(http_connection& c, std::vector<tcp::endpoint>& endpoints);
-		bool on_filter_hostname(http_connection& c, string_view hostname);
-		void on_connect(http_connection& c);
-		void on_response(error_code const& ec, http_parser const& parser
+		void on_filter(aux::http_connection& c, std::vector<tcp::endpoint>& endpoints);
+		bool on_filter_hostname(aux::http_connection& c, string_view hostname);
+		void on_connect(aux::http_connection& c);
+		void on_response(error_code const& ec, aux::http_parser const& parser
 			, span<char const> data);
 
 		void on_timeout(error_code const&) override {}
 
-		std::shared_ptr<http_connection> m_tracker_connection;
+		std::shared_ptr<aux::http_connection> m_tracker_connection;
 		address m_tracker_ip;
 		io_context& m_ioc;
 	};

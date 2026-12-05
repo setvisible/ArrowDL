@@ -13,7 +13,7 @@ see LICENSE file.
 #include "libtorrent/aux_/xml_parse.hpp"
 #include "libtorrent/aux_/string_util.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	void xml_parse(string_view input
 		, std::function<void(int, string_view, string_view)> callback)
@@ -35,12 +35,12 @@ namespace libtorrent {
 
 			// skip '<'
 			++p;
-			if (p != end && p + 8 < end && string_begins_no_case("![CDATA[", p))
+			if (p != end && p + 8 < end && string_begins_no_case("![CDATA[", {p, static_cast<std::size_t>(end - p)}))
 			{
 				// CDATA. match '![CDATA['
 				p += 8;
 				start = p;
-				while (p != end && !string_begins_no_case("]]>", p - 2)) ++p;
+				while (p != end && !string_begins_no_case("]]>", {p - 2, static_cast<std::size_t>(end - p + 2)})) ++p;
 
 				// parse error
 				if (p == end)
@@ -83,14 +83,24 @@ namespace libtorrent {
 			}
 			else if (*start == '?' && *(p - 1) == '?')
 			{
+				if (start == p - 1)
+				{
+					callback(xml_parse_error, "invalid declaration tag", {});
+					break;
+				}
 				++start;
 				callback(xml_declaration_tag, {start, std::size_t(std::min(tag_name_end - start, p - start - 1))}, {});
 				tag_end = p - 1;
 			}
-			else if (start + 5 < p && std::memcmp(start, "!--", 3) == 0 && std::memcmp(p - 2, "--", 2) == 0)
+			else if ((p - start >= 3) && std::memcmp(start, "!--", 3) == 0)
 			{
+				if (start + 5 > p || std::memcmp(p - 2, "--", 2) != 0)
+				{
+					callback(xml_parse_error, "invalid comment", {});
+					break;
+				}
 				start += 3;
-				callback(xml_comment, {start, std::size_t(tag_name_end - start - 2)}, {});
+				callback(xml_comment, {start, std::size_t(p - start - 2)}, {});
 				continue;
 			}
 			else

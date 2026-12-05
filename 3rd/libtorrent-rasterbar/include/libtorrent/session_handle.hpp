@@ -45,7 +45,7 @@ see LICENSE file.
 
 namespace libtorrent {
 
-	struct torrent;
+namespace aux { struct torrent; }
 
 #if TORRENT_ABI_VERSION == 1
 	struct session_status;
@@ -81,35 +81,35 @@ namespace libtorrent {
 		bool is_valid() const { return !m_impl.expired(); }
 
 		// saves settings (i.e. the settings_pack)
-		static constexpr save_state_flags_t save_settings = 0_bit;
+		static inline constexpr save_state_flags_t save_settings = 0_bit;
 
 #if TORRENT_ABI_VERSION <= 2
 		// saves dht_settings. All DHT settings are now part of the main
 		// settings_pack, and saved by setting the save_settings flag
-		TORRENT_DEPRECATED static constexpr save_state_flags_t save_dht_settings = 1_bit;
+		TORRENT_DEPRECATED static inline constexpr save_state_flags_t save_dht_settings = 1_bit;
 #endif
 
 		// saves dht state such as nodes and node-id, possibly accelerating
 		// joining the DHT if provided at next session startup.
-		static constexpr save_state_flags_t save_dht_state = 2_bit;
+		static inline constexpr save_state_flags_t save_dht_state = 2_bit;
 
 #if TORRENT_ABI_VERSION == 1
 		// save pe_settings
-		TORRENT_DEPRECATED static constexpr save_state_flags_t save_encryption_settings = 3_bit;
-		TORRENT_DEPRECATED static constexpr save_state_flags_t save_as_map = 4_bit;
-		TORRENT_DEPRECATED static constexpr save_state_flags_t save_proxy = 5_bit;
-		TORRENT_DEPRECATED static constexpr save_state_flags_t save_i2p_proxy = 6_bit;
-		TORRENT_DEPRECATED static constexpr save_state_flags_t save_dht_proxy = 7_bit;
-		TORRENT_DEPRECATED static constexpr save_state_flags_t save_peer_proxy = 8_bit;
-		TORRENT_DEPRECATED static constexpr save_state_flags_t save_web_proxy = 9_bit;
-		TORRENT_DEPRECATED static constexpr save_state_flags_t save_tracker_proxy = 10_bit;
+		TORRENT_DEPRECATED static inline constexpr save_state_flags_t save_encryption_settings = 3_bit;
+		TORRENT_DEPRECATED static inline constexpr save_state_flags_t save_as_map = 4_bit;
+		TORRENT_DEPRECATED static inline constexpr save_state_flags_t save_proxy = 5_bit;
+		TORRENT_DEPRECATED static inline constexpr save_state_flags_t save_i2p_proxy = 6_bit;
+		TORRENT_DEPRECATED static inline constexpr save_state_flags_t save_dht_proxy = 7_bit;
+		TORRENT_DEPRECATED static inline constexpr save_state_flags_t save_peer_proxy = 8_bit;
+		TORRENT_DEPRECATED static inline constexpr save_state_flags_t save_web_proxy = 9_bit;
+		TORRENT_DEPRECATED static inline constexpr save_state_flags_t save_tracker_proxy = 10_bit;
 #endif
 
 		// load or save state from plugins
-		static constexpr save_state_flags_t save_extension_state = 11_bit;
+		static inline constexpr save_state_flags_t save_extension_state = 11_bit;
 
 		// load or save the IP filter set on the session
-		static constexpr save_state_flags_t save_ip_filter = 12_bit;
+		static inline constexpr save_state_flags_t save_ip_filter = 12_bit;
 
 #if TORRENT_ABI_VERSION <= 2
 		// deprecated in 2.0
@@ -194,7 +194,7 @@ namespace libtorrent {
 		// containing the status of all torrents whose state changed since the
 		// last time this function was called.
 		//
-		// Only torrents who has the state subscription flag set will be
+		// Only torrents who have the state subscription flag set will be
 		// included. This flag is on by default. See add_torrent_params.
 		// the ``flags`` argument is the same as for torrent_handle::status().
 		// see status_flags_t in torrent_handle.
@@ -231,6 +231,7 @@ namespace libtorrent {
 		// ``get_torrents()`` returns a vector of torrent_handles to all the
 		// torrents currently in the session.
 		torrent_handle find_torrent(sha1_hash const& info_hash) const;
+		torrent_handle find_torrent(sha256_hash const& info_hash) const;
 		std::vector<torrent_handle> get_torrents() const;
 
 		// You add torrents through the add_torrent() function where you give an
@@ -308,6 +309,7 @@ namespace libtorrent {
 		// mechanism. Resuming will restore the torrents to their previous paused
 		// state. i.e. the session pause state is separate from the torrent pause
 		// state. A torrent is inactive if it is paused or if the session is
+		// paused. ``is_paused()`` returns true if the session is currently
 		// paused.
 		void pause();
 		void resume();
@@ -412,7 +414,8 @@ namespace libtorrent {
 		// those nodes will be used as backups. Nodes in the router node list
 		// will also never be added to the regular routing table, which
 		// effectively means they are only used for bootstrapping, to keep the
-		// load off them.
+		// load off them. Router nodes are trusted bootstrap endpoints, and as
+		// such are not subject to the ``ip_filter``.
 		//
 		// An example routing node that you could typically add is
 		// ``router.bittorrent.com``.
@@ -521,6 +524,8 @@ namespace libtorrent {
 		// with the response (if any) and the userdata pointer passed in here.
 		// Since this alert is a response to an explicit call, it will always be
 		// posted, regardless of the alert mask.
+		// Note that this request is not subject to the IP filter; ``ep`` is
+		// queried even if it is blocked by the current ``ip_filter``.
 		void dht_direct_request(udp::endpoint const& ep, entry const& e, client_data_t userdata = {});
 
 #if TORRENT_ABI_VERSION == 1
@@ -619,9 +624,9 @@ namespace libtorrent {
 #endif
 
 		// built-in peer classes
-		static constexpr peer_class_t global_peer_class_id{0};
-		static constexpr peer_class_t tcp_peer_class_id{1};
-		static constexpr peer_class_t local_peer_class_id{2};
+		static inline constexpr peer_class_t global_peer_class_id{0};
+		static inline constexpr peer_class_t tcp_peer_class_id{1};
+		static inline constexpr peer_class_t local_peer_class_id{2};
 
 		// ``is_listening()`` will tell you whether or not the session has
 		// successfully opened a listening port. If it hasn't, this function will
@@ -630,6 +635,9 @@ namespace libtorrent {
 		// bind to.
 		//
 		// ``listen_port()`` returns the port we ended up listening on.
+		//
+		// ``ssl_listen_port()`` returns the port used for incoming SSL
+		// connections, or 0 if no SSL listen port is open.
 		unsigned short listen_port() const;
 		unsigned short ssl_listen_port() const;
 		bool is_listening() const;
@@ -771,26 +779,26 @@ namespace libtorrent {
 
 		// delete the files belonging to the torrent from disk.
 		// including the part-file, if there is one
-		static constexpr remove_flags_t delete_files = 0_bit;
+		static inline constexpr remove_flags_t delete_files = 0_bit;
 
 		// delete just the part-file associated with this torrent
-		static constexpr remove_flags_t delete_partfile = 1_bit;
+		static inline constexpr remove_flags_t delete_partfile = 1_bit;
 
 #if TORRENT_ABI_VERSION <= 2
 		// this will add common extensions like ut_pex, ut_metadata, lt_tex
 		// smart_ban and possibly others.
-		TORRENT_DEPRECATED static constexpr session_flags_t add_default_plugins = 0_bit;
+		TORRENT_DEPRECATED static inline constexpr session_flags_t add_default_plugins = 0_bit;
 #endif
 
 #if TORRENT_ABI_VERSION == 1
 		// this will start features like DHT, local service discovery, UPnP
 		// and NAT-PMP.
-		TORRENT_DEPRECATED static constexpr session_flags_t start_default_features = 1_bit;
+		TORRENT_DEPRECATED static inline constexpr session_flags_t start_default_features = 1_bit;
 #endif
 
 		// when set, the session will start paused. Call
 		// session_handle::resume() to start
-		static constexpr session_flags_t paused = 2_bit;
+		static inline constexpr session_flags_t paused = 2_bit;
 
 		// ``remove_torrent()`` will close all peer connections associated with
 		// the torrent and tell the tracker that we've stopped participating in
@@ -949,18 +957,20 @@ namespace libtorrent {
 		// between the popping threads.
 		//
 		// ``wait_for_alert`` will block the current thread for ``max_wait`` time
-		// duration, or until another alert is posted. If an alert is available
-		// at the time of the call, it returns immediately. The returned alert
-		// pointer is the head of the alert queue. ``wait_for_alert`` does not
-		// pop alerts from the queue, it merely peeks at it. The returned alert
-		// will stay valid until ``pop_alerts`` is called twice. The first time
-		// will pop it and the second will free it.
+		// duration, or until another alert is posted. If an alert is already
+		// available at the time of the call, it returns immediately. It returns
+		// ``true`` if an alert is pending (i.e. a subsequent ``pop_alerts``
+		// call would return at least one alert), and ``false`` if the timeout
+		// expired with no alert available.
 		//
-		// If there is no alert in the queue and no alert arrives within the
-		// specified timeout, ``wait_for_alert`` returns nullptr.
+		// In ``TORRENT_ABI_VERSION < 4`` the return type is ``alert*`` for
+		// backwards compatibility; the returned pointer is non-null when an
+		// alert is pending and null on timeout, but it does not point at any
+		// real alert (it is a placeholder) and must not be dereferenced. Use
+		// ``pop_alerts`` to retrieve the actual alerts.
 		//
 		// In the python binding, ``wait_for_alert`` takes the number of
-		// milliseconds to wait as an integer.
+		// milliseconds to wait as an integer and returns a ``bool``.
 		//
 		// The alert queue in the session will not grow indefinitely. Make sure
 		// to pop periodically to not miss notifications. To control the max
@@ -1000,7 +1010,11 @@ namespace libtorrent {
 		// ``alert::type()`` but can also be queries from a concrete type via
 		// ``T::alert_type``, as a static constant.
 		void pop_alerts(std::vector<alert*>* alerts);
+#if TORRENT_ABI_VERSION < 4
 		alert* wait_for_alert(time_duration max_wait);
+#else
+		bool wait_for_alert(time_duration max_wait);
+#endif
 		void set_alert_notify(std::function<void()> const& fun);
 
 #if TORRENT_ABI_VERSION == 1
@@ -1077,7 +1091,7 @@ namespace libtorrent {
 		// and upnp. If mapping was already made, they are deleted and added
 		// again. This only works if natpmp and/or upnp are configured to be
 		// enable.
-		static constexpr reopen_network_flags_t reopen_map_ports = 0_bit;
+		static inline constexpr reopen_network_flags_t reopen_map_ports = 0_bit;
 
 		// Instructs the session to reopen all listen and outgoing sockets.
 		//

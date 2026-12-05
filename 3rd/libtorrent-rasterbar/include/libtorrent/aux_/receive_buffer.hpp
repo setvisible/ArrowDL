@@ -19,8 +19,7 @@ see LICENSE file.
 
 #include <climits>
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
 
 struct TORRENT_EXTRA_EXPORT receive_buffer
 {
@@ -136,7 +135,7 @@ private:
 
 	// keep track of how much of the receive buffer we use, if we're not using
 	// enough of it we shrink it
-	sliding_average<std::ptrdiff_t, 20> m_watermark;
+	sliding_average<std::int64_t, 20> m_watermark;
 
 	buffer m_recv_buffer;
 };
@@ -201,7 +200,6 @@ private:
 };
 #endif // TORRENT_DISABLE_ENCRYPTION
 
-} // namespace aux
-} // namespace libtorrent
+} // namespace libtorrent::aux
 
 #endif // #ifndef TORRENT_RECEIVE_BUFFER_HPP_INCLUDED

@@ -18,6 +18,7 @@ see LICENSE file.
 #include "libtorrent/aux_/export.hpp"
 #include "libtorrent/units.hpp"
 #include "libtorrent/aux_/vector.hpp"
+#include "libtorrent/fwd.hpp" // for file_storage
 
 #if TORRENT_USE_INVARIANT_CHECKS
 #include "libtorrent/bitfield.hpp"
@@ -29,12 +30,9 @@ see LICENSE file.
 #include "libtorrent/bitfield.hpp"
 #endif
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
-struct piece_picker;
-class file_storage;
-
-namespace aux {
+	struct piece_picker;
 
 	struct TORRENT_EXTRA_EXPORT file_progress
 	{
@@ -55,6 +53,14 @@ namespace aux {
 
 		void update(file_storage const& fs, piece_index_t index
 			, std::function<void(file_index_t)> const& completed_cb);
+
+#if TORRENT_USE_INVARIANT_CHECKS
+		bool have_piece(piece_index_t index) const
+		{
+			if (m_have_pieces.empty()) return false;
+			return m_have_pieces.get_bit(index);
+		}
+#endif
 
 	private:
 
@@ -81,6 +87,6 @@ namespace aux {
 		vector<bool, file_index_t> m_pad_file;
 #endif
 	};
-} }
+}
 
 #endif

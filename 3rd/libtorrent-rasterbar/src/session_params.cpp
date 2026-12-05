@@ -12,6 +12,7 @@ see LICENSE file.
 
 #include "libtorrent/session_params.hpp"
 #include "libtorrent/aux_/session_impl.hpp"
+#include "libtorrent/extensions/i2p_pex.hpp"
 #include "libtorrent/extensions/ut_pex.hpp"
 #include "libtorrent/extensions/ut_metadata.hpp"
 #include "libtorrent/extensions/smart_ban.hpp"
@@ -27,6 +28,9 @@ std::vector<std::shared_ptr<plugin>> default_plugins(
 	if (empty) return {};
 	using wrapper = aux::session_impl::session_plugin_wrapper;
 	return {
+#if TORRENT_USE_I2P
+		std::make_shared<wrapper>(create_i2p_pex_plugin),
+#endif
 		std::make_shared<wrapper>(create_ut_pex_plugin),
 		std::make_shared<wrapper>(create_ut_metadata_plugin),
 		std::make_shared<wrapper>(create_smart_ban_plugin)
@@ -75,11 +79,11 @@ session_params::session_params(settings_pack const& sp // NOLINT
 	{}
 
 session_params::session_params(session_params const&) = default;
-session_params::session_params(session_params&&) = default;
+session_params::session_params(session_params&&) noexcept = default;
 session_params::~session_params() = default;
 
 session_params& session_params::operator=(session_params const&) & = default;
-session_params& session_params::operator=(session_params&&) & = default;
+session_params& session_params::operator=(session_params&&) & noexcept = default;
 
 TORRENT_VERSION_NAMESPACE_3_END
 
@@ -132,9 +136,7 @@ session_params read_session_params(bdecode_node const& e, save_state_flags_t con
 		{
 			for (int i = 0; i < ext.dict_size(); ++i)
 			{
-				bdecode_node val;
-				string_view key;
-				std::tie(key, val) = ext.dict_at(i);
+				auto const [key, val] = ext.dict_at(i);
 				if (val.type() != bdecode_node::string_t) continue;
 				params.ext_state[std::string(key)] = std::string(val.string_value());
 			}
@@ -198,7 +200,7 @@ session_params read_session_params(span<char const> buf
 
 entry write_session_params(session_params const& sp, save_state_flags_t const flags)
 {
-	entry e;
+	entry e(entry::data_type::dictionary_t);
 
 #ifndef TORRENT_DISABLE_DHT
 #if TORRENT_ABI_VERSION <= 2
@@ -229,9 +231,7 @@ entry write_session_params(session_params const& sp, save_state_flags_t const fl
 
 	if (flags & session_handle::save_ip_filter)
 	{
-		std::vector<ip_range<address_v4>> v4;
-		std::vector<ip_range<address_v6>> v6;
-		std::tie(v4, v6) = sp.ip_filter.export_filter();
+		auto const [v4, v6] = sp.ip_filter.export_filter();
 		if (!v4.empty())
 		{
 			auto& v4_list = e["ip_filter4"].list();

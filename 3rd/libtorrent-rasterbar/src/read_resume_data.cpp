@@ -12,6 +12,9 @@ see LICENSE file.
 */
 
 #include <cstdint>
+#include <algorithm>
+#include <limits>
+#include <climits> // for CHAR_BIT
 
 #include "libtorrent/bdecode.hpp"
 #include "libtorrent/read_resume_data.hpp"
@@ -39,6 +42,24 @@ namespace {
 		{
 			current_flags |= flag;
 		}
+	}
+
+	// resume-data bitfields are stored as byte strings, 8 bits per byte. reject
+	// a string whose bit count would exceed bit_limit, or overflow the signed
+	// int bit-count that bitfield uses (multiplying a ~512 MiB bdecode string
+	// by 8 is undefined and yields a negative size). a resume file large enough
+	// to hit either was not written by libtorrent, so it's corrupt at best and
+	// an attack at worst. fail the whole parse rather than silently truncate.
+	bitfield bitfield_from_resume(
+		string_view const str, std::int64_t const bit_limit, error_code& ec)
+	{
+		std::int64_t const cap = std::min(bit_limit, std::int64_t(std::numeric_limits<int>::max()));
+		if (std::int64_t(str.size()) > cap / CHAR_BIT)
+		{
+			ec = errors::too_many_pieces_in_torrent;
+			return {};
+		}
+		return {str.data(), int(str.size()) * CHAR_BIT};
 	}
 
 } // anonyous namespace
@@ -84,12 +105,18 @@ namespace {
 			return ret;
 		}
 
-		ret.name = rd.dict_find_string_value("name").to_string();
+		ret.name = rd.dict_find_string_value("name");
 
 		if (info_hash.size() == 20)
 			ret.info_hashes.v1.assign(info_hash.data());
 		if (info_hash2.size() == 32)
 			ret.info_hashes.v2.assign(info_hash2.data());
+
+		// time_t might be 32 bit if we're unlucky, but there isn't
+		// much to do about it
+		ret.creation_date = static_cast<std::time_t>(rd.dict_find_int_value("creation date", 0));
+		ret.created_by = rd.dict_find_string_value("created by", "");
+		ret.comment = rd.dict_find_string_value("comment", "");
 
 		bdecode_node const info = rd.dict_find_dict("info");
 		if (info)
@@ -105,21 +132,24 @@ namespace {
 			if ((!ret.info_hashes.has_v1() || resume_ih.v1 == ret.info_hashes.v1)
 				&& (!ret.info_hashes.has_v2() || resume_ih.v2 == ret.info_hashes.v2))
 			{
-				ret.ti = std::make_shared<torrent_info>(resume_ih);
-
 				error_code err;
-				if (!ret.ti->parse_info_section(info, err, piece_limit))
+				load_torrent_limits cfg{};
+				cfg.max_pieces = piece_limit;
+				auto ti = std::make_shared<torrent_info>(info, err, cfg, from_info_section);
+
+				if (err)
 				{
 					ec = err;
 				}
 				else
 				{
-					// time_t might be 32 bit if we're unlucky, but there isn't
-					// much to do about it
-					ret.ti->internal_set_creation_date(static_cast<std::time_t>(
+#if TORRENT_ABI_VERSION < 4
+					ti->internal_set_creation_date(static_cast<std::time_t>(
 						rd.dict_find_int_value("creation date", 0)));
-					ret.ti->internal_set_creator(rd.dict_find_string_value("created by", ""));
-					ret.ti->internal_set_comment(rd.dict_find_string_value("comment", ""));
+					ti->internal_set_creator(rd.dict_find_string_value("created by", ""));
+					ti->internal_set_comment(rd.dict_find_string_value("comment", ""));
+#endif
+					ret.ti = std::move(ti);
 				}
 			}
 			else
@@ -137,6 +167,7 @@ namespace {
 		{
 			ret.merkle_trees.reserve(trees.list_size());
 			ret.verified_leaf_hashes.reserve(trees.list_size());
+			ret.merkle_tree_mask.reserve(trees.list_size());
 			for (int i = 0; i < trees.list_size(); ++i)
 			{
 				auto de = trees.list_at(i);
@@ -158,24 +189,26 @@ namespace {
 					string_view const str = verified.string_value();
 					if (file_version == 1)
 					{
-						ret.verified_leaf_hashes.emplace_back(str.size());
-						auto& v = ret.verified_leaf_hashes.back();
+						ret.verified_leaf_hashes.emplace_back(int(str.size()));
 						for (std::size_t j = 0; j < str.size(); ++j)
 						{
 							if (str[j] == '1')
-								v[j] = true;
+								ret.verified_leaf_hashes.back().set_bit(int(j));
 						}
 					}
 					else
 					{
-						ret.verified_leaf_hashes.emplace_back(str.size() * 8);
-						auto& v = ret.verified_leaf_hashes.back();
-						for (std::size_t j = 0; j < v.size(); ++j)
-						{
-							if (str[j / 8] & (0x80 >> (j % 8)))
-								v[j] = true;
-						}
+						// mask has a bit per tree node and verified a bit per
+						// block, neither is bounded by the piece count.
+						ret.verified_leaf_hashes.push_back(
+							bitfield_from_resume(str, std::numeric_limits<int>::max(), ec));
+						if (ec)
+							return ret;
 					}
+				}
+				else
+				{
+					ret.verified_leaf_hashes.emplace_back();
 				}
 
 				if (bdecode_node const mask = de.dict_find_string("mask"))
@@ -183,26 +216,29 @@ namespace {
 					string_view const str = mask.string_value();
 					if (file_version == 1)
 					{
-						ret.merkle_tree_mask.emplace_back(str.size());
-						auto& m = ret.merkle_tree_mask.back();
+						ret.merkle_tree_mask.emplace_back(int(str.size()));
 						for (std::size_t j = 0; j < str.size(); ++j)
 						{
 							if (str[j] == '1')
-								m[j] = true;
+								ret.merkle_tree_mask.back().set_bit(int(j));
 						}
 					}
 					else
 					{
-						ret.merkle_tree_mask.emplace_back(str.size() * 8);
-						auto& m = ret.merkle_tree_mask.back();
-						for (std::size_t j = 0; j < m.size(); ++j)
-						{
-							if (str[j / 8] & (0x80 >> (j % 8)))
-								m[j] = true;
-						}
+						ret.merkle_tree_mask.push_back(
+							bitfield_from_resume(str, std::numeric_limits<int>::max(), ec));
+						if (ec)
+							return ret;
 					}
 				}
+				else
+				{
+					ret.merkle_tree_mask.emplace_back();
+				}
 			}
+
+			TORRENT_ASSERT(ret.merkle_trees.size() == ret.merkle_tree_mask.size());
+			TORRENT_ASSERT(ret.merkle_tree_mask.size() == ret.verified_leaf_hashes.size());
 		}
 
 		ret.total_uploaded = rd.dict_find_int_value("total_uploaded");
@@ -217,10 +253,15 @@ namespace {
 		ret.last_download = std::time_t(rd.dict_find_int_value("last_download", 0));
 		ret.last_upload = std::time_t(rd.dict_find_int_value("last_upload", 0));
 
-		// scrape data cache
-		ret.num_complete = int(rd.dict_find_int_value("num_complete", -1));
-		ret.num_incomplete = int(rd.dict_find_int_value("num_incomplete", -1));
-		ret.num_downloaded = int(rd.dict_find_int_value("num_downloaded", -1));
+		// scrape data cache. Older versions wrote the internal 24-bit "unknown"
+		// sentinel (0xffffff) verbatim instead of -1
+		auto const read_scrape = [&rd](char const* key) {
+			std::int64_t const v = rd.dict_find_int_value(key, -1);
+			return (v < 0 || v >= 0xffffff) ? -1 : int(v);
+		};
+		ret.num_complete = read_scrape("num_complete");
+		ret.num_incomplete = read_scrape("num_incomplete");
+		ret.num_downloaded = read_scrape("num_downloaded");
 
 		// torrent settings
 		ret.max_uploads = int(rd.dict_find_int_value("max_uploads", -1));
@@ -248,12 +289,15 @@ namespace {
 		apply_flag(ret.flags, rd, "disable_dht", torrent_flags::disable_dht);
 		apply_flag(ret.flags, rd, "disable_lsd", torrent_flags::disable_lsd);
 		apply_flag(ret.flags, rd, "disable_pex", torrent_flags::disable_pex);
+		apply_flag(ret.flags, rd, "disable_v1_hashes", torrent_flags::disable_v1_hashes);
 
-		ret.save_path = rd.dict_find_string_value("save_path").to_string();
+		ret.save_path = rd.dict_find_string_value("save_path");
+		ret.part_file_dir = rd.dict_find_string_value("part_file_dir");
+		ret.root_certificate = rd.dict_find_string_value("root_certificate");
 
 #if TORRENT_ABI_VERSION == 1
 		// deprecated in 1.2
-		ret.url = rd.dict_find_string_value("url").to_string();
+		ret.url = rd.dict_find_string_value("url");
 #endif
 
 		bdecode_node const mapped_files = rd.dict_find_list("mapped_files");
@@ -263,7 +307,7 @@ namespace {
 			{
 				auto new_filename = mapped_files.list_string_value_at(i);
 				if (new_filename.empty()) continue;
-				ret.renamed_files[file_index_t(i)] = new_filename.to_string();
+				ret.renamed_files[file_index_t(i)] = new_filename;
 			}
 		}
 
@@ -281,7 +325,7 @@ namespace {
 			for (int i = 0; i < num_files; ++i)
 			{
 				auto const idx = static_cast<std::size_t>(i);
-				ret.file_priorities[idx] = aux::clamp(
+				ret.file_priorities[idx] = std::clamp(
 					download_priority_t(static_cast<std::uint8_t>(
 						file_priority.list_int_value_at(i
 							, static_cast<std::uint8_t>(default_priority))))
@@ -301,7 +345,7 @@ namespace {
 			// resume data with an empty trackers list. Since we found a trackers
 			// list here, these should replace whatever we find in the .torrent
 			// file.
-			ret.flags |= torrent_flags::override_trackers;
+			ret.flags |= torrent_flags::deprecated_override_trackers;
 
 			int tier = 0;
 			for (int i = 0; i < trackers.list_size(); ++i)
@@ -312,10 +356,10 @@ namespace {
 
 				for (int j = 0; j < tier_list.list_size(); ++j)
 				{
-					ret.trackers.push_back(tier_list.list_string_value_at(j).to_string());
+					ret.trackers.emplace_back(tier_list.list_string_value_at(j));
 					ret.tracker_tiers.push_back(tier);
 #if TORRENT_USE_I2P
-					if (is_i2p_url(ret.trackers.back())) ret.flags |= torrent_flags::i2p_torrent;
+					if (aux::is_i2p_url(ret.trackers.back())) ret.flags |= torrent_flags::i2p_torrent;
 #endif
 				}
 				++tier;
@@ -327,31 +371,16 @@ namespace {
 		// the resume file to take precedence. If there aren't even any fields in
 		// the resume data though, keep the ones from the torrent
 		bdecode_node const url_list = rd.dict_find_list("url-list");
-		bdecode_node const httpseeds = rd.dict_find_list("httpseeds");
-		if (url_list || httpseeds)
+		if (url_list)
 		{
 			// since we found http seeds in the resume data, they should replace
 			// whatever web seeds are specified in the .torrent, by default
-			ret.flags |= torrent_flags::override_web_seeds;
-		}
-
-		if (url_list)
-		{
+			ret.flags |= torrent_flags::deprecated_override_web_seeds;
 			for (int i = 0; i < url_list.list_size(); ++i)
 			{
 				auto url = url_list.list_string_value_at(i);
 				if (url.empty()) continue;
-				ret.url_seeds.push_back(url.to_string());
-			}
-		}
-
-		if (httpseeds)
-		{
-			for (int i = 0; i < httpseeds.list_size(); ++i)
-			{
-				auto url = httpseeds.list_string_value_at(i);
-				if (url.empty()) continue;
-				ret.http_seeds.push_back(url.to_string());
+				ret.url_seeds.emplace_back(url);
 			}
 		}
 
@@ -365,7 +394,7 @@ namespace {
 				ret.have_pieces.resize(pieces_len);
 				ret.verified_pieces.resize(pieces_len);
 				bool any_verified = false;
-				for (piece_index_t i(0); i < ret.verified_pieces.end_index(); ++i)
+				for (piece_index_t i : ret.verified_pieces.range())
 				{
 					// being in seed mode and missing a piece is not compatible.
 					// Leave seed mode if that happens
@@ -386,15 +415,17 @@ namespace {
 			}
 			else if (file_version == 2)
 			{
-				string_view const str = pieces.string_value();
-				ret.have_pieces.assign(str.data(), int(str.size()) * 8);
+				ret.have_pieces = bitfield_from_resume(pieces.string_value(), piece_limit, ec);
+				if (ec)
+					return ret;
 			}
 		}
 
 		if (bdecode_node const verified = rd.dict_find_string("verified"))
 		{
-			string_view const str = verified.string_value();
-			ret.verified_pieces.assign(str.data(), int(str.size()) * 8);
+			ret.verified_pieces = bitfield_from_resume(verified.string_value(), piece_limit, ec);
+			if (ec)
+				return ret;
 		}
 
 		if (bdecode_node const piece_priority = rd.dict_find_string("piece_priority"))
@@ -403,7 +434,7 @@ namespace {
 			ret.piece_priorities.resize(aux::numeric_cast<std::size_t>(piece_priority.string_length()));
 			for (std::size_t i = 0; i < ret.piece_priorities.size(); ++i)
 			{
-				ret.piece_priorities[i] = download_priority_t(aux::clamp(
+				ret.piece_priorities[i] = download_priority_t(std::clamp(
 					static_cast<std::uint8_t>(prio_str[i])
 					, static_cast<std::uint8_t>(dont_download)
 					, static_cast<std::uint8_t>(top_priority)));
@@ -430,7 +461,7 @@ namespace {
 		if (bdecode_node const peers_entry = rd.dict_find_string("banned_peers"))
 		{
 			char const* ptr = peers_entry.string_ptr();
-			for (int i = v4_size; i < peers_entry.string_length(); i += v4_size)
+			for (int i = v4_size - 1; i < peers_entry.string_length(); i += v4_size)
 				ret.banned_peers.push_back(read_v4_endpoint<tcp::endpoint>(ptr));
 		}
 
@@ -453,8 +484,12 @@ namespace {
 
 				bdecode_node const bitmask = e.dict_find_string("bitmask");
 				if (!bitmask || bitmask.string_length() == 0) continue;
-				ret.unfinished_pieces[piece].assign(
-					bitmask.string_ptr(), bitmask.string_length() * CHAR_BIT);
+				// each bit is a block within this piece, not a piece, so it's
+				// bounded only by what fits in the int bit-count.
+				ret.unfinished_pieces[piece] = bitfield_from_resume(
+					bitmask.string_value(), std::numeric_limits<int>::max(), ec);
+				if (ec)
+					return ret;
 			}
 		}
 
@@ -471,7 +506,7 @@ namespace {
 		int pos;
 		bdecode_node rd = bdecode(buffer, ec, &pos, cfg.max_decode_depth
 			, cfg.max_decode_tokens);
-		if (ec) return add_torrent_params();
+		if (ec) return {};
 
 		return read_resume_data(rd, ec, cfg.max_pieces);
 	}

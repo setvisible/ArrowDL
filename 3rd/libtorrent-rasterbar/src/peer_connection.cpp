@@ -19,6 +19,7 @@ see LICENSE file.
 #include <vector>
 #include <functional>
 #include <cstdint>
+#include <limits>
 
 #include "libtorrent/aux_/disable_warnings_push.hpp"
 #include <boost/logic/tribool.hpp>
@@ -26,11 +27,13 @@ see LICENSE file.
 
 #include "libtorrent/config.hpp"
 #include "libtorrent/aux_/peer_connection.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
+#include "libtorrent/aux_/merge_block_requests.hpp"
 #include "libtorrent/entry.hpp"
 #include "libtorrent/bencode.hpp"
 #include "libtorrent/alert_types.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
-#include "libtorrent/io.hpp"
+#include "libtorrent/aux_/io_bytes.hpp"
 #include "libtorrent/extensions.hpp"
 #include "libtorrent/aux_/session_interface.hpp"
 #include "libtorrent/aux_/peer_list.hpp"
@@ -56,6 +59,7 @@ see LICENSE file.
 #include "libtorrent/aux_/array.hpp"
 #include "libtorrent/aux_/set_socket_buffer.hpp"
 #include "libtorrent/aux_/set_traffic_class.hpp"
+#include "libtorrent/aux_/scope_end.hpp"
 
 #if TORRENT_USE_ASSERTS
 #include <set>
@@ -64,7 +68,7 @@ see LICENSE file.
 #ifndef TORRENT_DISABLE_LOGGING
 #include <cstdarg> // for va_start, va_end
 #include <cstdio> // for vsnprintf
-#include "libtorrent/socket_io.hpp"
+#include "libtorrent/aux_/socket_io.hpp"
 #include "libtorrent/hex.hpp" // to_hex
 #endif
 
@@ -74,13 +78,8 @@ see LICENSE file.
 
 using namespace std::placeholders;
 
-namespace libtorrent {
-
-	constexpr request_flags_t peer_connection::time_critical;
-	constexpr request_flags_t peer_connection::busy;
-
-	namespace {
-
+namespace libtorrent::aux {
+namespace {
 	// the limits of the download queue size
 	constexpr int min_request_queue = 2;
 
@@ -88,20 +87,13 @@ namespace libtorrent {
 	{
 		return pb.send_buffer_offset != pending_block::not_in_buffer;
 	}
-
-	}
-
-	constexpr piece_index_t piece_block_progress::invalid_index;
-
-	constexpr disconnect_severity_t peer_connection_interface::normal;
-	constexpr disconnect_severity_t peer_connection_interface::failure;
-	constexpr disconnect_severity_t peer_connection_interface::peer_error;
+}
 
 #if TORRENT_USE_ASSERTS
 	bool peer_connection::is_single_thread() const
 	{
 #ifdef TORRENT_USE_INVARIANT_CHECKS
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t) return true;
 		return t->is_single_thread();
 #else
@@ -116,7 +108,8 @@ namespace libtorrent {
 		, m_peer_info(pack.peerinfo)
 		, m_counters(*pack.stats_counters)
 		, m_num_pieces(0)
-		, m_max_out_request_queue(aux::clamp_assign<std::uint16_t>(m_settings.get_int(settings_pack::max_out_request_queue)))
+		, m_max_out_request_queue(aux::clamp_assign<std::uint16_t>(
+			  m_settings.get_int(settings_pack::max_out_request_queue)))
 		, m_remote(pack.endp)
 		, m_disk_thread(*pack.disk_thread)
 		, m_ios(*pack.ios)
@@ -143,13 +136,17 @@ namespace libtorrent {
 		, m_has_metadata(true)
 		, m_exceeded_limit(false)
 		, m_slow_start(true)
+		, m_mutates_send_buffer(false)
 	{
 		m_counters.inc_stats_counter(counters::num_tcp_peers
 			+ static_cast<std::uint8_t>(socket_type_idx(m_socket)));
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 
-		// the protocol_v2 flag should not be set for non-v2 torrents
-		TORRENT_ASSERT(!t || t->info_hash().has_v2() || !m_peer_info->protocol_v2);
+		// the protocol_v2 flag can be set speculatively before metadata is
+		// valid; once metadata is valid it must agree with whether the
+		// torrent actually has a v2 info hash
+		TORRENT_ASSERT(
+			!t || !t->valid_metadata() || t->info_hash().has_v2() || !m_peer_info->protocol_v2);
 
 		if (m_connected)
 			m_counters.inc_stats_counter(counters::num_peers_connected);
@@ -175,7 +172,7 @@ namespace libtorrent {
 			tcp::endpoint local_ep = m_socket.local_endpoint(ec);
 
 			peer_log(m_outgoing ? peer_log_alert::outgoing : peer_log_alert::incoming
-				, m_outgoing ? "OUTGOING_CONNECTION" : "INCOMING_CONNECTION"
+				, peer_log_alert::connection
 				, "ep: %s type: %s seed: %d p: %p local: %s"
 				, print_endpoint(m_remote).c_str()
 				, socket_type_name(m_socket)
@@ -205,14 +202,14 @@ namespace libtorrent {
 #ifndef BOOST_NO_EXCEPTIONS
 	catch (std::bad_alloc const&) {
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "EXCEPTION", "bad_alloc");
+		peer_log(peer_log_alert::info, peer_log_alert::exception, "bad_alloc");
 #endif
 		disconnect(make_error_code(boost::system::errc::not_enough_memory)
 			, operation_t::unknown);
 	}
 	catch (system_error const& e) {
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "EXCEPTION", "(%d %s) %s"
+		peer_log(peer_log_alert::info, peer_log_alert::exception, "(%d %s) %s"
 			, e.code().value()
 			, e.code().message().c_str()
 			, e.what());
@@ -222,7 +219,7 @@ namespace libtorrent {
 	catch (std::exception const& e) {
 		TORRENT_UNUSED(e);
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "EXCEPTION", "%s", e.what());
+		peer_log(peer_log_alert::info, peer_log_alert::exception, "%s", e.what());
 #endif
 		disconnect(make_error_code(boost::system::errc::not_enough_memory)
 			, operation_t::sock_write);
@@ -247,7 +244,7 @@ namespace libtorrent {
 	{
 		TORRENT_UNUSED(e);
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "PEER_ERROR", "ERROR: %s"
+		peer_log(peer_log_alert::info, peer_log_alert::peer_error, "ERROR: %s"
 			, e.what());
 #endif
 		disconnect(error_code(), operation_t::unknown, peer_error);
@@ -265,17 +262,17 @@ namespace libtorrent {
 		int prio = 1;
 		for (int i = 0; i < num_classes(); ++i)
 		{
-			int class_prio = m_ses.peer_classes().at(class_at(i))->priority[channel];
+			int class_prio = m_ses.peer_classes().at(class_at(i))->priority[std::size_t(channel)];
 			if (prio < class_prio) prio = class_prio;
 		}
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto const t = associated_torrent().lock();
 
 		if (t)
 		{
 			for (int i = 0; i < t->num_classes(); ++i)
 			{
-				int class_prio = m_ses.peer_classes().at(t->class_at(i))->priority[channel];
+				int class_prio = m_ses.peer_classes().at(t->class_at(i))->priority[std::size_t(channel)];
 				if (prio < class_prio) prio = class_prio;
 			}
 		}
@@ -293,7 +290,7 @@ namespace libtorrent {
 	{
 		TORRENT_ASSERT(is_single_thread());
 		TORRENT_ASSERT(m_peer_info == nullptr || m_peer_info->connection == this);
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 
 		if (!m_outgoing)
 		{
@@ -321,10 +318,13 @@ namespace libtorrent {
 				int const value = m_settings.get_int(settings_pack::peer_dscp);
 				aux::set_traffic_class(m_socket, value, ec);
 #ifndef TORRENT_DISABLE_LOGGING
-				if (ec && should_log(peer_log_alert::outgoing))
+				if (ec && should_log(peer_log_alert::incoming))
 				{
-					peer_log(peer_log_alert::outgoing, "SET_DSCP", "value: %d e: %s"
-						, value, ec.message().c_str());
+					peer_log(peer_log_alert::incoming,
+						peer_log_alert::set_dscp,
+						"value: %d e: %s",
+						value,
+						ec.message().c_str());
 				}
 #endif
 			}
@@ -333,7 +333,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::info))
 		{
-			peer_log(peer_log_alert::info, "SET_PEER_CLASS", "a: %s"
+			peer_log(peer_log_alert::info, peer_log_alert::set_peer_class, "a: %s"
 				, print_address(m_remote.address()).c_str());
 		}
 #endif
@@ -349,7 +349,7 @@ namespace libtorrent {
 				classes += m_ses.peer_classes().at(class_at(i))->label;
 				classes += ' ';
 			}
-			peer_log(peer_log_alert::info, "CLASS", "%s"
+			peer_log(peer_log_alert::info, peer_log_alert::peer_class, "%s"
 				, classes.c_str());
 		}
 #endif
@@ -357,20 +357,6 @@ namespace libtorrent {
 		if (t && t->ready_for_connections())
 		{
 			init();
-		}
-
-		if (m_settings.get_int(settings_pack::peer_dscp) != 0)
-		{
-			int const value = m_settings.get_int(settings_pack::peer_dscp);
-			error_code ec;
-			aux::set_traffic_class(m_socket, value, ec);
-#ifndef TORRENT_DISABLE_LOGGING
-			if (ec && should_log(peer_log_alert::outgoing))
-			{
-				peer_log(peer_log_alert::outgoing, "SET_DSCP", "value: %d e: %s"
-					, value, ec.message().c_str());
-			}
-#endif
 		}
 
 		// if this is an incoming connection, we're done here
@@ -381,7 +367,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (err && should_log(peer_log_alert::incoming))
 			{
-				peer_log(peer_log_alert::incoming, "SOCKET_BUFFER", "%s %s"
+				peer_log(peer_log_alert::incoming, peer_log_alert::socket_buffer, "%s %s"
 					, print_endpoint(m_remote).c_str()
 					, print_error(err).c_str());
 			}
@@ -393,7 +379,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::outgoing))
 		{
-			peer_log(peer_log_alert::outgoing, "OPEN", "protocol: %s"
+			peer_log(peer_log_alert::outgoing, peer_log_alert::open, "protocol: %s"
 				, (aux::is_v4(m_remote) ? "IPv4" : "IPv6"));
 		}
 #endif
@@ -405,12 +391,29 @@ namespace libtorrent {
 			return;
 		}
 
+		if (m_settings.get_int(settings_pack::peer_dscp) != 0)
+		{
+			int const value = m_settings.get_int(settings_pack::peer_dscp);
+			error_code err;
+			aux::set_traffic_class(m_socket, value, err);
+#ifndef TORRENT_DISABLE_LOGGING
+			if (err && should_log(peer_log_alert::outgoing))
+			{
+				peer_log(peer_log_alert::outgoing,
+					peer_log_alert::set_dscp,
+					"value: %d e: %s",
+					value,
+					err.message().c_str());
+			}
+#endif
+		}
+
 		tcp::endpoint const bound_ip = m_ses.bind_outgoing_socket(m_socket
 			, m_remote.address(), ec);
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::outgoing))
 		{
-			peer_log(peer_log_alert::outgoing, "BIND", "dst: %s ec: %s"
+			peer_log(peer_log_alert::outgoing, peer_log_alert::bind, "dst: %s ec: %s"
 				, print_endpoint(bound_ip).c_str()
 				, ec.message().c_str());
 		}
@@ -429,7 +432,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (err && should_log(peer_log_alert::outgoing))
 			{
-				peer_log(peer_log_alert::outgoing, "SOCKET_BUFFER", "%s %s"
+				peer_log(peer_log_alert::outgoing, peer_log_alert::socket_buffer, "%s %s"
 					, print_endpoint(m_remote).c_str()
 					, print_error(err).c_str());
 			}
@@ -439,7 +442,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::outgoing))
 		{
-			peer_log(peer_log_alert::outgoing, "ASYNC_CONNECT", "dst: %s"
+			peer_log(peer_log_alert::outgoing, peer_log_alert::async_connect, "dst: %s"
 				, print_endpoint(m_remote).c_str());
 		}
 #endif
@@ -454,13 +457,16 @@ namespace libtorrent {
 
 		if (t && t->alerts().should_post<peer_connect_alert>())
 		{
-			t->alerts().emplace_alert<peer_connect_alert>(
-				t->get_handle(), remote(), pid(), socket_type_idx(m_socket), peer_connect_alert::direction_t::out);
+			t->alerts().emplace_alert<peer_connect_alert>(t->get_handle(),
+				remote_endpoint(),
+				pid(),
+				socket_type_idx(m_socket),
+				peer_connect_alert::direction_t::out);
 		}
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::info))
 		{
-			peer_log(peer_log_alert::info, "LOCAL ENDPOINT", "e: %s"
+			peer_log(peer_log_alert::info, peer_log_alert::local_endpoint, "e: %s"
 				, print_endpoint(m_socket.local_endpoint(ec)).c_str());
 		}
 #endif
@@ -489,7 +495,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(m_need_interest_update);
 		m_need_interest_update = false;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t) return;
 
 		// if m_have_piece is 0, it means the connections
@@ -498,14 +504,14 @@ namespace libtorrent {
 		if (m_have_piece.empty())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "UPDATE_INTEREST", "connections not initialized");
+			peer_log(peer_log_alert::info, peer_log_alert::update_interest, "connections not initialized");
 #endif
 			return;
 		}
 		if (!t->ready_for_connections())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "UPDATE_INTEREST", "not ready for connections");
+			peer_log(peer_log_alert::info, peer_log_alert::update_interest, "not ready for connections");
 #endif
 			return;
 		}
@@ -524,7 +530,7 @@ namespace libtorrent {
 				{
 					interested = true;
 #ifndef TORRENT_DISABLE_LOGGING
-					peer_log(peer_log_alert::info, "UPDATE_INTEREST", "interesting, piece: %d"
+					peer_log(peer_log_alert::info, peer_log_alert::update_interest, "interesting, piece: %d"
 						, static_cast<int>(j));
 #endif
 					break;
@@ -534,7 +540,7 @@ namespace libtorrent {
 
 #ifndef TORRENT_DISABLE_LOGGING
 		if (!interested)
-			peer_log(peer_log_alert::info, "UPDATE_INTEREST", "not interesting");
+			peer_log(peer_log_alert::info, peer_log_alert::update_interest, "not interesting");
 #endif
 
 		if (!interested) send_not_interested();
@@ -552,14 +558,21 @@ namespace libtorrent {
 	}
 
 	void peer_connection::peer_log(peer_log_alert::direction_t direction
-		, char const* event) const noexcept
+		, peer_log_alert::event_t const event) const noexcept
 	{
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-zero-length"
+#endif
 		peer_log(direction, event, "");
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
 	}
 
 	TORRENT_FORMAT(4,5)
 	void peer_connection::peer_log(peer_log_alert::direction_t direction
-		, char const* event, char const* fmt, ...) const noexcept try
+		, peer_log_alert::event_t const event, char const* fmt, ...) const noexcept try
 	{
 		TORRENT_ASSERT(is_single_thread());
 
@@ -569,11 +582,11 @@ namespace libtorrent {
 		va_start(v, fmt);
 
 		torrent_handle h;
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (t) h = t->get_handle();
 
 		m_ses.alerts().emplace_alert<peer_log_alert>(
-			h, m_remote, m_peer_id, direction, event, fmt, v);
+			h, remote_endpoint(), m_peer_id, direction, event, fmt, v);
 
 		va_end(v);
 
@@ -602,13 +615,13 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 		if (!t->valid_metadata())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "ALLOWED", "skipping allowed set because we don't have metadata");
+			peer_log(peer_log_alert::info, peer_log_alert::allowed, "skipping allowed set because we don't have metadata");
 #endif
 			return;
 		}
@@ -617,7 +630,7 @@ namespace libtorrent {
 		if (t->super_seeding())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "ALLOWED", "skipping allowed set because of super seeding");
+			peer_log(peer_log_alert::info, peer_log_alert::allowed, "skipping allowed set because of super seeding");
 #endif
 			return;
 		}
@@ -626,7 +639,7 @@ namespace libtorrent {
 		if (upload_only())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "ALLOWED", "skipping allowed set because peer is upload only");
+			peer_log(peer_log_alert::info, peer_log_alert::allowed, "skipping allowed set because peer is upload only");
 #endif
 			return;
 		}
@@ -718,11 +731,11 @@ namespace libtorrent {
 	void peer_connection::on_metadata_impl()
 	{
 		TORRENT_ASSERT(is_single_thread());
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		m_have_piece.resize(t->torrent_file().num_pieces(), m_have_all);
 		m_num_pieces = m_have_piece.count();
 
-		piece_index_t const limit(m_num_pieces);
+		piece_index_t const limit = t->torrent_file().end_piece();
 
 		// now that we know how many pieces there are
 		// remove any invalid allowed_fast and suggest pieces
@@ -747,7 +760,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 		TORRENT_ASSERT(t->valid_metadata());
 		TORRENT_ASSERT(t->ready_for_connections());
@@ -772,7 +785,7 @@ namespace libtorrent {
 		if (m_num_pieces == m_have_piece.size())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "INIT", "this is a seed p: %p"
+			peer_log(peer_log_alert::info, peer_log_alert::init, "this is a seed p: %p"
 				, static_cast<void*>(m_peer_info));
 #endif
 
@@ -859,7 +872,7 @@ namespace libtorrent {
 			m_counters.inc_stats_counter(counters::num_peers_down_requests, -1);
 
 		// defensive
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		// if t is nullptr, we better not be connecting, since
 		// we can't decrement the connecting counter
 		TORRENT_ASSERT(t || !m_connecting);
@@ -877,7 +890,7 @@ namespace libtorrent {
 #endif
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "CONNECTION CLOSED");
+		peer_log(peer_log_alert::info, peer_log_alert::connection_closed);
 #endif
 		TORRENT_ASSERT(m_request_queue.empty());
 		TORRENT_ASSERT(m_download_queue.empty());
@@ -891,7 +904,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		picker_options_t ret = m_picker_options;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 		if (!t) return {};
 
@@ -962,7 +975,7 @@ namespace libtorrent {
 		if (in_handshake()) return;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming, "RECEIVED", "piece: %d"
+		peer_log(peer_log_alert::incoming, peer_log_alert::received, "piece: %d"
 			, static_cast<int>(index));
 #endif
 
@@ -987,7 +1000,7 @@ namespace libtorrent {
 		if (disconnect_if_redundant()) return;
 
 #if TORRENT_USE_ASSERTS
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 #endif
 	}
@@ -1004,7 +1017,7 @@ namespace libtorrent {
 			&& has_piece(index))
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::outgoing_message, "HAVE", "piece: %d SUPPRESSED"
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::have, "piece: %d SUPPRESSED"
 				, static_cast<int>(index));
 #endif
 			return;
@@ -1013,12 +1026,12 @@ namespace libtorrent {
 		if (disconnect_if_redundant()) return;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::outgoing_message, "HAVE", "piece: %d"
+		peer_log(peer_log_alert::outgoing_message, peer_log_alert::have, "piece: %d"
 			, static_cast<int>(index));
 #endif
 		write_have(index);
 #if TORRENT_USE_ASSERTS
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 #endif
 	}
@@ -1027,7 +1040,7 @@ namespace libtorrent {
 	{
 		TORRENT_ASSERT(is_single_thread());
 #if TORRENT_USE_ASSERTS
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 		TORRENT_ASSERT(t->valid_metadata());
 		TORRENT_ASSERT(i >= piece_index_t(0));
@@ -1058,7 +1071,7 @@ namespace libtorrent {
 	time_duration peer_connection::download_queue_time(int const extra_bytes) const
 	{
 		TORRENT_ASSERT(is_single_thread());
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 		int rate = 0;
@@ -1081,12 +1094,12 @@ namespace libtorrent {
 			if (peers_with_requests == 0) peers_with_requests = 1;
 
 			// TODO: this should be the global download rate
-			rate = t->statistics().transfer_rate(stat::download_payload) / peers_with_requests;
+			rate = t->statistics().transfer_rate(aux::stat::download_payload) / peers_with_requests;
 		}
 		else
 		{
 			// current download rate in bytes per seconds
-			rate = m_statistics.transfer_rate(stat::download_payload);
+			rate = m_statistics.transfer_rate(aux::stat::download_payload);
 		}
 
 		// avoid division by zero
@@ -1095,8 +1108,10 @@ namespace libtorrent {
 		// average of current rate and peak
 //		rate = (rate + m_download_rate_peak) / 2;
 
-		return milliseconds((m_outstanding_bytes + extra_bytes
-			+ m_queued_time_critical * t->block_size() * 1000) / rate);
+		// Convert all outstanding bytes to milliseconds, including sent requests.
+		return milliseconds((std::int64_t(m_outstanding_bytes) + extra_bytes
+								+ std::int64_t(m_queued_time_critical) * t->block_size())
+			* 1000 / rate);
 	}
 
 	void peer_connection::add_stat(std::int64_t const downloaded, std::int64_t const uploaded)
@@ -1107,12 +1122,14 @@ namespace libtorrent {
 
 	sha1_hash peer_connection::associated_info_hash() const
 	{
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 		auto const& ih = t->info_hash();
-		// if protocol_v2 is set on the peer, this better be a v2 torrent,
-		// otherwise something isn't right
-		TORRENT_ASSERT(ih.has_v2() || !peer_info_struct()->protocol_v2);
+		// a peer's protocol_v2 flag may be set speculatively while metadata
+		// is not yet valid (see torrent::set_metadata()), but once metadata
+		// is valid it must agree with whether the torrent actually has a v2
+		// info hash
+		TORRENT_ASSERT(!t->valid_metadata() || ih.has_v2() || !peer_info_struct()->protocol_v2);
 		return ih.get((ih.has_v2() && peer_info_struct()->protocol_v2)
 			? protocol_version::V2 : protocol_version::V1);
 	}
@@ -1122,7 +1139,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		m_statistics.received_bytes(bytes_payload, bytes_protocol);
 		if (m_ignore_stats) return;
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t) return;
 		t->received_bytes(bytes_payload, bytes_protocol);
 	}
@@ -1142,7 +1159,7 @@ namespace libtorrent {
 #endif
 		if (bytes_payload > 0) m_last_sent_payload.set(m_connect, clock_type::now());
 		if (m_ignore_stats) return;
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t) return;
 		t->sent_bytes(bytes_payload, bytes_protocol);
 	}
@@ -1152,7 +1169,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		m_statistics.trancieve_ip_packet(bytes, ipv6);
 		if (m_ignore_stats) return;
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t) return;
 		t->trancieve_ip_packet(bytes, ipv6);
 	}
@@ -1162,7 +1179,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		m_statistics.sent_syn(ipv6);
 		if (m_ignore_stats) return;
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t) return;
 		t->sent_syn(ipv6);
 	}
@@ -1172,23 +1189,34 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		m_statistics.received_synack(ipv6);
 		if (m_ignore_stats) return;
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t) return;
 		t->received_synack(ipv6);
+	}
+
+	peer_endpoint_t peer_connection::remote_endpoint() const
+	{
+#if TORRENT_USE_I2P
+		if (auto s = std::get_if<i2p_stream>(&m_socket))
+		{
+			return i2p_destination_hash(s->destination());
+		}
+#endif
+		return m_remote;
 	}
 
 #if TORRENT_USE_I2P
 	std::string const& peer_connection::destination() const
 	{
 		static std::string const empty;
-		auto s = boost::get<i2p_stream>(&m_socket);
+		auto s = std::get_if<i2p_stream>(&m_socket);
 		return s ? s->destination() : empty;
 	}
 
 	std::string const& peer_connection::local_i2p_endpoint() const
 	{
 		static std::string const empty;
-		auto s = boost::get<i2p_stream>(&m_socket);
+		auto s = std::get_if<i2p_stream>(&m_socket);
 		return s ? s->local_i2p_endpoint() : empty;
 	}
 #endif
@@ -1240,17 +1268,17 @@ namespace libtorrent {
 	bool peer_connection::validate_piece_request(peer_request const& p) const
 	{
 		TORRENT_ASSERT(is_single_thread());
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 		TORRENT_ASSERT(t->valid_metadata());
 		torrent_info const& ti = t->torrent_file();
 
-		return p.piece >= piece_index_t(0)
-			&& p.piece < ti.end_piece()
-			&& p.start >= 0
-			&& p.start < ti.piece_length()
-			&& t->to_req(piece_block(p.piece, p.start / t->block_size())) == p;
+		if (p.piece < piece_index_t(0) || p.piece >= ti.end_piece() || p.start < 0) return false;
+
+		int const piece_sz = t->piece_size_for_req(p.piece);
+		return p.start < piece_sz
+			&& t->to_req(piece_block(p.piece, p.start / t->block_size()), piece_sz) == p;
 	}
 
 	void peer_connection::attach_to_torrent(info_hash_t const& ih)
@@ -1259,18 +1287,18 @@ namespace libtorrent {
 		INVARIANT_CHECK;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "ATTACH", "attached to torrent");
+		peer_log(peer_log_alert::info, peer_log_alert::attach, "attached to torrent");
 #endif
 
 		TORRENT_ASSERT(!m_disconnecting);
 		TORRENT_ASSERT(m_torrent.expired());
-		std::weak_ptr<torrent> wpt = m_ses.find_torrent(ih);
-		std::shared_ptr<torrent> t = wpt.lock();
+		auto wpt = m_ses.find_torrent(ih);
+		auto t = wpt.lock();
 
 		if (t && t->is_aborted())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "ATTACH", "the torrent has been aborted");
+			peer_log(peer_log_alert::info, peer_log_alert::attach, "the torrent has been aborted");
 #endif
 			t.reset();
 		}
@@ -1281,7 +1309,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (t && should_log(peer_log_alert::info))
 			{
-				peer_log(peer_log_alert::info, "ATTACH"
+				peer_log(peer_log_alert::info, peer_log_alert::attach
 					, "Delay loaded torrent: %s:"
 					, aux::to_hex(t->info_hash().get_best()).c_str());
 			}
@@ -1294,7 +1322,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::info))
 			{
-				peer_log(peer_log_alert::info, "ATTACH"
+				peer_log(peer_log_alert::info, peer_log_alert::attach
 					, "couldn't find a torrent with the given info_hash: %s torrents:"
 					, aux::to_hex(ih.get_best()).c_str());
 			}
@@ -1317,8 +1345,9 @@ namespace libtorrent {
 			return;
 		}
 
-		// if this peer supports v2, this better be a v2 torrent
-		TORRENT_ASSERT(t->info_hash().has_v2() || !(peer_info_struct() && peer_info_struct()->protocol_v2));
+		// if this peer supports v2 and metadata is valid, this better be a v2 torrent
+		TORRENT_ASSERT(!t->valid_metadata() || t->info_hash().has_v2()
+			|| !(peer_info_struct() && peer_info_struct()->protocol_v2));
 
 		if (t->is_paused()
 			&& t->is_auto_managed()
@@ -1336,7 +1365,7 @@ namespace libtorrent {
 			// torrents that have errors should always reject
 			// incoming peers
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "ATTACH", "rejected connection to paused torrent");
+			peer_log(peer_log_alert::info, peer_log_alert::attach, "rejected connection to paused torrent");
 #endif
 			disconnect(errors::torrent_paused, operation_t::bittorrent, peer_error);
 			return;
@@ -1350,7 +1379,7 @@ namespace libtorrent {
 			// the torrent is an i2p torrent, the peer is a regular peer
 			// and we don't allow mixed mode. Disconnect the peer.
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "ATTACH", "rejected regular connection to i2p torrent");
+			peer_log(peer_log_alert::info, peer_log_alert::attach, "rejected regular connection to i2p torrent");
 #endif
 			disconnect(errors::peer_banned, operation_t::bittorrent, peer_error);
 			return;
@@ -1372,7 +1401,7 @@ namespace libtorrent {
 		if (t && t->alerts().should_post<peer_connect_alert>())
 		{
 			t->alerts().emplace_alert<peer_connect_alert>(
-				t->get_handle(), remote(), pid(), socket_type_idx(m_socket), peer_connect_alert::direction_t::in);
+				t->get_handle(), remote_endpoint(), pid(), socket_type_idx(m_socket), peer_connect_alert::direction_t::in);
 		}
 
 		if (t->info_hash().has_v2() && (t->info_hash().get(protocol_version::V2) == ih.v1
@@ -1395,8 +1424,8 @@ namespace libtorrent {
 		{
 			// find a peer in some torrent (presumably the one with most peers)
 			// and disconnect the lowest ranking peer
-			std::weak_ptr<torrent> torr = m_ses.find_disconnect_candidate_torrent();
-			std::shared_ptr<torrent> other_t = torr.lock();
+			auto torr = m_ses.find_disconnect_candidate_torrent();
+			auto other_t = torr.lock();
 
 			if (other_t)
 			{
@@ -1461,7 +1490,7 @@ namespace libtorrent {
 		INVARIANT_CHECK;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "KEEPALIVE");
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::keepalive);
 #endif
 	}
 
@@ -1494,7 +1523,7 @@ namespace libtorrent {
 		if (is_disconnecting()) return;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "CHOKE");
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::choke);
 #endif
 		if (m_peer_choked == false)
 			m_counters.inc_stats_counter(counters::num_peers_down_unchoked, -1);
@@ -1508,7 +1537,7 @@ namespace libtorrent {
 	void peer_connection::clear_request_queue()
 	{
 		TORRENT_ASSERT(is_single_thread());
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 		if (!t->has_picker())
 		{
@@ -1533,9 +1562,11 @@ namespace libtorrent {
 
 	void peer_connection::clear_download_queue()
 	{
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		piece_picker& picker = t->picker();
-		torrent_peer* self_peer = peer_info_struct();
+		aux::torrent_peer* self_peer = peer_info_struct();
+		if (!m_download_queue.empty())
+			m_counters.inc_stats_counter(counters::num_peers_down_requests, -1);
 		while (!m_download_queue.empty())
 		{
 			pending_block& qe = m_download_queue.back();
@@ -1556,12 +1587,12 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "REJECT_PIECE", "piece: %d s: %x l: %x"
-			, static_cast<int>(r.piece), r.start, r.length);
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::reject, "piece: %d s: %x l: %x"
+			, static_cast<int>(r.piece), std::uint32_t(r.start), std::uint32_t(r.length));
 #endif
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
@@ -1574,16 +1605,15 @@ namespace libtorrent {
 		if (is_disconnecting()) return;
 
 		int const block_size = t->block_size();
-		if (r.piece < piece_index_t{}
-			|| r.piece >= t->torrent_file().files().end_piece()
-			|| r.start < 0
-			|| r.start >= t->torrent_file().piece_length()
-			|| (r.start % block_size) != 0
-			|| r.length != std::min(t->torrent_file().piece_size(r.piece) - r.start, block_size))
+		bool const piece_in_range =
+			r.piece >= piece_index_t{} && r.piece < t->torrent_file().layout().end_piece();
+		int const piece_sz = piece_in_range ? t->piece_size_for_req(r.piece) : 0;
+		if (!piece_in_range || r.start < 0 || r.start >= piece_sz || (r.start % block_size) != 0
+			|| r.length != std::min(piece_sz - r.start, block_size))
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "REJECT_PIECE", "invalid reject message (%d, %d, %d)"
-				, int(r.piece), int(r.start), int(r.length));
+			peer_log(peer_log_alert::info, peer_log_alert::reject, "invalid reject message (%d, %d, %d)"
+				, int(r.piece), r.start, r.length);
 #endif
 			return;
 		}
@@ -1630,7 +1660,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		else
 		{
-			peer_log(peer_log_alert::info, "REJECT_PIECE", "piece not in request queue (%d, %d, %d)"
+			peer_log(peer_log_alert::info, peer_log_alert::reject, "piece not in request queue (%d, %d, %d)"
 				, int(r.piece), int(r.start), int(r.length));
 		}
 #endif
@@ -1653,7 +1683,7 @@ namespace libtorrent {
 
 		if (m_request_queue.empty() && m_download_queue.size() < 2)
 		{
-			if (request_a_block(*t, *this))
+			if (aux::request_a_block(*t, *this))
 				m_counters.inc_stats_counter(counters::reject_piece_picks);
 		}
 
@@ -1670,10 +1700,10 @@ namespace libtorrent {
 		INVARIANT_CHECK;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "SUGGEST_PIECE"
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::suggest_piece
 			, "piece: %d", static_cast<int>(index));
 #endif
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t) return;
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
@@ -1687,7 +1717,7 @@ namespace libtorrent {
 		if (index < piece_index_t(0))
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::incoming_message, "INVALID_SUGGEST_PIECE"
+			peer_log(peer_log_alert::incoming_message, peer_log_alert::invalid_suggest
 				, "%d", static_cast<int>(index));
 #endif
 			return;
@@ -1698,7 +1728,7 @@ namespace libtorrent {
 			if (index >= m_have_piece.end_index())
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::incoming_message, "INVALID_SUGGEST"
+				peer_log(peer_log_alert::incoming_message, peer_log_alert::invalid_suggest
 					, "%d s: %d", static_cast<int>(index), m_have_piece.size());
 #endif
 				return;
@@ -1720,7 +1750,7 @@ namespace libtorrent {
 		m_suggested_pieces.insert(m_suggested_pieces.begin(), index);
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "SUGGEST_PIECE", "piece: %d added to set: %d"
+		peer_log(peer_log_alert::info, peer_log_alert::suggest_piece, "piece: %d added to set: %d"
 			, static_cast<int>(index), m_suggested_pieces.end_index());
 #endif
 	}
@@ -1734,7 +1764,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
@@ -1745,7 +1775,7 @@ namespace libtorrent {
 #endif
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "UNCHOKE");
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::unchoke);
 #endif
 		if (m_peer_choked)
 			m_counters.inc_stats_counter(counters::num_peers_down_unchoked);
@@ -1771,7 +1801,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
@@ -1782,7 +1812,7 @@ namespace libtorrent {
 #endif
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "INTERESTED");
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::interested);
 #endif
 		if (m_peer_interested == false)
 		{
@@ -1800,7 +1830,7 @@ namespace libtorrent {
 		if (t->graceful_pause())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "UNCHOKE"
+			peer_log(peer_log_alert::info, peer_log_alert::unchoke
 				, "did not unchoke, graceful pause mode");
 #endif
 			return;
@@ -1817,7 +1847,7 @@ namespace libtorrent {
 			// has this problem, sending another unchoke here will kick it
 			// to react to the fact that it's unchoked.
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "UNCHOKE", "sending redundant unchoke");
+			peer_log(peer_log_alert::info, peer_log_alert::unchoke, "sending redundant unchoke");
 #endif
 			write_unchoke();
 			return;
@@ -1832,7 +1862,7 @@ namespace libtorrent {
 		if (ignore_unchoke_slots())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "UNCHOKE", "about to unchoke, peer ignores unchoke slots");
+			peer_log(peer_log_alert::info, peer_log_alert::unchoke, "about to unchoke, peer ignores unchoke slots");
 #endif
 			// if this peer is exempted from the choker
 			// just unchoke it immediately
@@ -1843,7 +1873,7 @@ namespace libtorrent {
 			// if the peer is choked and we have upload slots left,
 			// then unchoke it.
 
-			std::shared_ptr<torrent> t = m_torrent.lock();
+			auto t = m_torrent.lock();
 			TORRENT_ASSERT(t);
 
 			t->unchoke_peer(*this);
@@ -1851,7 +1881,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		else if (should_log(peer_log_alert::info))
 		{
-			peer_log(peer_log_alert::info, "UNCHOKE", "did not unchoke, the number of uploads (%d) "
+			peer_log(peer_log_alert::info, peer_log_alert::unchoke, "did not unchoke, the number of uploads (%d) "
 				"is more than or equal to the available slots (%d), limit (%d)"
 				, int(m_counters[counters::num_peers_up_unchoked])
 				, int(m_counters[counters::num_unchoke_slots])
@@ -1877,7 +1907,7 @@ namespace libtorrent {
 #endif
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "NOT_INTERESTED");
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::not_interested);
 #endif
 		if (m_peer_interested)
 		{
@@ -1888,7 +1918,7 @@ namespace libtorrent {
 
 		if (is_disconnecting()) return;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 		choke_this_peer();
@@ -1904,7 +1934,7 @@ namespace libtorrent {
 			return;
 		}
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 		if (m_peer_info && m_peer_info->optimistically_unchoked)
@@ -1926,7 +1956,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
@@ -1954,7 +1984,7 @@ namespace libtorrent {
 		}
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "HAVE", "piece: %d"
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::have, "piece: %d"
 			, static_cast<int>(index));
 #endif
 
@@ -1982,7 +2012,7 @@ namespace libtorrent {
 		if (index >= m_have_piece.end_index() || index < piece_index_t(0))
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "ERROR", "have-metadata have_piece: %d size: %d"
+			peer_log(peer_log_alert::info, peer_log_alert::invalid_have, "have-metadata have_piece: %d size: %d"
 				, static_cast<int>(index), m_have_piece.size());
 #endif
 			disconnect(errors::invalid_have, operation_t::bittorrent, peer_error);
@@ -2012,7 +2042,7 @@ namespace libtorrent {
 		if (m_have_piece[index])
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::incoming, "HAVE"
+			peer_log(peer_log_alert::incoming, peer_log_alert::have
 				, "got redundant HAVE message for index: %d"
 				, static_cast<int>(index));
 #endif
@@ -2039,7 +2069,7 @@ namespace libtorrent {
 		if (is_seed())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "SEED", "this is a seed. p: %p"
+			peer_log(peer_log_alert::info, peer_log_alert::seed, "this is a seed. p: %p"
 				, static_cast<void*>(m_peer_info));
 #endif
 
@@ -2048,7 +2078,10 @@ namespace libtorrent {
 			TORRENT_ASSERT(m_have_piece.count() == m_have_piece.size());
 			TORRENT_ASSERT(m_have_piece.size() == t->torrent_file().num_pieces());
 
-			t->seen_complete();
+			// only mark last-seen-complete if we've received actual payload data
+			// from this peer, to prevent lying peers from updating the timestamp
+			if (m_statistics.total_payload_download() > 0)
+				t->seen_complete();
 			t->set_seed(m_peer_info, true);
 			TORRENT_ASSERT(is_seed());
 
@@ -2100,14 +2133,14 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 		if (index < piece_index_t{}
 			|| index >= t->torrent_file().end_piece())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::incoming, "DONT_HAVE"
+			peer_log(peer_log_alert::incoming, peer_log_alert::dont_have
 				, "invalid piece: %d", static_cast<int>(index));
 #endif
 			return;
@@ -2123,7 +2156,7 @@ namespace libtorrent {
 		if (is_disconnecting()) return;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "DONT_HAVE", "piece: %d"
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::dont_have, "piece: %d"
 			, static_cast<int>(index));
 #endif
 
@@ -2137,7 +2170,7 @@ namespace libtorrent {
 		if (!m_have_piece[index])
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::incoming, "DONT_HAVE"
+			peer_log(peer_log_alert::incoming, peer_log_alert::dont_have
 				, "got redundant DONT_HAVE message for index: %d"
 				, static_cast<int>(index));
 #endif
@@ -2174,7 +2207,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
@@ -2193,7 +2226,7 @@ namespace libtorrent {
 			bitfield_str.resize(aux::numeric_cast<std::size_t>(bits.size()));
 			for (auto const i : bits.range())
 				bitfield_str[std::size_t(static_cast<int>(i))] = bits[i] ? '1' : '0';
-			peer_log(peer_log_alert::incoming_message, "BITFIELD"
+			peer_log(peer_log_alert::incoming_message, peer_log_alert::bitfield
 				, "%s", bitfield_str.c_str());
 		}
 #endif
@@ -2206,7 +2239,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::incoming_message))
 			{
-				peer_log(peer_log_alert::incoming_message, "BITFIELD"
+				peer_log(peer_log_alert::incoming_message, peer_log_alert::bitfield
 					, "invalid size: %d expected %d", bits.size()
 					, m_have_piece.size());
 			}
@@ -2233,7 +2266,7 @@ namespace libtorrent {
 		{
 #ifndef TORRENT_DISABLE_LOGGING
 			if (m_num_pieces == bits.size())
-				peer_log(peer_log_alert::info, "SEED", "this is a seed. p: %p"
+				peer_log(peer_log_alert::info, peer_log_alert::seed, "this is a seed. p: %p"
 					, static_cast<void*>(m_peer_info));
 #endif
 			m_have_piece = bits;
@@ -2255,7 +2288,7 @@ namespace libtorrent {
 		if (num_pieces == m_have_piece.size())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "SEED", "this is a seed. p: %p"
+			peer_log(peer_log_alert::info, peer_log_alert::seed, "this is a seed. p: %p"
 				, static_cast<void*>(m_peer_info));
 #endif
 
@@ -2302,7 +2335,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(m_in_constructor == false);
 		if (!m_settings.get_bool(settings_pack::close_redundant_connections)) return false;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t) return false;
 
 		// if we don't have the metadata yet, don't disconnect
@@ -2320,7 +2353,7 @@ namespace libtorrent {
 			&& can_disconnect(errors::upload_upload_connection))
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "UPLOAD_ONLY", "the peer is upload-only and our torrent is also upload-only");
+			peer_log(peer_log_alert::info, peer_log_alert::upload_only, "the peer is upload-only and our torrent is also upload-only");
 #endif
 			disconnect(errors::upload_upload_connection, operation_t::bittorrent);
 			return true;
@@ -2333,7 +2366,7 @@ namespace libtorrent {
 			&& can_disconnect(errors::uninteresting_upload_peer))
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "UPLOAD_ONLY", "the peer is upload-only and we're not interested in it");
+			peer_log(peer_log_alert::info, peer_log_alert::upload_only, "the peer is upload-only and we're not interested in it");
 #endif
 			disconnect(errors::uninteresting_upload_peer, operation_t::bittorrent);
 			return true;
@@ -2365,7 +2398,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 		torrent_info const& ti = t->torrent_file();
 
@@ -2376,8 +2409,8 @@ namespace libtorrent {
 			= r.piece >= piece_index_t(0)
 			&& r.piece < t->torrent_file().end_piece();
 
-		peer_log(peer_log_alert::incoming_message, "REQUEST"
-			, "piece: %d s: %x l: %x", static_cast<int>(r.piece), r.start, r.length);
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::request
+			, "piece: %d s: %x l: %x", static_cast<int>(r.piece), std::uint32_t(r.start), std::uint32_t(r.length));
 #endif
 
 #ifndef TORRENT_DISABLE_SUPERSEEDING
@@ -2390,7 +2423,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::info))
 			{
-				peer_log(peer_log_alert::info, "INVALID_REQUEST", "piece not super-seeded "
+				peer_log(peer_log_alert::info, peer_log_alert::invalid_request, "piece not super-seeded "
 					"i: %d t: %d n: %d h: %d ss1: %d ss2: %d"
 					, m_peer_interested
 					, valid_piece_index
@@ -2410,7 +2443,7 @@ namespace libtorrent {
 				// incorrectly for bool temporaries. So, create a dummy instance
 				bool const peer_interested = bool(m_peer_interested);
 				t->alerts().emplace_alert<invalid_request_alert>(
-					t->get_handle(), m_remote, m_peer_id, r
+					t->get_handle(), remote_endpoint(), m_peer_id, r
 					, t->user_have_piece(r.piece), peer_interested, true);
 			}
 			return;
@@ -2436,7 +2469,7 @@ namespace libtorrent {
 			// if we don't have valid metadata yet,
 			// we shouldn't get a request
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "INVALID_REQUEST", "we don't have metadata yet");
+			peer_log(peer_log_alert::info, peer_log_alert::invalid_request, "we don't have metadata yet");
 #endif
 			write_reject_request(r);
 			return;
@@ -2450,7 +2483,7 @@ namespace libtorrent {
 			// ignore requests if the client
 			// is making too many of them.
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "INVALID_REQUEST", "incoming request queue full %d"
+			peer_log(peer_log_alert::info, peer_log_alert::invalid_request, "incoming request queue full %d"
 				, int(m_requests.size()));
 #endif
 			write_reject_request(r);
@@ -2467,19 +2500,19 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::info))
 			{
-				peer_log(peer_log_alert::info, "INVALID_REQUEST", "peer is not interested "
+				peer_log(peer_log_alert::info, peer_log_alert::invalid_request, "peer is not interested "
 					" t: %d n: %d block_limit: %d"
 					, valid_piece_index
 						? t->torrent_file().piece_size(r.piece) : -1
 					, t->torrent_file().num_pieces()
 					, t->block_size());
-				peer_log(peer_log_alert::info, "INTERESTED", "artificial incoming INTERESTED message");
+				peer_log(peer_log_alert::info, peer_log_alert::interested, "artificial incoming INTERESTED message");
 			}
 #endif
 			if (t->alerts().should_post<invalid_request_alert>())
 			{
 				t->alerts().emplace_alert<invalid_request_alert>(
-					t->get_handle(), m_remote, m_peer_id, r
+					t->get_handle(), remote_endpoint(), m_peer_id, r
 					, t->user_have_piece(r.piece)
 					, false, false);
 			}
@@ -2491,25 +2524,25 @@ namespace libtorrent {
 		// make sure this request
 		// is legal and that the peer
 		// is not choked
-		if (r.piece < piece_index_t(0)
-			|| r.piece >= t->torrent_file().end_piece()
+		if (r.piece < piece_index_t(0) || r.piece >= t->torrent_file().end_piece()
 			|| (!t->user_have_piece(r.piece)
 #ifndef TORRENT_DISABLE_PREDICTIVE_PIECES
 				&& !t->is_predictive_piece(r.piece)
 #endif
 				&& !t->seed_mode())
-			|| r.start < 0
-			|| r.start >= ti.piece_size(r.piece)
+			|| r.start < 0 || r.start >= ti.piece_size(r.piece)
 			|| r.length <= 0
-			|| r.length + r.start > ti.piece_size(r.piece)
-			|| r.length > t->block_size())
+			// check the length against the block size before adding it to
+			// start. both are peer supplied and a length of INT_MAX would
+			// overflow the sum
+			|| r.length > t->block_size() || r.length + r.start > ti.piece_size(r.piece))
 		{
 			m_counters.inc_stats_counter(counters::invalid_piece_requests);
 
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::info))
 			{
-				peer_log(peer_log_alert::info, "INVALID_REQUEST"
+				peer_log(peer_log_alert::info, peer_log_alert::invalid_request
 					, "i: %d t: %d n: %d h: %d block_limit: %d"
 					, m_peer_interested
 					, valid_piece_index
@@ -2530,7 +2563,7 @@ namespace libtorrent {
 				// incorrectly for bool temporaries. So, create a dummy instance
 				bool const peer_interested = bool(m_peer_interested);
 				t->alerts().emplace_alert<invalid_request_alert>(
-					t->get_handle(), m_remote, m_peer_id, r
+					t->get_handle(), remote_endpoint(), m_peer_id, r
 					, t->user_have_piece(r.piece), peer_interested, false);
 			}
 
@@ -2548,7 +2581,7 @@ namespace libtorrent {
 					return;
 				}
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::outgoing_message, "CHOKE");
+				peer_log(peer_log_alert::outgoing_message, peer_log_alert::choke);
 #endif
 				write_choke();
 			}
@@ -2558,8 +2591,7 @@ namespace libtorrent {
 
 		// if we have choked the client
 		// ignore the request
-		int const blocks_per_piece =
-			(ti.piece_length() + t->block_size() - 1) / t->block_size();
+		int const blocks_per_piece = aux::ceil_div(ti.piece_length(), t->block_size());
 
 		// disconnect peers that downloads more than foo times an allowed
 		// fast piece
@@ -2573,7 +2605,7 @@ namespace libtorrent {
 		if (m_choked && fast_idx == -1)
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "REJECTING REQUEST", "peer choked and piece not in allowed fast set");
+			peer_log(peer_log_alert::info, peer_log_alert::reject, "peer choked and piece not in allowed fast set");
 #endif
 			m_counters.inc_stats_counter(counters::choked_piece_requests);
 			write_reject_request(r);
@@ -2601,13 +2633,14 @@ namespace libtorrent {
 			TORRENT_ASSERT(r.piece < t->torrent_file().end_piece());
 			TORRENT_ASSERT(r.length <= default_block_size);
 			TORRENT_ASSERT(r.length > 0);
+			TORRENT_ASSERT(!m_iterating_requests);
 
 			m_requests.push_back(r);
 
 			if (t->alerts().should_post<incoming_request_alert>())
 			{
 				t->alerts().emplace_alert<incoming_request_alert>(r, t->get_handle()
-					, m_remote, m_peer_id);
+					, remote_endpoint(), m_peer_id);
 			}
 
 			m_last_incoming_request.set(m_connect, aux::time_now());
@@ -2619,15 +2652,25 @@ namespace libtorrent {
 	void peer_connection::reject_piece(piece_index_t const index)
 	{
 		TORRENT_ASSERT(is_single_thread());
-		for (auto i = m_requests.begin(), end(m_requests.end()); i != end; ++i)
+#if TORRENT_USE_ASSERTS
+		TORRENT_ASSERT(!m_iterating_requests);
+		m_iterating_requests = true;
+		auto const iterating_guard = aux::scope_end([this] { m_iterating_requests = false; });
+#endif
+		for (auto i = m_requests.begin(); i != m_requests.end();)
 		{
-			peer_request const& r = *i;
-			if (r.piece != index) continue;
-			write_reject_request(r);
-			i = m_requests.erase(i);
+			peer_request const r = *i;
+			if (r.piece != index)
+			{
+				++i;
+				continue;
+			}
 
+			i = m_requests.erase(i);
 			if (m_requests.empty())
 				m_counters.inc_stats_counter(counters::num_peers_up_requests, -1);
+
+			write_reject_request(r);
 		}
 	}
 
@@ -2638,7 +2681,7 @@ namespace libtorrent {
 		TORRENT_ASSERT_VAL(m_outstanding_bytes >= bytes, m_outstanding_bytes - bytes);
 		m_outstanding_bytes -= bytes;
 		if (m_outstanding_bytes < 0) m_outstanding_bytes = 0;
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 #if TORRENT_USE_ASSERTS
 		TORRENT_ASSERT(m_received_in_piece + bytes <= t->block_size());
 		m_received_in_piece += bytes;
@@ -2664,13 +2707,13 @@ namespace libtorrent {
 		TORRENT_ASSERT(recv_pos >= 9);
 #endif
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 
 		if (!validate_piece_request(r))
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "INVALID_PIECE", "piece: %d s: %d l: %d"
+			peer_log(peer_log_alert::info, peer_log_alert::invalid_piece, "piece: %d s: %d l: %d"
 				, static_cast<int>(r.piece), r.start, r.length);
 #endif
 			disconnect(errors::invalid_piece, operation_t::bittorrent, peer_error);
@@ -2713,10 +2756,10 @@ namespace libtorrent {
 				if (t->alerts().should_post<unwanted_block_alert>())
 				{
 					t->alerts().emplace_alert<unwanted_block_alert>(t->get_handle()
-						, m_remote, m_peer_id, b.block_index, b.piece_index);
+						, remote_endpoint(), m_peer_id, b.block_index, b.piece_index);
 				}
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "INVALID_REQUEST"
+				peer_log(peer_log_alert::info, peer_log_alert::invalid_request
 					, "The block we just got was not in the request queue");
 #endif
 				TORRENT_ASSERT(m_download_queue.front().block == b);
@@ -2729,7 +2772,7 @@ namespace libtorrent {
 #if TORRENT_USE_INVARIANT_CHECKS
 	struct check_postcondition
 	{
-		explicit check_postcondition(std::shared_ptr<torrent> const& t_
+		explicit check_postcondition(std::shared_ptr<aux::torrent> const& t_
 			, bool init_check = true): t(t_) { if (init_check) check(); }
 
 		~check_postcondition() { check(); }
@@ -2738,8 +2781,8 @@ namespace libtorrent {
 		{
 			if (!t->is_seed())
 			{
-				const int blocks_per_piece = static_cast<int>(
-					(t->torrent_file().piece_length() + t->block_size() - 1) / t->block_size());
+				const int blocks_per_piece =
+					aux::ceil_div(t->torrent_file().piece_length(), t->block_size());
 
 				std::vector<piece_picker::downloading_piece> const& dl_queue
 					= t->picker().get_download_queue();
@@ -2752,7 +2795,7 @@ namespace libtorrent {
 			}
 		}
 
-		std::shared_ptr<torrent> t;
+		std::shared_ptr<aux::torrent> t;
 	};
 #endif
 
@@ -2766,7 +2809,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 		// we're not receiving any block right now
@@ -2817,8 +2860,8 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::incoming_message))
 		{
-			peer_log(peer_log_alert::incoming_message, "PIECE", "piece: %d s: %x l: %x ds: %d qs: %d q: %d"
-				, static_cast<int>(p.piece), p.start, p.length, statistics().download_rate()
+			peer_log(peer_log_alert::incoming_message, peer_log_alert::piece, "piece: %d s: %x l: %x ds: %d qs: %d q: %d"
+				, static_cast<int>(p.piece), std::uint32_t(p.start), std::uint32_t(p.length), statistics().download_rate()
 				, int(m_desired_queue_size), int(m_download_queue.size()));
 		}
 #endif
@@ -2827,8 +2870,11 @@ namespace libtorrent {
 		{
 			if (t->alerts().should_post<peer_error_alert>())
 			{
-				t->alerts().emplace_alert<peer_error_alert>(t->get_handle(), m_remote
-					, m_peer_id, operation_t::bittorrent, errors::peer_sent_empty_piece);
+				t->alerts().emplace_alert<peer_error_alert>(t->get_handle(),
+					remote_endpoint(),
+					m_peer_id,
+					operation_t::bittorrent,
+					errors::peer_sent_empty_piece);
 			}
 			// This is used as a reject-request by bitcomet
 			incoming_reject_request(p);
@@ -2849,7 +2895,7 @@ namespace libtorrent {
 				if (m_download_queue.empty())
 					m_counters.inc_stats_counter(counters::num_peers_down_requests, -1);
 			}
-			t->add_redundant_bytes(p.length, waste_reason::piece_seed);
+			t->add_redundant_bytes(p.length, aux::waste_reason::piece_seed);
 			return;
 		}
 
@@ -2869,18 +2915,20 @@ namespace libtorrent {
 		{
 			if (t->alerts().should_post<unwanted_block_alert>())
 			{
-				t->alerts().emplace_alert<unwanted_block_alert>(t->get_handle()
-					, m_remote, m_peer_id, block_finished.block_index
-					, block_finished.piece_index);
+				t->alerts().emplace_alert<unwanted_block_alert>(t->get_handle(),
+					remote_endpoint(),
+					m_peer_id,
+					block_finished.block_index,
+					block_finished.piece_index);
 			}
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "INVALID_REQUEST", "The block we just got was not in the request queue");
+			peer_log(peer_log_alert::info, peer_log_alert::invalid_request, "The block we just got was not in the request queue");
 #endif
 #if TORRENT_USE_ASSERTS
 			TORRENT_ASSERT_VAL(m_received_in_piece == p.length, m_received_in_piece);
 			m_received_in_piece = 0;
 #endif
-			t->add_redundant_bytes(p.length, waste_reason::piece_unknown);
+			t->add_redundant_bytes(p.length, aux::waste_reason::piece_unknown);
 
 			// the bytes of the piece we just completed have been deducted from
 			// m_outstanding_bytes as we received it, in incoming_piece_fragment.
@@ -2901,11 +2949,11 @@ namespace libtorrent {
 		// if the block we got is already finished, then ignore it
 		if (picker.is_downloaded(block_finished))
 		{
-			waste_reason const reason
-				= (b->timed_out) ? waste_reason::piece_timed_out
-				: (b->not_wanted) ? waste_reason::piece_cancelled
-				: (b->busy) ? waste_reason::piece_end_game
-				: waste_reason::piece_unknown;
+			aux::waste_reason const reason
+				= (b->timed_out) ? aux::waste_reason::piece_timed_out
+				: (b->not_wanted) ? aux::waste_reason::piece_cancelled
+				: (b->busy) ? aux::waste_reason::piece_end_game
+				: aux::waste_reason::piece_unknown;
 
 			t->add_redundant_bytes(p.length, reason);
 
@@ -2919,7 +2967,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::info))
 			{
-				peer_log(peer_log_alert::info, "REQUEST_TIME", "%d +- %d ms"
+				peer_log(peer_log_alert::info, peer_log_alert::request_time, "%d +- %d ms"
 					, m_request_time.mean(), m_request_time.avg_deviation());
 			}
 #endif
@@ -2944,14 +2992,14 @@ namespace libtorrent {
 			m_snubbed = false;
 			if (t->alerts().should_post<peer_unsnubbed_alert>())
 			{
-				t->alerts().emplace_alert<peer_unsnubbed_alert>(t->get_handle()
-					, m_remote, m_peer_id);
+				t->alerts().emplace_alert<peer_unsnubbed_alert>(
+					t->get_handle(), remote_endpoint(), m_peer_id);
 			}
 		}
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "FILE_ASYNC_WRITE", "piece: %d s: %x l: %x"
-			, static_cast<int>(p.piece), p.start, p.length);
+		peer_log(peer_log_alert::info, peer_log_alert::file_async_write, "piece: %d s: %x l: %x"
+			, static_cast<int>(p.piece), std::uint32_t(p.start), std::uint32_t(p.length));
 #endif
 		m_download_queue.erase(b);
 		if (m_download_queue.empty())
@@ -2959,9 +3007,14 @@ namespace libtorrent {
 
 		if (t->is_deleted()) return;
 
-		bool const exceeded = m_disk_thread.async_write(t->storage(), p, data, self()
-			, [conn = self(), p, t] (storage_error const& e)
-			{ conn->wrap(&peer_connection::on_disk_write_complete, e, p, t); });
+		std::uint8_t const picker_gen = t->picker_generation();
+		bool const exceeded = m_disk_thread.async_write(t->storage(),
+			p,
+			data,
+			self(),
+			[conn = self(), p, t, picker_gen](storage_error const& e) {
+				conn->wrap(&peer_connection::on_disk_write_complete, e, p, t, picker_gen);
+			});
 		m_ses.deferred_submit_jobs();
 
 		// every peer is entitled to have two disk blocks allocated at any given
@@ -2976,7 +3029,7 @@ namespace libtorrent {
 				m_counters.inc_stats_counter(counters::num_peers_down_disk);
 			m_channel_state[download_channel] |= peer_info::bw_disk;
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "DISK", "exceeded disk buffer watermark");
+			peer_log(peer_log_alert::info, peer_log_alert::disk_buffer, "exceeded disk buffer watermark");
 #endif
 		}
 
@@ -2998,7 +3051,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::info))
 		{
-			peer_log(peer_log_alert::info, "REQUEST_TIME", "%d +- %d ms"
+			peer_log(peer_log_alert::info, peer_log_alert::request_time, "%d +- %d ms"
 				, m_request_time.mean(), m_request_time.avg_deviation());
 		}
 #endif
@@ -3044,12 +3097,12 @@ namespace libtorrent {
 			int const num_blocks = t->picker().blocks_in_piece(piece);
 			if (st.requested > 0 && st.writing + st.finished + st.requested == num_blocks)
 			{
-				std::vector<torrent_peer*> const d = t->picker().get_downloaders(piece);
+				std::vector<aux::torrent_peer*> const d = t->picker().get_downloaders(piece);
 				if (d.size() == 1)
 				{
 					// only make predictions if all remaining
 					// blocks are requested from the same peer
-					torrent_peer* const peer = d[0];
+					aux::torrent_peer* const peer = d[0];
 					if (peer->connection)
 					{
 						// we have a connection. now, what is the current
@@ -3057,13 +3110,20 @@ namespace libtorrent {
 						// do we have left to download?
 						std::int64_t const rate = peer->connection->statistics().download_payload_rate();
 						std::int64_t const bytes_left = std::int64_t(st.requested) * t->block_size();
-						// the settings unit is milliseconds, so calculate the
-						// number of milliseconds worth of bytes left in the piece
-						if (rate > 1000
-							&& (bytes_left * 1000) / rate < m_settings.get_int(settings_pack::predictive_piece_announce))
+
+						// calculate the eta for the piece
+						time_duration const eta = rate > 0
+							? milliseconds((bytes_left * 1000) / rate)
+							: milliseconds(0);
+
+						// the configured threshold for predictive piece announce
+						time_duration const threshold = milliseconds(
+							m_settings.get_int(settings_pack::predictive_piece_announce));
+
+						if (rate > 1000 && eta < threshold)
 						{
 							// we predict we will complete this piece very soon.
-							t->predicted_have_piece(piece, int((bytes_left * 1000) / rate));
+							t->predicted_have_piece(piece, eta);
 						}
 					}
 				}
@@ -3113,26 +3173,28 @@ namespace libtorrent {
 		// should update them when it enters graceful pause). When a peer enters
 		// graceful pause mode, it should cancel all outstanding requests and
 		// clear its request queue.
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t || !t->graceful_pause()) return;
 
 		if (m_outstanding_bytes > 0) return;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "GRACEFUL_PAUSE", "NO MORE DOWNLOAD");
+		peer_log(peer_log_alert::info, peer_log_alert::graceful_pause, "NO MORE DOWNLOAD");
 #endif
 		disconnect(errors::torrent_paused, operation_t::bittorrent);
 	}
 
-	void peer_connection::on_disk_write_complete(storage_error const& error
-		, peer_request const& p, std::shared_ptr<torrent> t)
+	void peer_connection::on_disk_write_complete(storage_error const& error,
+		peer_request const& p,
+		std::shared_ptr<aux::torrent> t,
+		std::uint8_t const picker_gen)
 	{
 		TORRENT_ASSERT(is_single_thread());
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::info))
 		{
-			peer_log(peer_log_alert::info, "FILE_ASYNC_WRITE_COMPLETE", "piece: %d s: %x l: %x e: %s"
-				, static_cast<int>(p.piece), p.start, p.length, error.ec.message().c_str());
+			peer_log(peer_log_alert::info, peer_log_alert::file_async_write_complete, "piece: %d s: %x l: %x e: %s"
+				, static_cast<int>(p.piece), std::uint32_t(p.start), std::uint32_t(p.length), error.ec.message().c_str());
 		}
 #endif
 
@@ -3164,6 +3226,12 @@ namespace libtorrent {
 
 		piece_block const block_finished(p.piece, p.start / t->block_size());
 
+		// a force_recheck() may have reset the picker after this write was
+		// issued; ignore the completion (success or failure) rather than
+		// touching downloading-piece state the recheck already discarded.
+		if (picker_gen != t->picker_generation())
+			return;
+
 		if (error)
 		{
 			// we failed to write the piece to disk tell the piece picker
@@ -3191,7 +3259,7 @@ namespace libtorrent {
 					// new requests to it
 					m_disk_thread.async_clear_piece(t->storage(), p.piece
 						, [t, block_finished] (piece_index_t pi)
-						{ t->wrap(&torrent::on_piece_fail_sync, pi, block_finished); });
+						{ t->wrap(&aux::torrent::on_piece_fail_sync, pi, block_finished); });
 				}
 				else
 				{
@@ -3204,7 +3272,7 @@ namespace libtorrent {
 			}
 			t->update_gauge();
 			// handle_disk_error may disconnect us
-			t->handle_disk_error("write", error, this, torrent::disk_class::write);
+			t->handle_disk_error("write", error, this, aux::torrent::disk_class::write);
 			return;
 		}
 
@@ -3223,8 +3291,10 @@ namespace libtorrent {
 		if (t->alerts().should_post<block_finished_alert>())
 		{
 			t->alerts().emplace_alert<block_finished_alert>(t->get_handle(),
-				remote(), pid(), block_finished.block_index
-				, block_finished.piece_index);
+				remote_endpoint(),
+				pid(),
+				block_finished.block_index,
+				block_finished.piece_index);
 		}
 
 		disconnect_if_redundant();
@@ -3257,6 +3327,15 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
+#ifndef TORRENT_DISABLE_LOGGING
+		peer_log(peer_log_alert::incoming_message,
+			peer_log_alert::cancel,
+			"piece: %d s: %x l: %x",
+			static_cast<int>(r.piece),
+			std::uint32_t(r.start),
+			std::uint32_t(r.length));
+#endif
+
 #ifndef TORRENT_DISABLE_EXTENSIONS
 		for (auto const& e : m_extensions)
 		{
@@ -3265,11 +3344,7 @@ namespace libtorrent {
 #endif
 		if (is_disconnecting()) return;
 
-#ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "CANCEL"
-			, "piece: %d s: %x l: %x", static_cast<int>(r.piece), r.start, r.length);
-#endif
-
+		TORRENT_ASSERT(!m_iterating_requests);
 		auto const i = std::find(m_requests.begin(), m_requests.end(), r);
 
 		if (i != m_requests.end())
@@ -3290,7 +3365,7 @@ namespace libtorrent {
 			// disk and once the disk job comes back, discard it if it has
 			// been cancelled. Maybe even be able to cancel disk jobs?
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "INVALID_CANCEL", "got cancel not in the queue");
+			peer_log(peer_log_alert::info, peer_log_alert::invalid_cancel, "got cancel not in the queue");
 #endif
 		}
 	}
@@ -3305,7 +3380,7 @@ namespace libtorrent {
 		INVARIANT_CHECK;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "DHT_PORT", "p: %d", listen_port);
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::dht_port, "p: %d", listen_port);
 #endif
 #ifndef TORRENT_DISABLE_DHT
 		m_ses.add_dht_node({m_remote.address(), std::uint16_t(listen_port)});
@@ -3323,7 +3398,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 		// we cannot disconnect in a constructor, and
@@ -3331,7 +3406,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(m_in_constructor == false);
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "HAVE_ALL");
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::have_all);
 #endif
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
@@ -3348,7 +3423,7 @@ namespace libtorrent {
 		m_have_all = true;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "SEED", "this is a seed p: %p"
+		peer_log(peer_log_alert::info, peer_log_alert::seed, "this is a seed p: %p"
 			, static_cast<void*>(m_peer_info));
 #endif
 
@@ -3401,10 +3476,10 @@ namespace libtorrent {
 		INVARIANT_CHECK;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "HAVE_NONE");
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::have_none);
 #endif
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
@@ -3446,11 +3521,11 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming_message, "ALLOWED_FAST", "%d"
+		peer_log(peer_log_alert::incoming_message, peer_log_alert::allowed_fast, "%d"
 			, static_cast<int>(index));
 #endif
 
@@ -3465,7 +3540,7 @@ namespace libtorrent {
 		if (index < piece_index_t(0))
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::incoming_message, "INVALID_ALLOWED_FAST"
+			peer_log(peer_log_alert::incoming_message, peer_log_alert::invalid_allowed_fast
 				, "%d", static_cast<int>(index));
 #endif
 			return;
@@ -3476,7 +3551,7 @@ namespace libtorrent {
 			if (index >= m_have_piece.end_index())
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::incoming_message, "INVALID_ALLOWED_FAST"
+				peer_log(peer_log_alert::incoming_message, peer_log_alert::invalid_allowed_fast
 					, "%d s: %d", static_cast<int>(index), m_have_piece.size());
 #endif
 				return;
@@ -3486,6 +3561,19 @@ namespace libtorrent {
 			// ignore this message
 			if (t->have_piece(index))
 				return;
+		}
+
+		// the peer decides how many pieces it allows us to request while
+		// choked, but there's a limit to how many of them we keep track of
+		if (int(m_allowed_fast.size()) >= 30)
+		{
+#ifndef TORRENT_DISABLE_LOGGING
+			peer_log(peer_log_alert::incoming_message,
+				peer_log_alert::invalid_allowed_fast,
+				"%d (too many pieces)",
+				static_cast<int>(index));
+#endif
+			return;
 		}
 
 		// if we don't have the metadata, we'll verify
@@ -3508,7 +3596,7 @@ namespace libtorrent {
 	std::vector<piece_index_t> const& peer_connection::allowed_fast()
 	{
 		TORRENT_ASSERT(is_single_thread());
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 		// TODO: sort the allowed fast set in priority order
@@ -3523,7 +3611,7 @@ namespace libtorrent {
 			> m_desired_queue_size * 2) return false;
 		if (on_parole()) return false;
 		if (m_disconnecting) return false;
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 		if (t->upload_mode()) return false;
 
@@ -3540,7 +3628,7 @@ namespace libtorrent {
 			, m_request_queue.end(), aux::has_block(block));
 		if (rit == m_request_queue.end()) return false;
 #if TORRENT_USE_ASSERTS
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 		TORRENT_ASSERT(t->has_picker());
 		TORRENT_ASSERT(t->picker().is_requested(block));
@@ -3562,7 +3650,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 		TORRENT_ASSERT(!m_disconnecting);
@@ -3582,7 +3670,7 @@ namespace libtorrent {
 		if (t->upload_mode())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "PIECE_PICKER"
+			peer_log(peer_log_alert::info, peer_log_alert::piece_picker
 				, "not_picking: %d,%d upload_mode"
 				, static_cast<int>(block.piece_index), block.block_index);
 #endif
@@ -3591,7 +3679,7 @@ namespace libtorrent {
 		if (m_disconnecting)
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "PIECE_PICKER"
+			peer_log(peer_log_alert::info, peer_log_alert::piece_picker
 				, "not_picking: %d,%d disconnecting"
 				, static_cast<int>(block.piece_index), block.block_index);
 #endif
@@ -3610,7 +3698,7 @@ namespace libtorrent {
 				, [](pending_block const& i) { return i.busy; }))
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "PIECE_PICKER"
+				peer_log(peer_log_alert::info, peer_log_alert::piece_picker
 					, "not_picking: %d,%d already in download queue & busy"
 					, static_cast<int>(block.piece_index), block.block_index);
 #endif
@@ -3621,7 +3709,7 @@ namespace libtorrent {
 				, [](pending_block const& i) { return i.busy; }))
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "PIECE_PICKER"
+				peer_log(peer_log_alert::info, peer_log_alert::piece_picker
 					, "not_picking: %d,%d already in request queue & busy"
 					, static_cast<int>(block.piece_index), block.block_index);
 #endif
@@ -3633,7 +3721,7 @@ namespace libtorrent {
 			, picker_options()))
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "PIECE_PICKER"
+			peer_log(peer_log_alert::info, peer_log_alert::piece_picker
 				, "not_picking: %d,%d failed to mark_as_downloading"
 				, static_cast<int>(block.piece_index), block.block_index);
 #endif
@@ -3642,8 +3730,8 @@ namespace libtorrent {
 
 		if (t->alerts().should_post<block_downloading_alert>())
 		{
-			t->alerts().emplace_alert<block_downloading_alert>(t->get_handle()
-				, remote(), pid(), block.block_index, block.piece_index);
+			t->alerts().emplace_alert<block_downloading_alert>(
+				t->get_handle(), remote_endpoint(), pid(), block.block_index, block.piece_index);
 		}
 
 		pending_block pb(block);
@@ -3666,14 +3754,14 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		// this peer might be disconnecting
 		if (!t) return;
 
 		TORRENT_ASSERT(t->valid_metadata());
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "CANCEL_ALL_REQUESTS");
+		peer_log(peer_log_alert::info, peer_log_alert::cancel_all_requests);
 #endif
 
 		while (!m_request_queue.empty())
@@ -3692,25 +3780,15 @@ namespace libtorrent {
 		{
 			piece_block const b = pb.block;
 
-			int const block_offset = b.block_index * t->block_size();
-			int const block_size
-				= std::min(t->torrent_file().piece_size(b.piece_index)-block_offset,
-					t->block_size());
-			TORRENT_ASSERT(block_size > 0);
-			TORRENT_ASSERT(block_size <= t->block_size());
-
 			// we can't cancel the piece if we've started receiving it
 			if (m_receiving_block == b) continue;
 
-			peer_request r;
-			r.piece = b.piece_index;
-			r.start = block_offset;
-			r.length = block_size;
+			peer_request const r = t->to_req(b);
 
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::outgoing_message, "CANCEL"
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::cancel
 				, "piece: %d s: %d l: %d b: %d"
-				, static_cast<int>(b.piece_index), block_offset, block_size, b.block_index);
+				, static_cast<int>(r.piece), r.start, r.length, b.block_index);
 #endif
 			write_cancel(r);
 		}
@@ -3721,7 +3799,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		// this peer might be disconnecting
 		if (!t) return;
 
@@ -3759,28 +3837,18 @@ namespace libtorrent {
 			return;
 		}
 
-		int const block_offset = block.block_index * t->block_size();
-		int const block_size
-			= std::min(t->torrent_file().piece_size(block.piece_index) - block_offset,
-			t->block_size());
-		TORRENT_ASSERT(block_size > 0);
-		TORRENT_ASSERT(block_size <= t->block_size());
-
 		it->not_wanted = true;
 
 		if (force) t->picker().abort_download(block, peer_info_struct());
 
-		if (m_outstanding_bytes < block_size) return;
+		peer_request const r = t->to_req(block);
 
-		peer_request r;
-		r.piece = block.piece_index;
-		r.start = block_offset;
-		r.length = block_size;
+		if (m_outstanding_bytes < r.length) return;
 
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::outgoing_message, "CANCEL"
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::cancel
 				, "piece: %d s: %d l: %d b: %d"
-				, static_cast<int>(block.piece_index), block_offset, block_size, block.block_index);
+				, static_cast<int>(r.piece), r.start, r.length, block.block_index);
 #endif
 		write_cancel(r);
 	}
@@ -3809,7 +3877,7 @@ namespace libtorrent {
 		m_suggest_pieces.shrink_to_fit();
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::outgoing_message, "CHOKE");
+		peer_log(peer_log_alert::outgoing_message, peer_log_alert::choke);
 #endif
 		write_choke();
 		m_counters.inc_stats_counter(counters::num_peers_up_unchoked_all, -1);
@@ -3820,6 +3888,11 @@ namespace libtorrent {
 		m_last_choke.set(m_connect, aux::time_now());
 		m_num_invalid_requests = 0;
 
+#if TORRENT_USE_ASSERTS
+		TORRENT_ASSERT(!m_iterating_requests);
+		m_iterating_requests = true;
+		auto const iterating_guard = aux::scope_end([this] { m_iterating_requests = false; });
+#endif
 		// reject the requests we have in the queue
 		// except the allowed fast pieces
 		for (auto i = m_requests.begin(); i != m_requests.end();)
@@ -3847,7 +3920,7 @@ namespace libtorrent {
 		INVARIANT_CHECK;
 
 		if (!m_choked) return false;
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t->ready_for_connections()) return false;
 
 		if (m_settings.get_int(settings_pack::suggest_mode)
@@ -3868,7 +3941,7 @@ namespace libtorrent {
 		m_uploaded_at_last_unchoke = m_statistics.total_payload_upload();
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::outgoing_message, "UNCHOKE");
+		peer_log(peer_log_alert::outgoing_message, peer_log_alert::unchoke);
 #endif
 		return true;
 	}
@@ -3877,7 +3950,7 @@ namespace libtorrent {
 	{
 		TORRENT_ASSERT(is_single_thread());
 		if (m_interesting) return;
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t->ready_for_connections()) return;
 		if (!m_interesting)
 		{
@@ -3887,7 +3960,7 @@ namespace libtorrent {
 		write_interested();
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::outgoing_message, "INTERESTED");
+		peer_log(peer_log_alert::outgoing_message, peer_log_alert::interested);
 #endif
 	}
 
@@ -3904,7 +3977,7 @@ namespace libtorrent {
 			return;
 		}
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t->ready_for_connections()) return;
 		if (m_interesting)
 		{
@@ -3923,7 +3996,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::outgoing_message))
 		{
-			peer_log(peer_log_alert::outgoing_message, "NOT_INTERESTED");
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::not_interested);
 		}
 #endif
 	}
@@ -3936,7 +4009,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::outgoing_message))
 		{
-			peer_log(peer_log_alert::outgoing_message, "UPLOAD_ONLY", "%d"
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::upload_only, "%d"
 				, int(enabled));
 		}
 #endif
@@ -3946,7 +4019,7 @@ namespace libtorrent {
 
 	void peer_connection::send_piece_suggestions(int const num)
 	{
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 		int const new_suggestions = t->get_suggest_pieces(m_suggest_pieces
@@ -3980,7 +4053,7 @@ namespace libtorrent {
 		// we cannot suggest a piece we don't have!
 #if TORRENT_USE_ASSERTS
 		{
-			std::shared_ptr<torrent> t = m_torrent.lock();
+			auto t = m_torrent.lock();
 			TORRENT_ASSERT(t);
 			TORRENT_ASSERT(t->have_piece(piece));
 			TORRENT_ASSERT(piece < t->torrent_file().end_piece());
@@ -4014,7 +4087,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t) return;
 
 		if (m_disconnecting) return;
@@ -4056,24 +4129,15 @@ namespace libtorrent {
 				continue;
 			}
 
-			int block_offset = block.block.block_index * t->block_size();
-			int bs = std::min(t->torrent_file().piece_size(
-				block.block.piece_index) - block_offset, t->block_size());
-			TORRENT_ASSERT(bs > 0);
-			TORRENT_ASSERT(bs <= t->block_size());
-
-			peer_request r;
-			r.piece = block.block.piece_index;
-			r.start = block_offset;
-			r.length = bs;
-
+			int const piece_sz = t->piece_size_for_req(block.block.piece_index);
+			peer_request r = t->to_req(block.block, piece_sz);
 			if (m_download_queue.empty())
 				m_counters.inc_stats_counter(counters::num_peers_down_requests);
 
-			TORRENT_ASSERT(validate_piece_request(t->to_req(block.block)));
+			TORRENT_ASSERT(validate_piece_request(r));
 			block.send_buffer_offset = aux::numeric_cast<std::uint32_t>(m_send_buffer.size());
 			m_download_queue.push_back(block);
-			m_outstanding_bytes += bs;
+			m_outstanding_bytes += r.length;
 #if TORRENT_USE_INVARIANT_CHECKS
 			check_invariant();
 #endif
@@ -4082,32 +4146,34 @@ namespace libtorrent {
 			// blocks that are in the same piece into larger requests
 			if (m_request_large_blocks)
 			{
-				int const blocks_per_piece = t->torrent_file().blocks_per_piece();
+				aux::request_merger merger(
+					block.block, piece_sz, t->torrent_file().piece_length(), t->block_size());
 
 				while (!m_request_queue.empty())
 				{
-					// check to see if this block is connected to the previous one
-					// if it is, merge them, otherwise, break this merge loop
+					// cheap check first, so a block that wouldn't be merged
+					// anyway never triggers a piece_size_for_req() lookup below
 					pending_block const& front = m_request_queue.front();
-					if (static_cast<int>(front.block.piece_index) * blocks_per_piece + front.block.block_index
-						!= static_cast<int>(block.block.piece_index) * blocks_per_piece + block.block.block_index + 1)
+					if (!merger.continues(front.block))
 						break;
+
+					bool const new_piece = front.block.piece_index != block.block.piece_index;
+					// the merge loop can cross into a new piece when the previous
+					// piece had all blocks contiguous; only look up its size then
+					int const next_piece_sz = new_piece
+						? t->piece_size_for_req(front.block.piece_index)
+						: merger.piece_size();
+
+					int const bs = merger.merge(front.block, next_piece_sz);
+
 					block = m_request_queue.front();
 					m_request_queue.erase(m_request_queue.begin());
-					TORRENT_ASSERT(validate_piece_request(t->to_req(block.block)));
-
-					if (m_download_queue.empty())
-						m_counters.inc_stats_counter(counters::num_peers_down_requests);
+					TORRENT_ASSERT(
+						validate_piece_request(t->to_req(block.block, merger.piece_size())));
 
 					block.send_buffer_offset = aux::numeric_cast<std::uint32_t>(m_send_buffer.size());
 					m_download_queue.push_back(block);
 					if (m_queued_time_critical) --m_queued_time_critical;
-
-					block_offset = block.block.block_index * t->block_size();
-					bs = std::min(t->torrent_file().piece_size(
-						block.block.piece_index) - block_offset, t->block_size());
-					TORRENT_ASSERT(bs > 0);
-					TORRENT_ASSERT(bs <= t->block_size());
 
 					r.length += bs;
 					m_outstanding_bytes += bs;
@@ -4117,7 +4183,7 @@ namespace libtorrent {
 				}
 
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "MERGING_REQUESTS"
+				peer_log(peer_log_alert::info, peer_log_alert::merging_requests
 					, "piece: %d start: %d length: %d", static_cast<int>(r.piece)
 					, r.start, r.length);
 #endif
@@ -4145,9 +4211,9 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::outgoing_message))
 			{
-				peer_log(peer_log_alert::outgoing_message, "REQUEST"
+				peer_log(peer_log_alert::outgoing_message, peer_log_alert::request
 					, "piece: %d s: %x l: %x ds: %dB/s dqs: %d rqs: %d blk: %s"
-					, static_cast<int>(r.piece), r.start, r.length, statistics().download_rate()
+					, static_cast<int>(r.piece), std::uint32_t(r.start), std::uint32_t(r.length), statistics().download_rate()
 					, int(m_desired_queue_size), int(m_download_queue.size())
 					, m_request_large_blocks?"large":"single");
 			}
@@ -4173,7 +4239,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::info))
 		{
-			peer_log(peer_log_alert::info, "CONNECTION FAILED"
+			peer_log(peer_log_alert::info, peer_log_alert::connection_failed
 				, "%s %s", print_endpoint(m_remote).c_str(), print_error(e).c_str());
 		}
 #endif
@@ -4184,7 +4250,7 @@ namespace libtorrent {
 
 		m_counters.inc_stats_counter(counters::connect_timeouts);
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(!m_connecting || t);
 		if (m_connecting)
 		{
@@ -4207,7 +4273,7 @@ namespace libtorrent {
 			disconnect(e, operation_t::connect, normal);
 			if (t && m_peer_info)
 			{
-				std::weak_ptr<torrent> weak_t = t;
+				std::weak_ptr<aux::torrent> weak_t = t;
 				std::weak_ptr<peer_connection> weak_self = shared_from_this();
 
 				// we can't touch m_connections here, since we're likely looping
@@ -4215,11 +4281,11 @@ namespace libtorrent {
 				// the existing message queue
 				post(m_ios, [weak_t, weak_self]()
 				{
-					std::shared_ptr<torrent> tor = weak_t.lock();
+					auto tor = weak_t.lock();
 					std::shared_ptr<peer_connection> p = weak_self.lock();
 					if (tor && p)
 					{
-						torrent_peer* pi = p->peer_info_struct();
+						aux::torrent_peer* pi = p->peer_info_struct();
 						tor->connect_to_peer(pi, true);
 					}
 				});
@@ -4238,9 +4304,9 @@ namespace libtorrent {
 			&& !m_holepunch_mode)
 		{
 			// see if we can try a holepunch
-			bt_peer_connection* p = t->find_introducer(remote());
+			aux::bt_peer_connection* p = t->find_introducer(remote());
 			if (p)
-				p->write_holepunch_msg(bt_peer_connection::hp_message::rendezvous, remote());
+				p->write_holepunch_msg(aux::bt_peer_connection::hp_message::rendezvous, remote());
 		}
 #endif
 
@@ -4265,21 +4331,21 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (close_reason != close_reason_t::none)
 		{
-			peer_log(peer_log_alert::info, "CLOSE_REASON", "%d", int(close_reason));
+			peer_log(peer_log_alert::info, peer_log_alert::close_reason, "%d", int(close_reason));
 		}
 #endif
 
 		// while being disconnected, it's possible that our torrent_peer
 		// pointer gets cleared. Make sure we save it to be able to keep
 		// proper books in the piece_picker (when debugging is enabled)
-		torrent_peer* self_peer = peer_info_struct();
+		aux::torrent_peer* self_peer = peer_info_struct();
 
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::info)) try
 		{
-			static aux::array<char const*, 3, disconnect_severity_t> const str{{{
-				"CONNECTION_CLOSED", "CONNECTION_FAILED", "PEER_ERROR"}}};
-			peer_log(peer_log_alert::info, str[error], "op: %d %s"
+			static aux::array<peer_log_alert::event_t, 3, disconnect_severity_t> const event{{{
+				peer_log_alert::connection_closed, peer_log_alert::connection_failed, peer_log_alert::peer_error}}};
+			peer_log(peer_log_alert::info, event[error], "op: %d %s"
 				, static_cast<int>(op), print_error(ec).c_str());
 
 			if (ec == boost::asio::error::eof
@@ -4287,12 +4353,12 @@ namespace libtorrent {
 				&& !is_connecting()
 				&& aux::time_now() - connected_time() < seconds(15))
 			{
-				peer_log(peer_log_alert::info, "SHORT_LIVED_DISCONNECT", "");
+				peer_log(peer_log_alert::info, peer_log_alert::short_lived_disconnect);
 			}
 		}
 		catch (std::exception const& err)
 		{
-			peer_log(peer_log_alert::info, "PEER_ERROR" ,"op: %d ERROR: unknown error (failed with exception) %s"
+			peer_log(peer_log_alert::info, peer_log_alert::peer_error ,"op: %d ERROR: unknown error (failed with exception) %s"
 				, static_cast<int>(op), err.what());
 		}
 #endif
@@ -4387,7 +4453,7 @@ namespace libtorrent {
 #if !defined TORRENT_DISABLE_ENCRYPTION
 			if (type() == connection_type::bittorrent && op != operation_t::connect)
 			{
-				auto* bt = static_cast<bt_peer_connection*>(this);
+				auto* bt = static_cast<aux::bt_peer_connection*>(this);
 				if (bt->supports_encryption()) m_counters.inc_stats_counter(
 					counters::error_encrypted_peers);
 				if (bt->rc4_encrypted() && bt->supports_encryption())
@@ -4411,7 +4477,7 @@ namespace libtorrent {
 			m_channel_state[download_channel] &= ~peer_info::bw_disk;
 		}
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 
 		// don't try to connect to ourself again
 		if (ec == errors::self_connection && m_peer_info && t)
@@ -4445,24 +4511,30 @@ namespace libtorrent {
 
 		m_disconnecting = true;
 
-		if (t)
-		{
-			if (ec)
-			{
-				if ((error > failure || ec.category() == socks_category())
-					&& t->alerts().should_post<peer_error_alert>())
-				{
-					t->alerts().emplace_alert<peer_error_alert>(handle, remote()
-						, pid(), op, ec);
-				}
+		aux::alert_manager& alerts = m_ses.alerts();
 
-				if (error <= failure && t->alerts().should_post<peer_disconnected_alert>())
-				{
-					t->alerts().emplace_alert<peer_disconnected_alert>(handle
-						, remote(), pid(), op, socket_type_idx(m_socket), ec, close_reason);
-				}
+		if (ec)
+		{
+			if ((error > failure || ec.category() == socks_category())
+				&& alerts.should_post<peer_error_alert>())
+			{
+				alerts.emplace_alert<peer_error_alert>(handle, remote_endpoint(), pid(), op, ec);
 			}
 
+			if (error <= failure && alerts.should_post<peer_disconnected_alert>())
+			{
+				alerts.emplace_alert<peer_disconnected_alert>(handle,
+					remote_endpoint(),
+					pid(),
+					op,
+					socket_type_idx(m_socket),
+					ec,
+					close_reason);
+			}
+		}
+
+		if (t)
+		{
 			// make sure we keep all the stats!
 			if (!m_ignore_stats)
 			{
@@ -4472,8 +4544,14 @@ namespace libtorrent {
 					&& pbp.bytes_downloaded > 0
 					&& pbp.bytes_downloaded < pbp.full_block_bytes)
 				{
-					t->add_redundant_bytes(pbp.bytes_downloaded, waste_reason::piece_closing);
+					t->add_redundant_bytes(pbp.bytes_downloaded, aux::waste_reason::piece_closing);
 				}
+			}
+
+			if (!m_requests.empty())
+			{
+				m_counters.inc_stats_counter(counters::num_peers_up_requests, -1);
+				m_requests.clear();
 			}
 
 			if (t->has_picker())
@@ -4490,7 +4568,11 @@ namespace libtorrent {
 			}
 			else
 			{
-				m_download_queue.clear();
+				if (!m_download_queue.empty())
+				{
+					m_counters.inc_stats_counter(counters::num_peers_down_requests, -1);
+					m_download_queue.clear();
+				}
 				m_request_queue.clear();
 				m_outstanding_bytes = 0;
 			}
@@ -4516,6 +4598,7 @@ namespace libtorrent {
 		{
 			TORRENT_ASSERT(m_download_queue.empty());
 			TORRENT_ASSERT(m_request_queue.empty());
+			TORRENT_ASSERT(m_requests.empty());
 			m_ses.close_connection(this);
 		}
 
@@ -4528,7 +4611,7 @@ namespace libtorrent {
 		if (num_classes() == 0) return true;
 
 		if (m_ses.ignore_unchoke_slots_set(*this)) return true;
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (t && m_ses.ignore_unchoke_slots_set(*t)) return true;
 		return false;
 	}
@@ -4647,9 +4730,8 @@ namespace libtorrent {
 		if (!(p.flags & peer_info::i2p_socket))
 #endif
 		{
-			p.ip = remote();
 			error_code ec;
-			p.local_endpoint = get_socket().local_endpoint(ec);
+			p.set_endpoints(get_socket().local_endpoint(ec), remote());
 		}
 
 		if (m_snubbed) p.flags |= peer_info::snubbed;
@@ -4658,7 +4740,7 @@ namespace libtorrent {
 		if (m_holepunch_mode) p.flags |= peer_info::holepunched;
 		if (peer_info_struct())
 		{
-			torrent_peer* pi = peer_info_struct();
+			aux::torrent_peer* pi = peer_info_struct();
 			TORRENT_ASSERT(pi->in_use);
 			p.source = peer_source_flags_t(pi->source);
 			p.failcount = pi->failcount;
@@ -4722,9 +4804,9 @@ namespace libtorrent {
 			m_superseed_piece[1] = piece_index_t(-1);
 
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "SUPER_SEEDING", "ending");
+			peer_log(peer_log_alert::info, peer_log_alert::super_seeding, "ending");
 #endif
-			std::shared_ptr<torrent> t = m_torrent.lock();
+			auto t = m_torrent.lock();
 			TORRENT_ASSERT(t);
 
 			// this will either send a full bitfield or
@@ -4738,7 +4820,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(!has_piece(new_piece));
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::outgoing_message, "HAVE", "piece: %d (super seed)"
+		peer_log(peer_log_alert::outgoing_message, peer_log_alert::have, "piece: %d (super seed)"
 			, static_cast<int>(new_piece));
 #endif
 		write_have(new_piece);
@@ -4758,7 +4840,7 @@ namespace libtorrent {
 	void peer_connection::max_out_request_queue(int s)
 	{
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "MAX_OUT_QUEUE_SIZE", "%d -> %d"
+		peer_log(peer_log_alert::info, peer_log_alert::max_out_queue_size, "%d -> %d"
 			, m_max_out_request_queue, s);
 #endif
 		m_max_out_request_queue = aux::clamp_assign<std::uint16_t>(s);
@@ -4798,12 +4880,13 @@ namespace libtorrent {
 			// the minimum number of requests is 2 and the maximum is 48
 			// the block size doesn't have to be 16. So we first query the
 			// torrent for it
-			std::shared_ptr<torrent> t = m_torrent.lock();
+			auto t = m_torrent.lock();
 			int const bs = t->block_size();
 
 			TORRENT_ASSERT(bs > 0);
 
-			m_desired_queue_size = std::uint16_t(queue_time * download_rate / bs);
+			std::int64_t const desired_queue_size = std::int64_t(queue_time) * download_rate / bs;
+			m_desired_queue_size = aux::clamp_assign<std::uint16_t>(desired_queue_size);
 		}
 
 		if (m_desired_queue_size > m_max_out_request_queue)
@@ -4814,7 +4897,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (previous_queue_size != m_desired_queue_size)
 		{
-			peer_log(peer_log_alert::info, "UPDATE_QUEUE_SIZE"
+			peer_log(peer_log_alert::info, peer_log_alert::update_queue_size
 				, "dqs: %d max: %d dl: %d qt: %d snubbed: %d slow-start: %d"
 				, int(m_desired_queue_size), int(m_max_out_request_queue)
 				, download_rate, queue_time, int(m_snubbed), int(m_slow_start));
@@ -4832,15 +4915,17 @@ namespace libtorrent {
 		// in case the peer got disconnected
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 
-		int warning = 0;
+		std::uint8_t warning = 0;
 		// drain the IP overhead from the bandwidth limiters
 		if (m_settings.get_bool(settings_pack::rate_limit_ip_overhead) && t)
 		{
-			warning |= m_ses.use_quota_overhead(*this, m_statistics.download_ip_overhead()
+			warning |= m_ses.use_quota_overhead(*this
+				, m_statistics.download_ip_overhead()
 				, m_statistics.upload_ip_overhead());
-			warning |= m_ses.use_quota_overhead(*t, m_statistics.download_ip_overhead()
+			warning |= m_ses.use_quota_overhead(*t
+				, m_statistics.download_ip_overhead()
 				, m_statistics.upload_ip_overhead());
 		}
 
@@ -4848,7 +4933,7 @@ namespace libtorrent {
 		{
 			for (int channel = 0; channel < 2; ++channel)
 			{
-				if ((warning & (1 << channel)) == 0) continue;
+				if (((warning >> channel) & 1u) == 0) continue;
 				t->alerts().emplace_alert<performance_alert>(t->get_handle()
 					, channel == peer_connection::download_channel
 					? performance_alert::download_limit_too_low
@@ -4934,7 +5019,7 @@ namespace libtorrent {
 				&& can_disconnect(errors::timed_out))
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "CONNECT_FAILED", "waited %d seconds"
+				peer_log(peer_log_alert::info, peer_log_alert::connect_failed, "waited %d seconds"
 					, int(total_seconds(d)));
 #endif
 				connect_failed(errors::timed_out);
@@ -4958,7 +5043,7 @@ namespace libtorrent {
 			&& can_disconnect(errors::timed_out_inactivity))
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "LAST_ACTIVITY", "%d seconds ago"
+			peer_log(peer_log_alert::info, peer_log_alert::last_activity, "%d seconds ago"
 				, int(total_seconds(d)));
 #endif
 			disconnect(errors::timed_out_inactivity, operation_t::bittorrent);
@@ -4976,7 +5061,7 @@ namespace libtorrent {
 			&& d > seconds(timeout))
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "NO_HANDSHAKE", "waited %d seconds"
+			peer_log(peer_log_alert::info, peer_log_alert::no_handshake, "waited %d seconds"
 				, int(total_seconds(d)));
 #endif
 			disconnect(errors::timed_out_no_handshake, operation_t::bittorrent);
@@ -5002,7 +5087,7 @@ namespace libtorrent {
 			&& can_disconnect(errors::timed_out_no_request))
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "NO_REQUEST", "waited %d seconds"
+			peer_log(peer_log_alert::info, peer_log_alert::no_request, "waited %d seconds"
 				, int(total_seconds(d)));
 #endif
 			disconnect(errors::timed_out_no_request, operation_t::bittorrent);
@@ -5038,7 +5123,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::info))
 			{
-				peer_log(peer_log_alert::info, "MUTUAL_NO_INTEREST", "t1: %d t2: %d"
+				peer_log(peer_log_alert::info, peer_log_alert::mutual_no_interest, "t1: %d t2: %d"
 					, int(total_seconds(d1)), int(total_seconds(d2)));
 			}
 #endif
@@ -5072,7 +5157,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::info))
 			{
-				peer_log(peer_log_alert::info, "SLOW_START", "exit slow start: "
+				peer_log(peer_log_alert::info, peer_log_alert::slow_start, "exit slow start: "
 					"prev-dl: %d dl: %d"
 					, int(m_downloaded_last_second)
 					, m_statistics.last_payload_downloaded());
@@ -5118,7 +5203,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::info))
 			{
-				peer_log(peer_log_alert::info, "PIECE_REQUEST_TIMED_OUT"
+				peer_log(peer_log_alert::info, peer_log_alert::piece_request_timed_out
 					, "%d time: %d to: %d"
 					, int(m_download_queue.size()), int(total_seconds(now - m_last_piece.get(m_connect)))
 					, piece_timeout);
@@ -5136,7 +5221,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t);
 
 		if (!m_snubbed)
@@ -5145,8 +5230,8 @@ namespace libtorrent {
 			m_slow_start = false;
 			if (t->alerts().should_post<peer_snubbed_alert>())
 			{
-				t->alerts().emplace_alert<peer_snubbed_alert>(t->get_handle()
-					, m_remote, m_peer_id);
+				t->alerts().emplace_alert<peer_snubbed_alert>(
+					t->get_handle(), remote_endpoint(), m_peer_id);
 			}
 		}
 		m_desired_queue_size = 1;
@@ -5201,9 +5286,11 @@ namespace libtorrent {
 
 			if (t->alerts().should_post<block_timeout_alert>())
 			{
-				t->alerts().emplace_alert<block_timeout_alert>(t->get_handle()
-					, remote(), pid(), qe.block.block_index
-					, qe.block.piece_index);
+				t->alerts().emplace_alert<block_timeout_alert>(t->get_handle(),
+					remote_endpoint(),
+					pid(),
+					qe.block.block_index,
+					qe.block.piece_index);
 			}
 
 			// request a new block before removing the previous
@@ -5231,6 +5318,11 @@ namespace libtorrent {
 	void peer_connection::fill_send_buffer()
 	{
 		TORRENT_ASSERT(is_single_thread());
+#if TORRENT_USE_ASSERTS
+		TORRENT_ASSERT(!m_iterating_requests);
+		m_iterating_requests = true;
+		auto const iterating_guard = aux::scope_end([this] { m_iterating_requests = false; });
+#endif
 #ifdef TORRENT_EXPENSIVE_INVARIANT_CHECKS
 		INVARIANT_CHECK;
 #endif
@@ -5238,7 +5330,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_SHARE_MODE
 		bool sent_a_piece = false;
 #endif
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (!t || t->is_aborted() || m_requests.empty()) return;
 
 		// only add new piece-chunks if the send buffer is small enough
@@ -5259,7 +5351,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::outgoing))
 		{
-			peer_log(peer_log_alert::outgoing, "SEND_BUFFER_WATERMARK"
+			peer_log(peer_log_alert::outgoing, peer_log_alert::send_buffer_watermark
 				, "current watermark: %d max: %d min: %d factor: %d uploaded: %d B/s"
 				, buffer_size_watermark
 				, m_ses.settings().get_int(settings_pack::send_buffer_watermark)
@@ -5273,10 +5365,12 @@ namespace libtorrent {
 		{
 			// can this happen here?
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "TORRENT_ABORTED", "");
+			peer_log(peer_log_alert::info, peer_log_alert::torrent_aborted);
 #endif
+			TORRENT_ASSERT(!m_requests.empty());
 			for (peer_request const& r : m_requests)
 				write_reject_request(r);
+			m_counters.inc_stats_counter(counters::num_peers_up_requests, -1);
 			m_requests.clear();
 			return;
 		}
@@ -5284,9 +5378,16 @@ namespace libtorrent {
 		// don't just pop the front element here, since in seed mode one request may
 		// be blocked because we have to verify the hash first, so keep going with the
 		// next request. However, only let each peer have one hash verification outstanding
-		// at any given time
-		for (int i = 0; i < int(m_requests.size())
-			&& (send_buffer_size() + m_reading_bytes < buffer_size_watermark); ++i)
+		// at any given time.
+		// The requests this loop reads or rejects leave m_requests in one erase
+		// after it: erasing each one would move all the requests queued behind it
+		// (up to max_allowed_in_request_queue) once per block sent. The ones it
+		// skips are moved down to m_requests[0, keep).
+		int keep = 0;
+		int i = 0;
+		for (; i < int(m_requests.size())
+			 && (send_buffer_size() + m_reading_bytes < buffer_size_watermark);
+			 ++i)
 		{
 			TORRENT_ASSERT(t->ready_for_connections());
 			peer_request const& r = m_requests[i];
@@ -5299,31 +5400,37 @@ namespace libtorrent {
 
 			bool const seed_mode = t->seed_mode();
 
-			if (seed_mode
-				&& !t->verified_piece(r.piece)
-				&& !m_settings.get_bool(settings_pack::disable_hash_checks))
+			if (seed_mode && !t->verified_piece(r.piece) && !t->disable_hash_checks())
 			{
 				// we're still verifying the hash of this piece
 				// so we can't return it yet.
-				if (t->verifying_piece(r.piece)) continue;
+				if (t->verifying_piece(r.piece))
+				{
+					m_requests[keep++] = r;
+					continue;
+				}
 
 				// only have three outstanding hash check per peer
-				if (m_outstanding_piece_verification >= 3) continue;
+				if (m_outstanding_piece_verification >= 3)
+				{
+					m_requests[keep++] = r;
+					continue;
+				}
 
 				++m_outstanding_piece_verification;
 
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "SEED_MODE_FILE_ASYNC_HASH"
+				peer_log(peer_log_alert::info, peer_log_alert::seed_mode_file_async_hash
 					, "piece: %d", static_cast<int>(r.piece));
 #endif
 				// this means we're in seed mode and we haven't yet
 				// verified this piece (r.piece)
 				disk_job_flags_t flags;
-				if (t->info_hash().has_v1())
+				if (t->info_hash().has_v1() && !t->disable_v1_hashes())
 					flags |= disk_interface::v1_hash;
 				aux::vector<sha256_hash> hashes;
 				if (t->info_hash().has_v2())
-					hashes.resize(t->torrent_file().orig_files().blocks_in_piece2(r.piece));
+					hashes.resize(t->torrent_file().layout().blocks_in_piece2(r.piece));
 
 				span<sha256_hash> v2_hashes(hashes);
 				m_disk_thread.async_hash(t->storage(), r.piece, v2_hashes, flags
@@ -5332,6 +5439,7 @@ namespace libtorrent {
 				{ conn->wrap(&peer_connection::on_seed_mode_hashed, p, ph, h2, e); });
 
 				t->verifying(r.piece);
+				m_requests[keep++] = r;
 				continue;
 			}
 
@@ -5342,20 +5450,24 @@ namespace libtorrent {
 				// it very soon, so we have told our peers we have it.
 				// hold off on sending it. If the piece fails later
 				// we will reject this request
-				if (t->is_predictive_piece(r.piece)) continue;
+				if (t->is_predictive_piece(r.piece))
+				{
+					m_requests[keep++] = r;
+					continue;
+				}
 #endif
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "PIECE_FAILED"
+				peer_log(peer_log_alert::info, peer_log_alert::piece_failed
 					, "piece: %d s: %x l: %x piece failed hash check"
-					, static_cast<int>(r.piece), r.start , r.length);
+					, static_cast<int>(r.piece), std::uint32_t(r.start), std::uint32_t(r.length));
 #endif
 				write_reject_request(r);
 			}
 			else
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "FILE_ASYNC_READ"
-					, "piece: %d s: %x l: %x", static_cast<int>(r.piece), r.start, r.length);
+				peer_log(peer_log_alert::info, peer_log_alert::file_async_read
+					, "piece: %d s: %x l: %x", static_cast<int>(r.piece), std::uint32_t(r.start), std::uint32_t(r.length));
 #endif
 				m_reading_bytes += r.length;
 #ifndef TORRENT_DISABLE_SHARE_MODE
@@ -5373,18 +5485,26 @@ namespace libtorrent {
 				if (read_mode == settings_pack::disable_os_cache)
 					flags |= disk_interface::volatile_read;
 
+				// the block is encrypted in place on its way out, so we cannot
+				// send a buffer the disk subsystem may still hand to someone else
+				if (mutates_send_buffer())
+					flags |= disk_interface::force_copy;
+
+				auto const issue_time = clock_type::now();
 				m_disk_thread.async_read(t->storage(), r
-					, [conn = self(), r](disk_buffer_holder buf, storage_error const& ec)
-					{ conn->wrap(&peer_connection::on_disk_read_complete, std::move(buf), ec, r, clock_type::now()); }
+					, [conn = self(), r, issue_time](disk_buffer_holder buf, storage_error const& ec)
+					{ conn->wrap(&peer_connection::on_disk_read_complete, std::move(buf), ec, r, issue_time); }
 					, flags);
 			}
 			m_last_sent_payload.set(m_connect, clock_type::now());
-			m_requests.erase(m_requests.begin() + i);
+		}
+
+		if (keep < i)
+		{
+			m_requests.erase(m_requests.begin() + keep, m_requests.begin() + i);
 
 			if (m_requests.empty())
 				m_counters.inc_stats_counter(counters::num_peers_up_requests, -1);
-
-			--i;
 		}
 		m_ses.deferred_submit_jobs();
 
@@ -5403,7 +5523,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 
 		TORRENT_ASSERT(m_outstanding_piece_verification > 0);
 		--m_outstanding_piece_verification;
@@ -5413,7 +5533,7 @@ namespace libtorrent {
 		if (error)
 		{
 			t->handle_disk_error("hash", error, this);
-			t->leave_seed_mode(torrent::seed_mode_t::check_files);
+			t->leave_seed_mode(aux::torrent::seed_mode_t::check_files);
 			return;
 		}
 
@@ -5428,29 +5548,27 @@ namespace libtorrent {
 #endif
 
 		// we're using the piece hashes here, we need the torrent to be loaded
-		if (!m_settings.get_bool(settings_pack::disable_hash_checks)
-			&& t->info_hash().has_v1())
+		if (!t->disable_hash_checks() && t->info_hash().has_v1() && !t->disable_v1_hashes())
 		{
 			hash_failed[protocol_version::V1] = piece_hash != t->torrent_file().hash_for_piece(piece);
 		}
 
-		if (!m_settings.get_bool(settings_pack::disable_hash_checks)
-			&& t->info_hash().has_v2())
+		if (!t->disable_hash_checks() && t->info_hash().has_v2())
 		{
 			hash_failed[protocol_version::V2] = false;
 
-			int const blocks_in_piece = t->torrent_file().files().blocks_in_piece2(piece);
+			int const blocks_in_piece = t->torrent_file().layout().blocks_in_piece2(piece);
 
 			TORRENT_ASSERT(blocks_in_piece == int(block_hashes.size()));
 
 			t->need_hash_picker();
 			auto picker = t->get_hash_picker();
-			set_block_hash_result result = set_block_hash_result::unknown();
+			aux::set_block_hash_result result = aux::set_block_hash_result::unknown();
 			for (int i = 0; i < blocks_in_piece; ++i)
 			{
 				result = picker.set_block_hash(piece, i * default_block_size, block_hashes[i]);
-				if (result.status == set_block_hash_result::result::block_hash_failed
-					|| result.status == set_block_hash_result::result::piece_hash_failed)
+				if (result.status == aux::set_block_hash_result::result::block_hash_failed
+					|| result.status == aux::set_block_hash_result::result::piece_hash_failed)
 				{
 					hash_failed[protocol_version::V2] = true;
 				}
@@ -5459,7 +5577,7 @@ namespace libtorrent {
 			// if the last block still couldn't be verified
 			// it means we don't know the piece's root hash
 			// we must leave seed mode
-			if (result.status == set_block_hash_result::result::unknown)
+			if (result.status == aux::set_block_hash_result::result::unknown)
 				hash_failed[protocol_version::V1] = hash_failed[protocol_version::V2] = true;
 		}
 
@@ -5474,11 +5592,13 @@ namespace libtorrent {
 		if (hash_failed[protocol_version::V1] || hash_failed[protocol_version::V2])
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "SEED_MODE_FILE_HASH"
+			peer_log(peer_log_alert::info, peer_log_alert::seed_mode_file_hash
 				, "piece: %d failed", static_cast<int>(piece));
 #endif
+			if (m_ses.alerts().should_post<hash_failed_alert>())
+				m_ses.alerts().emplace_alert<hash_failed_alert>(t->get_handle(), piece);
 
-			t->leave_seed_mode(torrent::seed_mode_t::check_files);
+			t->leave_seed_mode(aux::torrent::seed_mode_t::check_files);
 		}
 		else
 		{
@@ -5489,11 +5609,11 @@ namespace libtorrent {
 			}
 
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "SEED_MODE_FILE_HASH"
+			peer_log(peer_log_alert::info, peer_log_alert::seed_mode_file_hash
 				, "piece: %d passed", static_cast<int>(piece));
 #endif
 			if (t->seed_mode() && t->all_verified())
-				t->leave_seed_mode(torrent::seed_mode_t::skip_checking);
+				t->leave_seed_mode(aux::torrent::seed_mode_t::skip_checking);
 		}
 
 		// try to service the requests again, now that the piece
@@ -5528,9 +5648,10 @@ namespace libtorrent {
 		case set_block_hash_result::success:
 		{
 			t->need_picker();
-			int const blocks_per_piece = t->torrent_file().files().blocks_per_piece();
+			TORRENT_ASSERT(result.num_verified >= 0);
+			int const blocks_per_piece = t->torrent_file().layout().blocks_per_piece();
 			for (piece_index_t verified_piece = int(r.piece) + result.first_verified_block / blocks_per_piece
-				, end = int(verified_piece) + (result.num_verified + blocks_per_piece - 1) / blocks_per_piece
+				, end = int(verified_piece) + aux::ceil_div(result.num_verified, blocks_per_piece)
 				; verified_piece < end; ++verified_piece)
 			{
 				if (!t->picker().is_piece_finished(verified_piece)
@@ -5565,9 +5686,9 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::info))
 		{
-			peer_log(peer_log_alert::info, "FILE_ASYNC_READ_COMPLETE"
+			peer_log(peer_log_alert::info, peer_log_alert::file_async_read_complete
 				, "piece: %d s: %x l: %x b: %p e: %s rtt: %d us"
-				, static_cast<int>(r.piece), r.start, r.length
+				, static_cast<int>(r.piece), std::uint32_t(r.start), std::uint32_t(r.length)
 				, static_cast<void*>(buffer.data())
 				, error.ec.message().c_str(), disk_rtt);
 		}
@@ -5575,7 +5696,7 @@ namespace libtorrent {
 
 		m_reading_bytes -= r.length;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		if (error)
 		{
 			if (!t)
@@ -5620,8 +5741,8 @@ namespace libtorrent {
 
 #ifndef TORRENT_DISABLE_LOGGING
 		peer_log(peer_log_alert::outgoing_message
-			, "PIECE", "piece: %d s: %x l: %x"
-			, static_cast<int>(r.piece), r.start, r.length);
+			, peer_log_alert::piece, "piece: %d s: %x l: %x"
+			, static_cast<int>(r.piece), std::uint32_t(r.start), std::uint32_t(r.length));
 #endif
 
 		m_counters.blend_stats_counter(counters::request_latency, disk_rtt, 5);
@@ -5642,7 +5763,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		peer_log(channel == upload_channel
 			? peer_log_alert::outgoing : peer_log_alert::incoming
-			, "ASSIGN_BANDWIDTH", "bytes: %d", amount);
+			, peer_log_alert::assign_bandwidth, "bytes: %d", amount);
 #endif
 
 		TORRENT_ASSERT(amount > 0 || is_disconnecting());
@@ -5698,7 +5819,7 @@ namespace libtorrent {
 		// we can only have one outstanding bandwidth request at a time
 		if (m_channel_state[channel] & peer_info::bw_limit) return 0;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 
 		bytes = std::max(wanted_transfer(channel), bytes);
 
@@ -5710,7 +5831,11 @@ namespace libtorrent {
 
 		int const priority = get_priority(channel);
 
-		int const max_channels = num_classes() + (t ? t->num_classes() : 0) + 2;
+		// Reserve for the peer classes, torrent classes and existing slack,
+		// capped to the number of channels bw_request can store.
+		int const max_supported_channels = aux::bw_request::max_bandwidth_channels;
+		int const max_channels =
+			std::min(max_supported_channels, num_classes() + (t ? t->num_classes() : 0) + 2);
 		TORRENT_ALLOCA(channels, aux::bandwidth_channel*, max_channels);
 
 		// collect the pointers to all bandwidth channels
@@ -5728,10 +5853,10 @@ namespace libtorrent {
 #if TORRENT_USE_ASSERTS
 		// make sure we don't have duplicates
 		std::set<aux::bandwidth_channel*> unique_classes;
-		for (int i = 0; i < c; ++i)
+		for (auto chan : channels.first(c))
 		{
-			TORRENT_ASSERT(unique_classes.count(channels[i]) == 0);
-			unique_classes.insert(channels[i]);
+			TORRENT_ASSERT(unique_classes.count(chan) == 0);
+			unique_classes.insert(chan);
 		}
 #endif
 
@@ -5740,7 +5865,7 @@ namespace libtorrent {
 		aux::bandwidth_manager* manager = m_ses.get_bandwidth_manager(channel);
 
 		int const ret = manager->request_bandwidth(self()
-			, bytes, priority, channels.data(), c);
+			, bytes, priority, channels.first(c));
 
 		if (ret == 0)
 		{
@@ -5750,7 +5875,7 @@ namespace libtorrent {
 			if (should_log(dir))
 			{
 				peer_log(dir,
-					"REQUEST_BANDWIDTH", "bytes: %d quota: %d wanted_transfer: %d "
+					peer_log_alert::request_bandwidth, "bytes: %d quota: %d wanted_transfer: %d "
 					"prio: %d num_channels: %d", bytes, m_quota[channel]
 					, wanted_transfer(channel), priority, c);
 			}
@@ -5779,7 +5904,7 @@ namespace libtorrent {
 		if (m_channel_state[upload_channel] & peer_info::bw_network)
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::outgoing, "CORKED_WRITE", "bytes: %d"
+			peer_log(peer_log_alert::outgoing, peer_log_alert::corked_write, "bytes: %d"
 				, m_send_buffer.size());
 #endif
 			return;
@@ -5791,9 +5916,7 @@ namespace libtorrent {
 			// limit outgoing crypto messages to 1MB
 			int const send_bytes = std::min(m_send_buffer.size(), 1024 * 1024);
 			m_send_buffer.build_mutable_iovec(send_bytes, vec);
-			int next_barrier;
-			span<span<char const>> inject_vec;
-			std::tie(next_barrier, inject_vec) = hit_send_barrier(vec);
+			auto const [next_barrier, inject_vec] = hit_send_barrier(vec);
 			for (auto i = inject_vec.rbegin(); i != inject_vec.rend(); ++i)
 			{
 				// this const_cast is a here because chained_buffer need to be
@@ -5821,7 +5944,7 @@ namespace libtorrent {
 				m_counters.inc_stats_counter(counters::num_peers_up_disk);
 			m_channel_state[upload_channel] |= peer_info::bw_disk;
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::outgoing, "WAITING_FOR_DISK", "outstanding: %d"
+			peer_log(peer_log_alert::outgoing, peer_log_alert::waiting_for_disk, "outstanding: %d"
 				, m_reading_bytes);
 #endif
 
@@ -5829,7 +5952,7 @@ namespace libtorrent {
 				&& !m_requests.empty()
 				&& m_reading_bytes > m_settings.get_int(settings_pack::send_buffer_watermark) - 0x4000)
 			{
-				std::shared_ptr<torrent> t = m_torrent.lock();
+				auto t = m_torrent.lock();
 
 				// we're stalled on the disk. We want to write and we can write
 				// but our send buffer is empty, waiting to be refilled from the disk
@@ -5862,7 +5985,7 @@ namespace libtorrent {
 			{
 				if (m_send_buffer.empty())
 				{
-					peer_log(peer_log_alert::outgoing, "SEND_BUFFER_DEPLETED"
+					peer_log(peer_log_alert::outgoing, peer_log_alert::send_buffer_depleted
 						, "quota: %d buf: %d connecting: %s disconnecting: %s "
 						"pending_disk: %d piece-requests: %d"
 						, m_quota[upload_channel]
@@ -5872,7 +5995,7 @@ namespace libtorrent {
 				}
 				else
 				{
-					peer_log(peer_log_alert::outgoing, "CANNOT_WRITE"
+					peer_log(peer_log_alert::outgoing, peer_log_alert::cannot_write
 						, "quota: %d buf: %d connecting: %s disconnecting: %s "
 						"pending_disk: %d"
 						, m_quota[upload_channel]
@@ -5893,7 +6016,7 @@ namespace libtorrent {
 
 		TORRENT_ASSERT(!(m_channel_state[upload_channel] & peer_info::bw_network));
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::outgoing, "ASYNC_WRITE", "bytes: %d", amount_to_send);
+		peer_log(peer_log_alert::outgoing, peer_log_alert::async_write, "bytes: %d", amount_to_send);
 #endif
 		auto const vec = m_send_buffer.build_iovec(amount_to_send);
 		ADD_OUTSTANDING_ASYNC("peer_connection::on_send_data");
@@ -5905,11 +6028,9 @@ namespace libtorrent {
 
 		using write_handler_type = aux::handler<
 			peer_connection
-			, decltype(&peer_connection::on_send_data)
 			, &peer_connection::on_send_data
 			, &peer_connection::on_error
 			, &peer_connection::on_exception
-			, decltype(m_write_handler_storage)
 			, &peer_connection::m_write_handler_storage
 			>;
 		static_assert(sizeof(write_handler_type) == sizeof(std::shared_ptr<peer_connection>)
@@ -5927,7 +6048,7 @@ namespace libtorrent {
 		std::shared_ptr<peer_connection> me(self());
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "DISK", "dropped below disk buffer watermark");
+		peer_log(peer_log_alert::info, peer_log_alert::disk_buffer, "dropped below disk buffer watermark");
 #endif
 		m_counters.inc_stats_counter(counters::num_peers_down_disk, -1);
 		m_channel_state[download_channel] &= ~peer_info::bw_disk;
@@ -5964,7 +6085,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::incoming))
 			{
-				peer_log(peer_log_alert::incoming, "CANNOT_READ", "quota: %d  "
+				peer_log(peer_log_alert::incoming, peer_log_alert::cannot_read, "quota: %d  "
 					"can-write-to-disk: %s queue-limit: %d disconnecting: %s "
 					" connecting: %s"
 					, m_quota[download_channel]
@@ -5985,13 +6106,14 @@ namespace libtorrent {
 		int const quota_left = m_quota[download_channel];
 		int const max_receive = std::min(buffer_size, quota_left);
 
-		if (max_receive == 0) return;
+		if (max_receive <= 0)
+			return;
 
 		span<char> const vec = m_recv_buffer.reserve(max_receive);
 		TORRENT_ASSERT(!(m_channel_state[download_channel] & peer_info::bw_network));
 		m_channel_state[download_channel] |= peer_info::bw_network;
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming, "ASYNC_READ"
+		peer_log(peer_log_alert::incoming, peer_log_alert::async_read
 			, "max: %d bytes", max_receive);
 #endif
 
@@ -5999,11 +6121,9 @@ namespace libtorrent {
 
 		using read_handler_type = aux::handler<
 			peer_connection
-			, decltype(&peer_connection::on_receive_data)
 			, &peer_connection::on_receive_data
 			, &peer_connection::on_error
 			, &peer_connection::on_exception
-			, decltype(m_read_handler_storage)
 			, &peer_connection::m_read_handler_storage
 			>;
 		static_assert(sizeof(read_handler_type) == sizeof(std::shared_ptr<peer_connection>)
@@ -6014,7 +6134,7 @@ namespace libtorrent {
 	piece_block_progress peer_connection::downloading_piece_progress() const
 	{
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "ERROR"
+		peer_log(peer_log_alert::info, peer_log_alert::peer_error
 			, "downloading_piece_progress() dispatched to the base class!");
 #endif
 		return {};
@@ -6023,6 +6143,15 @@ namespace libtorrent {
 	void peer_connection::send_buffer(span<char const> buf)
 	{
 		TORRENT_ASSERT(is_single_thread());
+
+		// the send buffer tracks sizes as int. This buffer, the current
+		// capacity and the minimum 128 byte allocation below must all fit
+		if (std::int64_t(buf.size()) + m_send_buffer.capacity() + 128
+			> std::numeric_limits<int>::max())
+		{
+			disconnect(errors::packet_too_large, operation_t::alloc_sndbuf, failure);
+			return;
+		}
 
 		int const free_space = std::min(
 			m_send_buffer.space_in_last_buffer(), int(buf.size()));
@@ -6066,7 +6195,7 @@ namespace libtorrent {
 		trancieve_ip_packet(bytes_transferred, aux::is_v6(m_remote));
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::incoming, "READ"
+		peer_log(peer_log_alert::incoming, peer_log_alert::read
 			, "%d bytes", bytes_transferred);
 #endif
 	}
@@ -6080,7 +6209,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::incoming))
 		{
-			peer_log(peer_log_alert::incoming, "ON_RECEIVE_DATA"
+			peer_log(peer_log_alert::incoming, peer_log_alert::on_receive_data
 				, "bytes: %d %s"
 				, int(bytes_transferred), print_error(error).c_str());
 		}
@@ -6102,7 +6231,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::info))
 			{
-				peer_log(peer_log_alert::info, "ERROR"
+				peer_log(peer_log_alert::info, peer_log_alert::peer_error
 					, "in peer_connection::on_receive_data_impl %s"
 					, print_error(error).c_str());
 			}
@@ -6154,9 +6283,14 @@ namespace libtorrent {
 			}
 
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::incoming, "AVAILABLE"
+			peer_log(peer_log_alert::incoming, peer_log_alert::available
 				, "%d bytes", buffer_size);
 #endif
+
+			// the buffer is full, so reserve() grows it by buffer_size
+			buffer_size = std::min(buffer_size,
+				m_settings.get_int(settings_pack::max_peer_recv_buffer_size)
+					- m_recv_buffer.capacity());
 
 			request_bandwidth(download_channel, buffer_size);
 
@@ -6174,7 +6308,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 				if (should_log(peer_log_alert::incoming))
 				{
-					peer_log(peer_log_alert::incoming, "SYNC_READ", "max: %d ret: %d e: %s"
+					peer_log(peer_log_alert::incoming, peer_log_alert::sync_read, "max: %d ret: %d e: %s"
 						, buffer_size, int(bytes), ec ? ec.message().c_str() : "");
 				}
 #endif
@@ -6216,7 +6350,7 @@ namespace libtorrent {
 			? 100 : 0;
 		m_recv_buffer.normalize(force_shrink);
 
-		if (m_recv_buffer.max_receive() == 0)
+		if (m_recv_buffer.max_receive() <= 0)
 		{
 			// the message we're receiving is larger than our receive
 			// buffer, we must grow.
@@ -6224,17 +6358,28 @@ namespace libtorrent {
 				= m_settings.get_int(settings_pack::max_peer_recv_buffer_size);
 			m_recv_buffer.grow(buffer_size_limit);
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::incoming, "GROW_BUFFER", "%d bytes"
+			peer_log(peer_log_alert::incoming, peer_log_alert::grow_buffer, "%d bytes"
 				, m_recv_buffer.capacity());
 #endif
+
+			if (m_recv_buffer.max_receive() <= 0)
+			{
+				// the buffer has reached its limit, it's full, and the upper
+				// layer needs more data before it can consume any of it. We
+				// would never read from this socket again
+				disconnect(errors::packet_too_large, operation_t::bittorrent, peer_error);
+				return;
+			}
 		}
 
 		TORRENT_ASSERT(m_recv_buffer.pos_at_end());
 		TORRENT_ASSERT(m_recv_buffer.packet_size() > 0);
 
-		if (is_seed())
+		// only mark last-seen-complete if we've received actual payload data
+		// from this peer, to prevent lying peers from updating the timestamp
+		if (is_seed() && m_statistics.total_payload_download() > 0)
 		{
-			std::shared_ptr<torrent> t = m_torrent.lock();
+			auto t = m_torrent.lock();
 			if (t) t->seen_complete();
 		}
 
@@ -6267,7 +6412,7 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_single_thread());
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 
 		bool bw_limit = m_quota[download_channel] > 0;
 
@@ -6294,7 +6439,7 @@ namespace libtorrent {
 
 		// if t is nullptr, we better not be connecting, since
 		// we can't decrement the connecting counter
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		TORRENT_ASSERT(t || !m_connecting);
 		if (m_connecting)
 		{
@@ -6330,14 +6475,8 @@ namespace libtorrent {
 		// peer is correctly bound to one of them
 		if (!m_settings.get_str(settings_pack::outgoing_interfaces).empty())
 		{
-			if (!m_ses.verify_bound_address(m_local.address()
-				, is_utp(m_socket), ec))
+			if (!m_ses.verify_bound_address(m_local.address(), is_utp(m_socket)))
 			{
-				if (ec)
-				{
-					disconnect(ec, operation_t::get_interface);
-					return;
-				}
 				disconnect(error_code(
 					boost::system::errc::no_such_device, generic_category())
 					, operation_t::connect);
@@ -6358,7 +6497,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::outgoing))
 		{
-			peer_log(peer_log_alert::outgoing, "COMPLETED"
+			peer_log(peer_log_alert::outgoing, peer_log_alert::connection_established
 				, "ep: %s", print_endpoint(m_remote).c_str());
 		}
 #endif
@@ -6366,7 +6505,7 @@ namespace libtorrent {
 		// set the socket to non-blocking, so that we can
 		// read the entire buffer on each read event we get
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "SET_NON_BLOCKING");
+		peer_log(peer_log_alert::info, peer_log_alert::set_non_blocking);
 #endif
 		m_socket.non_blocking(true, ec);
 		if (ec)
@@ -6375,7 +6514,12 @@ namespace libtorrent {
 			return;
 		}
 
-		if (m_remote == m_socket.local_endpoint(ec))
+		if (m_remote == m_socket.local_endpoint(ec)
+#if TORRENT_USE_RTC
+			// WebRTC connections are independant from the socket (their endpoints are not reliable anyway)
+			&& !is_rtc(m_socket)
+#endif
+		)
 		{
 			disconnect(errors::self_connection, operation_t::bittorrent, failure);
 			return;
@@ -6423,7 +6567,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::info))
 		{
-			peer_log(peer_log_alert::info, "ON_SEND_DATA", "bytes: %d %s"
+			peer_log(peer_log_alert::info, peer_log_alert::on_send_data, "bytes: %d %s"
 				, int(bytes_transferred), print_error(error).c_str());
 		}
 #endif
@@ -6462,7 +6606,7 @@ namespace libtorrent {
 			m_send_barrier -= int(bytes_transferred);
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::outgoing, "WROTE"
+		peer_log(peer_log_alert::outgoing, peer_log_alert::wrote
 			, "%d bytes", int(bytes_transferred));
 #endif
 
@@ -6471,7 +6615,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::info))
 			{
-				peer_log(peer_log_alert::info, "ERROR"
+				peer_log(peer_log_alert::info, peer_log_alert::peer_error
 					, "%s in peer_connection::on_send_data", error.message().c_str());
 			}
 #endif
@@ -6539,7 +6683,7 @@ namespace libtorrent {
 			}
 		}
 
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 
 #if TORRENT_USE_INVARIANT_CHECKS \
 	&& !defined TORRENT_NO_EXPENSIVE_INVARIANT_CHECK
@@ -6579,28 +6723,20 @@ namespace libtorrent {
 			// if the piece is fully downloaded, we might have popped it from the
 			// download queue already
 			int outstanding_bytes = 0;
-//			bool in_download_queue = false;
 			int const bs = t->block_size();
-			piece_block last_block(ti.last_piece()
-				, (ti.piece_size(ti.last_piece()) + bs - 1) / bs);
+			piece_block last_block(
+				ti.last_piece(), aux::ceil_div(t->piece_size_for_req(ti.last_piece()), bs));
+
 			for (std::vector<pending_block>::const_iterator i = m_download_queue.begin()
 				, end(m_download_queue.end()); i != end; ++i)
 			{
 				TORRENT_ASSERT(i->block.piece_index <= last_block.piece_index);
 				TORRENT_ASSERT(i->block.piece_index < last_block.piece_index
 					|| i->block.block_index <= last_block.block_index);
+
+				outstanding_bytes += t->to_req(i->block).length;
 				if (m_received_in_piece && i == m_download_queue.begin())
-				{
-//					in_download_queue = true;
-					// this assert is not correct since block may have different sizes
-					// and may not be returned in the order they were requested
-//					TORRENT_ASSERT(t->to_req(i->block).length >= m_received_in_piece);
-					outstanding_bytes += t->to_req(i->block).length - m_received_in_piece;
-				}
-				else
-				{
-					outstanding_bytes += t->to_req(i->block).length;
-				}
+					outstanding_bytes -= m_received_in_piece;
 			}
 			//if (p && p->bytes_downloaded < p->full_block_bytes) TORRENT_ASSERT(in_download_queue);
 
@@ -6662,7 +6798,8 @@ namespace libtorrent {
 		}
 
 		auto const& ih = t->info_hash();
-		if (peer_info_struct() && peer_info_struct()->protocol_v2)
+		// see the comment in associated_info_hash()
+		if (t->valid_metadata() && peer_info_struct() && peer_info_struct()->protocol_v2)
 			TORRENT_ASSERT(ih.has_v2());
 
 		if (t->ready_for_connections() && m_initialized)
@@ -6717,7 +6854,7 @@ namespace libtorrent {
 		if (t->has_picker())
 		{
 			std::map<piece_block, peer_count_t> num_requests;
-			for (torrent::const_peer_iterator i = t->begin(); i != t->end(); ++i)
+			for (aux::torrent::const_peer_iterator i = t->begin(); i != t->end(); ++i)
 			{
 				// make sure this peer is not a dangling pointer
 				TORRENT_ASSERT(m_ses.has_peer(*i));
@@ -6805,7 +6942,7 @@ namespace libtorrent {
 	{
 		m_holepunch_mode = true;
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "HOLEPUNCH_MODE", "[ on ]");
+		peer_log(peer_log_alert::info, peer_log_alert::holepunch_mode, "[ on ]");
 #endif
 	}
 
@@ -6827,7 +6964,7 @@ namespace libtorrent {
 		if (m_channel_state[upload_channel] & peer_info::bw_network) return;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::outgoing_message, "KEEPALIVE");
+		peer_log(peer_log_alert::outgoing_message, peer_log_alert::keepalive);
 #endif
 
 		write_keepalive();
@@ -6839,7 +6976,7 @@ namespace libtorrent {
 
 		// if m_num_pieces == 0, we probably don't have the
 		// metadata yet.
-		std::shared_ptr<torrent> t = m_torrent.lock();
+		auto t = m_torrent.lock();
 		return m_num_pieces == m_have_piece.size()
 			&& m_num_pieces > 0 && t && t->valid_metadata();
 	}
@@ -6859,6 +6996,16 @@ namespace libtorrent {
 	{
 		TORRENT_ASSERT(is_single_thread());
 		m_upload_only = u;
+
+		// keep the persistent peer_list entry in sync with the live m_upload_only bit,
+		// BEFORE the connection may be torn down by disconnect_if_redundant().
+		// Both transitions propagate so the persistent bit cannot go stale if
+		// peer toggles the flag back to 0.
+		if (m_peer_info != nullptr)
+		{
+			if (auto t = m_torrent.lock()) t->set_upload_only(m_peer_info, u);
+		}
+
 		disconnect_if_redundant();
 	}
 

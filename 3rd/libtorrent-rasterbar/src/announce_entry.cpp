@@ -38,7 +38,7 @@ TORRENT_VERSION_NAMESPACE_2
 	{}
 
 	announce_entry::announce_entry(string_view u)
-		: url(u.to_string())
+		: url(u)
 		, source(0)
 		, verified(false)
 #if TORRENT_ABI_VERSION == 1
@@ -141,7 +141,7 @@ TORRENT_VERSION_NAMESPACE_2
 
 	void announce_entry::trim()
 	{
-		while (!url.empty() && is_space(url[0]))
+		while (!url.empty() && aux::is_space(url[0]))
 			url.erase(url.begin());
 	}
 #endif
@@ -180,9 +180,12 @@ namespace aux {
 	}
 
 	announce_entry::announce_entry(string_view u)
-		: url(u.to_string())
+		: url(u)
 		, source(0)
 		, verified(false)
+#if TORRENT_USE_I2P
+		, i2p(is_i2p_url(u))
+#endif
 	{}
 
 	announce_entry::announce_entry(lt::announce_entry const& ae)
@@ -192,6 +195,9 @@ namespace aux {
 		, fail_limit(ae.fail_limit)
 		, source(ae.source)
 		, verified(false)
+#if TORRENT_USE_I2P
+		, i2p(is_i2p_url(ae.url))
+#endif
 	{
 		if (source == 0) source = lt::announce_entry::source_client;
 	}
@@ -199,11 +205,16 @@ namespace aux {
 	announce_entry::announce_entry()
 		: source(0)
 		, verified(false)
+#if TORRENT_USE_I2P
+		, i2p(false)
+#endif
 	{}
 
 	announce_entry::~announce_entry() = default;
 	announce_entry::announce_entry(announce_entry const&) = default;
+	announce_entry::announce_entry(announce_entry&&) = default;
 	announce_entry& announce_entry::operator=(announce_entry const&) & = default;
+	announce_entry& announce_entry::operator=(announce_entry&&) & = default;
 
 	void announce_infohash::reset()
 	{
@@ -256,6 +267,14 @@ namespace aux {
 	}
 
 	announce_endpoint* announce_entry::find_endpoint(aux::listen_socket_handle const& s)
+	{
+		auto aep = std::find_if(endpoints.begin(), endpoints.end()
+			, [&](aux::announce_endpoint const& a) { return a.socket == s; });
+		if (aep != endpoints.end()) return &*aep;
+		else return nullptr;
+	}
+
+	announce_endpoint const* announce_entry::find_endpoint(aux::listen_socket_handle const& s) const
 	{
 		auto aep = std::find_if(endpoints.begin(), endpoints.end()
 			, [&](aux::announce_endpoint const& a) { return a.socket == s; });

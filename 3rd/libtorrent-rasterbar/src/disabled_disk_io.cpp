@@ -42,7 +42,7 @@ struct TORRENT_EXTRA_EXPORT disabled_disk_io final
 	storage_holder new_torrent(storage_params const&
 		, std::shared_ptr<void> const&) override
 	{
-		return storage_holder(storage_index_t(0), *this);
+		return {storage_index_t(0), *this};
 	}
 
 	void remove_torrent(storage_index_t) override {}
@@ -59,8 +59,7 @@ struct TORRENT_EXTRA_EXPORT disabled_disk_io final
 		TORRENT_UNUSED(r);
 
 		post(m_ios, [this, h = std::move(handler)] {
-			h(disk_buffer_holder(*this, this->m_zero_buffer.get(), default_block_size)
-				, storage_error{});
+			h(disk_buffer_holder(*this, this->m_zero_buffer.get()), storage_error{});
 		});
 	}
 
@@ -97,7 +96,7 @@ struct TORRENT_EXTRA_EXPORT disabled_disk_io final
 		, std::function<void(status_t, std::string const&, storage_error const&)> handler) override
 	{
 		post(m_ios, [h = std::move(handler), path = std::move(p)] () mutable
-			{ h(status_t::no_error, std::move(path), storage_error{}); });
+			{ h(status_t{}, std::move(path), storage_error{}); });
 	}
 
 	void async_release_files(storage_index_t, std::function<void()> handler) override
@@ -116,7 +115,7 @@ struct TORRENT_EXTRA_EXPORT disabled_disk_io final
 		, aux::vector<std::string, file_index_t>
 		, std::function<void(status_t, storage_error const&)> handler) override
 	{
-		post(m_ios, [h = std::move(handler)] { h(status_t::no_error, storage_error{}); });
+		post(m_ios, [h = std::move(handler)] { h(status_t{}, storage_error{}); });
 	}
 
 	void async_rename_file(storage_index_t
@@ -156,6 +155,10 @@ struct TORRENT_EXTRA_EXPORT disabled_disk_io final
 	// since we just have a single zeroed buffer, we don't need to free anything
 	// here. The buffer is owned by the disabled_disk_io object itself
 	void free_disk_buffer(char*) override {}
+	void free_multiple_buffers(span<char*>) override {}
+#if TORRENT_DEBUG_BUFFER_POOL
+	void rename_buffer(char*, char const*) override {}
+#endif
 
 	std::vector<open_file_state> get_status(storage_index_t) const override
 	{ return {}; }

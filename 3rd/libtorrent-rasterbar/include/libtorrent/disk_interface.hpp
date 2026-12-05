@@ -56,11 +56,40 @@ namespace libtorrent {
 
 	struct storage_holder;
 
-	using file_open_mode_t = flags::bitfield_flag<std::uint8_t, struct file_open_mode_tag>;
+	// return values from check_fastresume, and move_storage
+	using status_t = flags::bitfield_flag<std::uint8_t, struct disk_storage_status_tag>;
+
+namespace disk_status {
+	// the disk operation could not be completed because of an
+	// unrecoverable error (e.g. failed write). The torrent is paused
+	// and a ``file_error_alert`` is posted.
+	constexpr status_t fatal_disk_error = 0_bit;
+
+	// returned from check_fastresume to indicate that resume data
+	// failed validation and a full piece-hash check is required.
+	constexpr status_t need_full_check = 1_bit;
+
+	// returned from move_storage when the destination already exists
+	// and the ``dont_replace`` flag was set.
+	constexpr status_t file_exist = 2_bit;
+
+	// returned from check_fastresume when a file on disk is larger
+	// than the size recorded in the .torrent metadata.
+	// This triggers an alert to let the user decide whether to truncate the
+	// file or save the torrent in another directory.
+	constexpr status_t oversized_file = 3_bit;
+
+	// Returned by do_job(hash) when the job was hung on a cache piece.
+	// kick_hasher will post it to completed_jobs once hashing finishes.
+	// perform_job() checks this flag before writing j->ret.
+	constexpr status_t job_deferred = 4_bit;
+}
 
 	// internal
 	// this is a bittorrent constant
 	constexpr int default_block_size = 0x4000;
+
+	using file_open_mode_t = flags::bitfield_flag<std::uint8_t, struct file_open_mode_tag>;
 
 namespace file_open_mode {
 	// open the file for reading only
@@ -135,35 +164,36 @@ namespace file_open_mode {
 	{
 		// force making a copy of the cached block, rather than getting a
 		// reference to a block already in the cache. This is used the block is
-		// expected to be overwritten very soon, by async_write()`, and we need
+		// expected to be overwritten very soon, by async_write(), and we need
 		// access to the previous content.
-		static constexpr disk_job_flags_t force_copy = 0_bit;
+		static inline constexpr disk_job_flags_t force_copy = 0_bit;
 
 		// hint that there may be more disk operations with sequential access to
 		// the file
-		static constexpr disk_job_flags_t sequential_access = 3_bit;
+		static inline constexpr disk_job_flags_t sequential_access = 3_bit;
 
 		// don't keep the read block in cache. This is a hint that this block is
 		// unlikely to be read again anytime soon, and caching it would be
 		// wasteful.
-		static constexpr disk_job_flags_t volatile_read = 4_bit;
+		static inline constexpr disk_job_flags_t volatile_read = 4_bit;
 
 		// compute a v1 piece hash. This is only used by the async_hash() call.
 		// If this flag is not set in the async_hash() call, the SHA-1 piece
 		// hash does not need to be computed.
-		static constexpr disk_job_flags_t v1_hash = 5_bit;
+		static inline constexpr disk_job_flags_t v1_hash = 5_bit;
 
 		// this flag instructs a hash job that we just completed this piece, and
 		// it should be flushed to disk
 		static constexpr disk_job_flags_t flush_piece = 7_bit;
 
-		// this is called when a new torrent is added. The shared_ptr can be
-		// used to hold the internal torrent object alive as long as there are
-		// outstanding disk operations on the storage.
+		// this is called when a new torrent is added. The shared_ptr owns the
+		// object ``p.files`` refers into. Holding on to it keeps that
+		// reference valid as long as there are outstanding disk operations on
+		// the storage.
 		// The returned storage_holder is an owning reference to the underlying
 		// storage that was just created. It is fundamentally a storage_index_t
-		virtual storage_holder new_torrent(storage_params const& p
-			, std::shared_ptr<void> const& torrent) = 0;
+		virtual storage_holder new_torrent(
+			storage_params const& p, std::shared_ptr<void> const& owner) = 0;
 
 		// remove the storage with the specified index. This is not expected to
 		// delete any files from disk, just to clean up any resources associated
@@ -203,6 +233,10 @@ namespace file_open_mode {
 		// should not be computed. If v2 is non-empty it must be at least large
 		// enough to hold all v2 blocks in the piece, and this function will
 		// fill in the span with the SHA-256 block hashes of the piece.
+		//
+		// The contents of the `v2` span on entry are not read by the
+		// implementation; it is treated as output only. Callers may safely
+		// reuse the same buffer across pieces without clearing it.
 		virtual void async_hash(storage_index_t storage, piece_index_t piece, span<sha256_hash> v2
 			, disk_job_flags_t flags
 			, std::function<void(piece_index_t, sha1_hash const&, storage_error const&)> handler) = 0;
@@ -352,11 +386,15 @@ namespace file_open_mode {
 	// inform the disk object.
 	struct TORRENT_EXPORT storage_holder
 	{
-		storage_holder() = default;
+		// constructs a storage holder, for storage ``idx`` held at disk
+		// interface ``disk_io``. When the holder is destructed or reset,
+		// ``disk_io`` will be notified that the storage can be removed.
 		storage_holder(storage_index_t idx, disk_interface& disk_io)
 			: m_disk_io(&disk_io)
 			, m_idx(idx)
 		{}
+
+		storage_holder() = default;
 		~storage_holder()
 		{
 			if (m_disk_io) m_disk_io->remove_torrent(m_idx);
@@ -370,6 +408,9 @@ namespace file_open_mode {
 			return m_idx;
 		}
 
+		// release ownership of the storage, removing the torrent from
+		// the disk subsystem. After this call the holder is empty and
+		// ``operator bool()`` returns false.
 		void reset()
 		{
 			if (m_disk_io) m_disk_io->remove_torrent(m_idx);

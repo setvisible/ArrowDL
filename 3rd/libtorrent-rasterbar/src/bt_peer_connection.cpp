@@ -34,19 +34,21 @@ see LICENSE file.
 #include "libtorrent/bencode.hpp"
 #include "libtorrent/alert_types.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
-#include "libtorrent/io.hpp"
+#include "libtorrent/aux_/io_bytes.hpp"
 #include "libtorrent/aux_/io.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
 #include "libtorrent/aux_/socket_io.hpp"
 #include "libtorrent/extensions.hpp"
 #include "libtorrent/aux_/session_interface.hpp"
 #include "libtorrent/alert_types.hpp"
 #include "libtorrent/peer_info.hpp"
-#include "libtorrent/random.hpp"
+#include "libtorrent/aux_/random.hpp"
 #include "libtorrent/aux_/alloca.hpp"
 #include "libtorrent/aux_/socket_type.hpp"
 #include "libtorrent/aux_/merkle.hpp"
 #include "libtorrent/performance_counters.hpp" // for counters
 #include "libtorrent/aux_/alert_manager.hpp" // for alert_manager
+#include "libtorrent/aux_/ip_helpers.hpp"
 #include "libtorrent/aux_/string_util.hpp" // for search
 #include "libtorrent/aux_/generate_peer_id.hpp"
 
@@ -55,7 +57,7 @@ see LICENSE file.
 #include "libtorrent/hasher.hpp"
 #endif
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 #if !defined TORRENT_DISABLE_ENCRYPTION
 namespace {
@@ -66,8 +68,8 @@ namespace {
 	// stream key (info hash of attached torrent)
 	// secret is the DH shared secret
 	// initializes m_enc_handler
-	std::shared_ptr<rc4_handler> init_pe_rc4_handler(key_t const& secret
-		, sha1_hash const& stream_key, bool const outgoing)
+	std::shared_ptr<rc4_handler> init_pe_rc4_handler(
+		span<char const> secret_buf, sha1_hash const& stream_key, bool const outgoing)
 	{
 		hasher h;
 		static const char keyA[] = {'k', 'e', 'y', 'A'};
@@ -76,8 +78,6 @@ namespace {
 		// encryption rc4 longkeys
 		// outgoing connection : hash ('keyA',S,SKEY)
 		// incoming connection : hash ('keyB',S,SKEY)
-
-		std::array<char, dh_key_len> const secret_buf = export_key(secret);
 
 		if (outgoing) h.update(keyA); else h.update(keyB);
 		h.update(secret_buf);
@@ -140,7 +140,7 @@ namespace {
 		, m_our_peer_id(pack.our_peer_id)
 	{
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "CONSTRUCT", "bt_peer_connection");
+		peer_log(peer_log_alert::info, peer_log_alert::construct, "bt_peer_connection");
 #endif
 
 		m_reserved_bits.fill(0);
@@ -163,6 +163,7 @@ namespace {
 	{
 		if (m_enc_handler.switch_send_crypto(std::move(crypto), send_buffer_size() - get_send_barrier()))
 			set_send_barrier(send_buffer_size());
+		m_mutates_send_buffer = m_enc_handler.mutates_send_buffer();
 	}
 
 	void bt_peer_connection::switch_recv_crypto(std::shared_ptr<crypto_plugin> crypto)
@@ -175,13 +176,13 @@ namespace {
 	{
 		if (is_disconnecting()) return;
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 
 		if (t->graceful_pause())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "ON_CONNECTED", "graceful-paused");
+			peer_log(peer_log_alert::info, peer_log_alert::on_connected, "graceful-paused");
 #endif
 			disconnect(errors::torrent_paused, operation_t::bittorrent);
 			return;
@@ -200,11 +201,20 @@ namespace {
 		if (is_ssl(get_socket()))
 			out_policy = settings_pack::pe_disabled;
 #endif
+#if TORRENT_USE_RTC
+		// never try an encrypted connection over WebRTC (which is already encrypted)
+		if (torrent_peer *pi = peer_info_struct())
+			if (pi->is_rtc_addr)
+				out_policy = settings_pack::pe_disabled;
+#endif
 #ifndef TORRENT_DISABLE_LOGGING
-		static char const* policy_name[] = {"forced", "enabled", "disabled", "invalid-setting"};
-		int const policy_name_idx = out_policy > 3 ? 3 : out_policy;
-		peer_log(peer_log_alert::info, "ENCRYPTION"
-			, "outgoing encryption policy: %s", policy_name[policy_name_idx]);
+		// session_impl::sanitize_settings() guarantees this is one of
+		// pe_forced, pe_enabled or pe_disabled
+		static char const* policy_name[] = {"forced", "enabled", "disabled"};
+		peer_log(peer_log_alert::info,
+			peer_log_alert::encryption,
+			"outgoing encryption policy: %s",
+			policy_name[out_policy]);
 #endif
 
 		if (out_policy == settings_pack::pe_forced)
@@ -268,7 +278,7 @@ namespace {
 	void bt_peer_connection::on_metadata()
 	{
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "ON_METADATA");
+		peer_log(peer_log_alert::info, peer_log_alert::on_metadata);
 #endif
 
 		disconnect_if_redundant();
@@ -287,7 +297,7 @@ namespace {
 		// connections that are still in the handshake
 		// will send their bitfield when the handshake
 		// is done
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 #ifndef TORRENT_DISABLE_SHARE_MODE
 		if (!t->share_mode())
 #endif
@@ -328,7 +338,7 @@ namespace {
 		TORRENT_ASSERT(m_sent_bitfield);
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::outgoing_message, "DHT_PORT", "%d", listen_port);
+		peer_log(peer_log_alert::outgoing_message, peer_log_alert::dht_port, "%d", listen_port);
 #endif
 		char msg[] = {0,0,0,3, msg_dht_port, 0, 0};
 		char* ptr = msg + 5;
@@ -355,7 +365,7 @@ namespace {
 
 		m_sent_bitfield = true;
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::outgoing_message, "HAVE_ALL");
+		peer_log(peer_log_alert::outgoing_message, peer_log_alert::have_all);
 #endif
 		send_message(msg_have_all, counters::num_outgoing_have_all);
 
@@ -369,7 +379,7 @@ namespace {
 		INVARIANT_CHECK;
 		m_sent_bitfield = true;
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::outgoing_message, "HAVE_NONE");
+		peer_log(peer_log_alert::outgoing_message, peer_log_alert::have_none);
 #endif
 		send_message(msg_have_none, counters::num_outgoing_have_none);
 
@@ -387,7 +397,7 @@ namespace {
 		if (!m_supports_fast) return;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::outgoing_message, "REJECT_PIECE"
+		peer_log(peer_log_alert::outgoing_message, peer_log_alert::reject
 			, "piece: %d | s: %d | l: %d", static_cast<int>(r.piece)
 			, r.start, r.length);
 #endif
@@ -407,7 +417,7 @@ namespace {
 		if (!m_supports_fast) return;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::outgoing_message, "ALLOWED_FAST", "%d"
+		peer_log(peer_log_alert::outgoing_message, peer_log_alert::allowed_fast, "%d"
 			, static_cast<int>(piece));
 #endif
 
@@ -428,7 +438,7 @@ namespace {
 		if (!m_supports_fast) return;
 
 #if TORRENT_USE_ASSERTS
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 		TORRENT_ASSERT(t->valid_metadata());
 #endif
@@ -437,9 +447,9 @@ namespace {
 		if (should_log(peer_log_alert::outgoing_message))
 		{
 #if !TORRENT_USE_ASSERTS
-			std::shared_ptr<torrent> t = associated_torrent().lock();
+			auto t = associated_torrent().lock();
 #endif
-			peer_log(peer_log_alert::outgoing_message, "SUGGEST"
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::suggest_piece
 				, "piece: %d num_peers: %d", static_cast<int>(piece)
 				, t->has_picker() ? t->picker().get_availability(piece) : -1);
 		}
@@ -462,28 +472,13 @@ namespace {
 		if (is_peer_interested()) p.flags |= peer_info::remote_interested;
 		if (has_peer_choked()) p.flags |= peer_info::remote_choked;
 		if (support_extensions()) p.flags |= peer_info::supports_extensions;
-		if (is_outgoing()) p.flags |= peer_info::local_connection;
+		if (is_outgoing()) p.flags |= peer_info::outgoing_connection;
 #if TORRENT_USE_I2P
 		if (is_i2p(get_socket()))
 		{
 			p.flags |= peer_info::i2p_socket;
 			auto const* pi = peer_info_struct();
-			if (pi != nullptr)
-			{
-				try
-				{
-					sha256_hash const b32_addr = hasher256(base64decode_i2p(pi->dest())).final();
-					p.set_i2p_destination(b32_addr);
-				}
-				catch (lt::system_error const&)
-				{
-					p.set_i2p_destination(sha256_hash());
-				}
-			}
-			else
-			{
-				p.set_i2p_destination(sha256_hash());
-			}
+			p.set_i2p_destination(pi != nullptr ? i2p_destination_hash(pi->dest()) : sha256_hash());
 		}
 #endif
 		if (is_utp(get_socket())) p.flags |= peer_info::utp_socket;
@@ -526,27 +521,22 @@ namespace {
 
 #ifndef TORRENT_DISABLE_LOGGING
 		if (is_outgoing())
-			peer_log(peer_log_alert::info, "ENCRYPTION", "initiating encrypted handshake");
+			peer_log(peer_log_alert::info, peer_log_alert::encryption, "initiating encrypted handshake");
 #endif
 
-		m_dh_key_exchange.reset(new (std::nothrow) dh_key_exchange);
-		if (!m_dh_key_exchange)
-		{
-			disconnect(errors::no_memory, operation_t::encryption);
-			return;
-		}
+		m_dh_key_exchange = std::make_unique<dh_key_exchange>();
 
 		int const pad_size = int(random(512));
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "ENCRYPTION", "pad size: %d", pad_size);
+		peer_log(peer_log_alert::info, peer_log_alert::encryption, "pad size: %d", pad_size);
 #endif
 
 		char msg[dh_key_len + 512];
 		char* ptr = msg;
 		int const buf_size = int(dh_key_len) + pad_size;
 
-		std::array<char, dh_key_len> const local_key = export_key(m_dh_key_exchange->get_local_key());
+		std::array<char, dh_key_len> const& local_key = m_dh_key_exchange->get_local_key();
 		std::memcpy(ptr, local_key.data(), dh_key_len);
 		ptr += dh_key_len;
 
@@ -554,7 +544,7 @@ namespace {
 		send_buffer({msg, buf_size});
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "ENCRYPTION", "sent DH key");
+		peer_log(peer_log_alert::info, peer_log_alert::encryption, "sent DH key");
 #endif
 	}
 
@@ -569,8 +559,7 @@ namespace {
 
 		hasher h;
 		sha1_hash const& info_hash = associated_info_hash();
-		key_t const secret_key = m_dh_key_exchange->get_secret();
-		std::array<char, dh_key_len> const secret = export_key(secret_key);
+		std::array<char, dh_key_len> const& secret = m_dh_key_exchange->get_secret();
 
 		int const pad_size = int(random(512));
 
@@ -590,7 +579,7 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::info))
 		{
-			peer_log(peer_log_alert::info, "ENCRYPTION"
+			peer_log(peer_log_alert::info, peer_log_alert::encryption
 				, "writing synchash");
 		}
 #endif
@@ -612,24 +601,24 @@ namespace {
 		ptr += 20;
 
 		// Discard DH key exchange data, setup RC4 keys
-		m_rc4 = init_pe_rc4_handler(secret_key, info_hash, is_outgoing());
+		m_rc4 = init_pe_rc4_handler(secret, info_hash, is_outgoing());
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "ENCRYPTION", "computed RC4 keys");
+		peer_log(peer_log_alert::info, peer_log_alert::encryption, "computed RC4 keys");
 #endif
 		m_dh_key_exchange.reset(); // secret should be invalid at this point
 
 		// write the verification constant and crypto field
 		int const encrypt_size = int(sizeof(msg)) - 512 + pad_size - 40;
 
-		// this is an invalid setting, but let's just make the best of the situation
+		// session_impl::sanitize_settings() guarantees this is one of
+		// pe_plaintext, pe_rc4 or pe_both
 		int const enc_level = m_settings.get_int(settings_pack::allowed_enc_level);
-		std::uint8_t const crypto_provide = ((enc_level & settings_pack::pe_both) == 0)
-			? std::uint8_t(settings_pack::pe_both)
-			: std::uint8_t(enc_level);
+		TORRENT_ASSERT_PRECOND(enc_level & settings_pack::pe_both);
+		auto const crypto_provide = std::uint8_t(enc_level);
 
 #ifndef TORRENT_DISABLE_LOGGING
 		static char const* level[] = {"plaintext", "rc4", "plaintext rc4"};
-		peer_log(peer_log_alert::info, "ENCRYPTION"
+		peer_log(peer_log_alert::info, peer_log_alert::encryption
 			, "%s", level[crypto_provide - 1]);
 #endif
 
@@ -666,7 +655,7 @@ namespace {
 			m_rc4_encrypted = false;
 
 #ifndef TORRENT_DISABLE_LOGGING
-		peer_log(peer_log_alert::info, "ENCRYPTION", " crypto select: %s"
+		peer_log(peer_log_alert::info, peer_log_alert::encryption, " crypto select: %s"
 			, (crypto_select == 0x01) ? "plaintext" : "rc4");
 #endif
 	}
@@ -717,7 +706,7 @@ namespace {
 		TORRENT_ASSERT(!m_sent_handshake);
 		m_sent_handshake = true;
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 
 		// add handshake to the send buffer
@@ -764,7 +753,7 @@ namespace {
 					else bitmask += '0';
 				}
 			}
-			peer_log(peer_log_alert::outgoing_message, "EXTENSIONS"
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::extensions
 				, "%s", bitmask.c_str());
 		}
 #endif
@@ -782,13 +771,13 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::outgoing))
 		{
-			peer_log(peer_log_alert::outgoing, "HANDSHAKE"
+			peer_log(peer_log_alert::outgoing, peer_log_alert::handshake
 				, "sent peer_id: %s client: %s"
 				, aux::to_hex(m_our_peer_id).c_str(), identify_client(m_our_peer_id).c_str());
 		}
 		if (should_log(peer_log_alert::outgoing_message))
 		{
-			peer_log(peer_log_alert::outgoing_message, "HANDSHAKE"
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::handshake
 				, "ih: %s", aux::to_hex(ih).c_str());
 		}
 #endif
@@ -797,7 +786,7 @@ namespace {
 
 	piece_block_progress bt_peer_connection::downloading_piece_progress() const
 	{
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 
 		span<char const> recv_buffer = m_recv_buffer.get();
@@ -854,27 +843,11 @@ namespace {
 			// assume that the choke message implies that all
 			// of our requests are rejected. Go through them and
 			// pretend that we received reject request messages
-			std::shared_ptr<torrent> t = associated_torrent().lock();
+			auto t = associated_torrent().lock();
 			TORRENT_ASSERT(t);
 			auto const dlq = download_queue();
 			for (pending_block const& pb : dlq)
-			{
-				peer_request r;
-				r.piece = pb.block.piece_index;
-				r.start = pb.block.block_index * t->block_size();
-				r.length = t->block_size();
-				// if it's the last piece, make sure to
-				// set the length of the request to not
-				// exceed the end of the torrent. This is
-				// necessary in order to maintain a correct
-				// m_outstanding_bytes
-				if (r.piece == t->torrent_file().last_piece())
-				{
-					r.length = std::min(t->torrent_file().piece_size(
-						r.piece) - r.start, r.length);
-				}
-				incoming_reject_request(r);
-			}
+				incoming_reject_request(t->to_req(pb.block));
 		}
 	}
 
@@ -983,14 +956,15 @@ namespace {
 
 		TORRENT_ASSERT(received >= 0);
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 
 		received_bytes(0, received);
 		// if we don't have the metadata, we cannot
 		// verify the bitfield size
 		if (t->valid_metadata()
-			&& m_recv_buffer.packet_size() - 1 != (t->torrent_file().num_pieces() + CHAR_BIT - 1) / CHAR_BIT)
+			&& m_recv_buffer.packet_size() - 1
+				!= aux::ceil_div(t->torrent_file().num_pieces(), CHAR_BIT))
 		{
 			disconnect(errors::invalid_bitfield_size, operation_t::bittorrent, peer_error);
 			return;
@@ -1048,7 +1022,7 @@ namespace {
 		span<char const> recv_buffer = m_recv_buffer.get();
 		int const recv_pos = m_recv_buffer.pos();
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 		if (recv_pos == 1)
 		{
@@ -1107,7 +1081,7 @@ namespace {
 		if (recv_pos < header_size) return;
 
 #ifndef TORRENT_DISABLE_LOGGING
-//			peer_log(peer_log_alert::incoming_message, "PIECE_FRAGMENT", "p: %d start: %d length: %d"
+//			peer_log(peer_log_alert::incoming_message, peer_log_alert::piece_fragment, "p: %d start: %d length: %d"
 //				, p.piece, p.start, p.length);
 #endif
 
@@ -1174,10 +1148,20 @@ namespace {
 		}
 		if (!m_recv_buffer.packet_finished()) return;
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 
-		auto const& files = t->torrent_file().files();
+		// there are no per-file merkle trees unless the torrent has a v2 info
+		// hash and the metadata (file layout) has actually been loaded. For a
+		// magnet link added with a v2 info hash, has_v2() can be true well
+		// before valid_metadata() is, since the info hash is known up front.
+		if (!t->info_hash().has_v2() || !t->valid_metadata())
+		{
+			disconnect(errors::invalid_message, operation_t::bittorrent, peer_error);
+			return;
+		}
+
+		auto const& files = t->torrent_file().layout();
 
 		span<char const> recv_buffer = m_recv_buffer.get();
 		const char* ptr = recv_buffer.begin() + 1;
@@ -1194,7 +1178,7 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::incoming_message))
 		{
-			peer_log(peer_log_alert::incoming_message, "HASH_REQUEST"
+			peer_log(peer_log_alert::incoming_message, peer_log_alert::hash_request
 				, "file: %d base: %d idx: %d cnt: %d proofs: %d"
 				, static_cast<int>(hr.file), hr.base, hr.index, hr.count, hr.proof_layers);
 		}
@@ -1230,10 +1214,17 @@ namespace {
 			return;
 		}
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 
-		auto const& files = t->torrent_file().files();
+		// see the comment in on_hash_request()
+		if (!t->info_hash().has_v2() || !t->valid_metadata())
+		{
+			disconnect(errors::invalid_message, operation_t::bittorrent, peer_error);
+			return;
+		}
+
+		auto const& files = t->torrent_file().layout();
 
 		span<char const> recv_buffer = m_recv_buffer.get();
 
@@ -1247,24 +1238,17 @@ namespace {
 		const char* ptr = recv_buffer.begin() + 1;
 
 		auto const file_root = sha256_hash(ptr);
-		file_index_t file_index{ -1 };
-		for (file_index_t i : files.file_range())
-		{
-			if (files.root(i) == file_root)
-			{
-				file_index = i;
-				break;
-			}
-		}
 		ptr += sha256_hash::size();
 		int const base = aux::read_int32(ptr);
 		int const index = aux::read_int32(ptr);
 		int const count = aux::read_int32(ptr);
 		int const proof_layers = aux::read_int32(ptr);
+		file_index_t const file_index =
+			file_for_hash_response(files, file_root, base, index, count, proof_layers);
 
 		hash_request const hr(file_index, base, index, count, proof_layers);
 
-		if (!validate_hash_request(hr, t->torrent_file().files()))
+		if (!validate_hash_request(hr, t->torrent_file().layout()))
 		{
 			disconnect(errors::invalid_hashes, operation_t::bittorrent, peer_connection_interface::peer_error);
 			return;
@@ -1284,6 +1268,8 @@ namespace {
 		if (!m_recv_buffer.packet_finished()) return;
 
 		auto new_end = std::remove(m_hash_requests.begin(), m_hash_requests.end(), hr);
+		if (new_end == m_hash_requests.end())
+			return;
 		m_hash_requests.erase(new_end, m_hash_requests.end());
 
 		std::vector<sha256_hash> hashes;
@@ -1296,7 +1282,7 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::incoming_message))
 		{
-			peer_log(peer_log_alert::incoming_message, "HASHES"
+			peer_log(peer_log_alert::incoming_message, peer_log_alert::hashes
 				, "file: %d base: %d idx: %d cnt: %d proofs: %d"
 				, static_cast<int>(hr.file), hr.base, hr.index, hr.count, hr.proof_layers);
 		}
@@ -1331,25 +1317,33 @@ namespace {
 		}
 		if (!m_recv_buffer.packet_finished()) return;
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
+
+		// see the comment in on_hash_request()
+		if (!t->info_hash().has_v2() || !t->valid_metadata())
+		{
+			disconnect(errors::invalid_message, operation_t::bittorrent, peer_error);
+			return;
+		}
 
 		span<char const> recv_buffer = m_recv_buffer.get();
 		const char* ptr = recv_buffer.begin() + 1;
 
 		auto const file_root = sha256_hash(ptr);
-		file_index_t const file_index = t->torrent_file().files().file_index_for_root(file_root);
 		ptr += sha256_hash::size();
 		int const base = aux::read_int32(ptr);
 		int const index = aux::read_int32(ptr);
 		int const count = aux::read_int32(ptr);
 		int const proof_layers = aux::read_int32(ptr);
+		file_index_t const file_index = file_for_hash_response(
+			t->torrent_file().layout(), file_root, base, index, count, proof_layers);
 		hash_request hr(file_index, base, index, count, proof_layers);
 
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::incoming_message))
 		{
-			peer_log(peer_log_alert::incoming_message, "HASH_REJECT"
+			peer_log(peer_log_alert::incoming_message, peer_log_alert::hash_reject
 				, "file: %d base: %d idx: %d cnt: %d proofs: %d"
 				, static_cast<int>(hr.file), hr.base, hr.index, hr.count, hr.proof_layers);
 		}
@@ -1538,7 +1532,7 @@ namespace {
 			if (should_log(peer_log_alert::incoming_message))
 			{
 				static const char* hp_msg_name[] = {"rendezvous", "connect", "failed"};
-				peer_log(peer_log_alert::incoming_message, "HOLEPUNCH"
+				peer_log(peer_log_alert::incoming_message, peer_log_alert::holepunch
 					, "msg: %s from %s to: unknown address type"
 					, (static_cast<int>(msg_type) < 3
 						? hp_msg_name[static_cast<int>(msg_type)]
@@ -1555,7 +1549,7 @@ namespace {
 		{
 			if (should_log(peer_log_alert::incoming_message))
 			{
-				peer_log(peer_log_alert::incoming_message, "HOLEPUNCH"
+				peer_log(peer_log_alert::incoming_message, peer_log_alert::holepunch
 					, "msg: unknown message type (%d) to: %s"
 					, static_cast<int>(msg_type)
 					, print_address(ep.address()).c_str());
@@ -1564,7 +1558,7 @@ namespace {
 		}
 #endif
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		if (!t) return;
 
 		switch (msg_type)
@@ -1574,7 +1568,7 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 				if (should_log(peer_log_alert::incoming_message))
 				{
-					peer_log(peer_log_alert::incoming_message, "HOLEPUNCH"
+					peer_log(peer_log_alert::incoming_message, peer_log_alert::holepunch
 						, "msg: rendezvous to: %s", print_address(ep.address()).c_str());
 				}
 #endif
@@ -1599,11 +1593,41 @@ namespace {
 					break;
 				}
 
+				// don't bridge local and non-local peers
+				if (aux::is_local(ep.address()) != aux::is_local(remote().address()))
+				{
+#ifndef TORRENT_DISABLE_LOGGING
+					if (should_log(peer_log_alert::incoming_message))
+					{
+						peer_log(peer_log_alert::incoming_message,
+							peer_log_alert::holepunch,
+							"msg:rendezvous to: %s ERROR: bridging local and non-local peer",
+							print_address(ep.address()).c_str());
+					}
+#endif
+					break;
+				}
+
 				write_holepunch_msg(hp_message::connect, ep);
 				p->write_holepunch_msg(hp_message::connect, remote());
 			} break;
 			case hp_message::connect:
 			{
+				// ignore local addresses unless the peer is local
+				if (aux::is_local(ep.address()) && !aux::is_local(remote().address()))
+				{
+#ifndef TORRENT_DISABLE_LOGGING
+					if (should_log(peer_log_alert::incoming_message))
+					{
+						peer_log(peer_log_alert::incoming_message,
+							peer_log_alert::holepunch,
+							"msg:connect to: %s ERROR: rejected local address from non-local peer",
+							print_address(ep.address()).c_str());
+					}
+#endif
+					break;
+				}
+
 				// add or find the peer with this endpoint
 				torrent_peer* p = t->add_peer(ep, peer_info::pex);
 				if (p == nullptr || p->connection)
@@ -1611,7 +1635,7 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 					if (should_log(peer_log_alert::incoming_message))
 					{
-						peer_log(peer_log_alert::incoming_message, "HOLEPUNCH"
+						peer_log(peer_log_alert::incoming_message, peer_log_alert::holepunch
 							, "msg:connect to: %s ERROR: failed to add peer"
 							, print_address(ep.address()).c_str());
 					}
@@ -1625,7 +1649,7 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 					if (should_log(peer_log_alert::incoming_message))
 					{
-						peer_log(peer_log_alert::incoming_message, "HOLEPUNCH"
+						peer_log(peer_log_alert::incoming_message, peer_log_alert::holepunch
 							, "msg:connect to: %s ERROR: peer banned", print_address(ep.address()).c_str());
 					}
 #endif
@@ -1636,7 +1660,11 @@ namespace {
 				p->supports_utp = true;
 				// #error make sure we make this a connection candidate
 				// in case it has too many failures for instance
-				t->connect_to_peer(p, true);
+
+				// ep is the NAT mapping the introducer sees, which is neither
+				// the peer's listen port nor trustworthy enough to store, so
+				// connect to it without touching the entry's port
+				t->connect_to_peer(p, ep, true);
 				// mark this connection to be in holepunch mode
 				// so that it will retry faster and stick to uTP while it's
 				// retrying
@@ -1646,7 +1674,7 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 				if (should_log(peer_log_alert::incoming_message))
 				{
-					peer_log(peer_log_alert::incoming_message, "HOLEPUNCH"
+					peer_log(peer_log_alert::incoming_message, peer_log_alert::holepunch
 						, "msg:connect to: %s"
 						, print_address(ep.address()).c_str());
 				}
@@ -1660,8 +1688,8 @@ namespace {
 				if (should_log(peer_log_alert::incoming_message))
 				{
 					static char const* err_msg[] = {"no such peer", "not connected", "no support", "no self"};
-					peer_log(peer_log_alert::incoming_message, "HOLEPUNCH"
-						, "msg:failed ERROR: %d msg: %s", error
+					peer_log(peer_log_alert::incoming_message, peer_log_alert::holepunch
+						, "msg:failed ERROR: %u msg: %s", error
 						, ((error > 0 && error < 5)?err_msg[error-1]:"unknown message id"));
 				}
 #endif
@@ -1686,7 +1714,7 @@ namespace {
 		{
 			static const char* hp_msg_name[] = {"rendezvous", "connect", "failed"};
 			static const char* hp_error_string[] = {"", "no such peer", "not connected", "no support", "no self"};
-			peer_log(peer_log_alert::outgoing_message, "HOLEPUNCH"
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::holepunch
 				, "msg: %s to: %s ERROR: %s"
 				, (static_cast<std::uint8_t>(type) < 3
 					? hp_msg_name[static_cast<std::uint8_t>(type)]
@@ -1725,12 +1753,12 @@ namespace {
 		auto t = associated_torrent().lock();
 		if (!t) return;
 		auto const& ti = t->torrent_file();
-		auto const& fs = ti.files();
+		auto const& fs = ti.layout();
 		auto const root = fs.root(req.file);
 
 		ptr = std::copy(root.begin(), root.end(), ptr);
 
-		TORRENT_ASSERT(validate_hash_request(req, t->torrent_file().files()));
+		TORRENT_ASSERT(validate_hash_request(req, t->torrent_file().layout()));
 
 		aux::write_uint32(req.base, ptr);
 		aux::write_uint32(req.index, ptr);
@@ -1744,7 +1772,7 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::outgoing_message))
 		{
-			peer_log(peer_log_alert::outgoing_message, "HASH_REQUEST"
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::hash_request
 				, "file: %d base: %d idx: %d cnt: %d proofs: %d"
 				, int(req.file), req.base, req.index, req.count, req.proof_layers);
 		}
@@ -1768,7 +1796,7 @@ namespace {
 		auto t = associated_torrent().lock();
 		if (!t) return;
 		auto const& ti = t->torrent_file();
-		auto const& fs = ti.files();
+		auto const& fs = ti.layout();
 		auto root = fs.root(req.file);
 
 		ptr = std::copy(root.begin(), root.end(), ptr);
@@ -1786,7 +1814,7 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::outgoing_message))
 		{
-			peer_log(peer_log_alert::outgoing_message, "HASHES"
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::hashes
 				, "file: %d base: %d idx: %d cnt: %d proofs: %d"
 				, static_cast<int>(req.file), req.base, req.index, req.count, req.proof_layers);
 		}
@@ -1818,7 +1846,7 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::outgoing_message))
 		{
-			peer_log(peer_log_alert::outgoing_message, "HASH_REJECT"
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::hash_reject
 				, "base: %d idx: %d cnt: %d proofs: %d"
 				, req.base, req.index, req.count, req.proof_layers);
 		}
@@ -1827,15 +1855,40 @@ namespace {
 		send_buffer(buf);
 	}
 
+	file_index_t bt_peer_connection::file_for_hash_response(file_storage const& fs,
+		sha256_hash const& root,
+		int const base,
+		int const index,
+		int const count,
+		int const proof_layers) const
+	{
+		auto const req = std::find_if(
+			m_hash_requests.begin(), m_hash_requests.end(), [&](hash_request const& r) {
+				return fs.root(r.file) == root && r.base == base && r.index == index
+					&& r.count == count && r.proof_layers == proof_layers;
+			});
+		if (req == m_hash_requests.end())
+			return fs.file_index_for_root(root);
+
+		// torrents where files with the same root differ in size are rejected
+		// when loaded. Requests from peers name only the root, so we couldn't
+		// tell which tree they refer to
+		TORRENT_ASSERT(fs.file_size(req->file) == fs.file_size(fs.file_index_for_root(root)));
+		return req->file;
+	}
+
 	void bt_peer_connection::maybe_send_hash_request()
 	{
 		if (is_disconnecting() || m_hash_requests.size() > 1) return;
 		if (!peer_info_struct()->protocol_v2) return;
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 
 		if (!t->valid_metadata()) return;
+		// there are no per-file merkle trees unless the torrent has a v2 info hash
+		if (!t->info_hash().has_v2())
+			return;
 
 		auto req = t->pick_hashes(this);
 		if (req.count > 0) write_hash_request(req);
@@ -1884,14 +1937,14 @@ namespace {
 			if (m_recv_buffer.packet_size() != 3)
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::incoming_message, "UPLOAD_ONLY"
+				peer_log(peer_log_alert::incoming_message, peer_log_alert::upload_only
 					, "ERROR: unexpected packet size: %d", m_recv_buffer.packet_size());
 #endif
 				return;
 			}
 			bool const ul = aux::read_uint8(recv_buffer) != 0;
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::incoming_message, "UPLOAD_ONLY"
+			peer_log(peer_log_alert::incoming_message, peer_log_alert::upload_only
 				, "%s", (ul?"true":"false"));
 #endif
 			set_upload_only(ul);
@@ -1905,14 +1958,14 @@ namespace {
 			if (m_recv_buffer.packet_size() != 3)
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::incoming_message, "SHARE_MODE"
+				peer_log(peer_log_alert::incoming_message, peer_log_alert::share_mode
 					, "ERROR: unexpected packet size: %d", m_recv_buffer.packet_size());
 #endif
 				return;
 			}
 			bool sm = aux::read_uint8(recv_buffer) != 0;
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::incoming_message, "SHARE_MODE"
+			peer_log(peer_log_alert::incoming_message, peer_log_alert::share_mode
 				, "%s", (sm?"true":"false"));
 #endif
 			set_share_mode(sm);
@@ -1924,7 +1977,7 @@ namespace {
 		{
 			if (!m_recv_buffer.packet_finished()) return;
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::incoming_message, "HOLEPUNCH");
+			peer_log(peer_log_alert::incoming_message, peer_log_alert::holepunch);
 #endif
 			on_holepunch();
 			return;
@@ -1936,7 +1989,7 @@ namespace {
 			if (m_recv_buffer.packet_size() != 6)
 			{
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::incoming_message, "DONT_HAVE"
+				peer_log(peer_log_alert::incoming_message, peer_log_alert::dont_have
 					, "ERROR: unexpected packet size: %d", m_recv_buffer.packet_size());
 #endif
 				return;
@@ -1948,7 +2001,7 @@ namespace {
 
 #ifndef TORRENT_DISABLE_LOGGING
 		if (m_recv_buffer.packet_finished())
-			peer_log(peer_log_alert::incoming_message, "EXTENSION_MESSAGE"
+			peer_log(peer_log_alert::incoming_message, peer_log_alert::extension_message
 				, "msg: %d size: %d", extended_id, m_recv_buffer.packet_size());
 #endif
 
@@ -1968,7 +2021,7 @@ namespace {
 	{
 		if (!m_recv_buffer.packet_finished()) return;
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 
 		span<char const> recv_buffer = m_recv_buffer.get();
@@ -1981,7 +2034,7 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log(peer_log_alert::info))
 			{
-				peer_log(peer_log_alert::info, "EXTENSION_MESSAGE"
+				peer_log(peer_log_alert::info, peer_log_alert::extension_message
 					, "invalid extended handshake. pos: %d %s"
 					, pos, print_error(ec).c_str());
 			}
@@ -1992,7 +2045,7 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::incoming_message))
 		{
-			peer_log(peer_log_alert::incoming_message, "EXTENDED_HANDSHAKE"
+			peer_log(peer_log_alert::incoming_message, peer_log_alert::extended_handshake
 				, "%s", print_entry(root, true).c_str());
 		}
 #endif
@@ -2014,16 +2067,22 @@ namespace {
 		// upload_only
 		if (bdecode_node const m = root.dict_find_dict("m"))
 		{
-			m_upload_only_id = std::uint8_t(m.dict_find_int_value("upload_only", 0));
-			m_holepunch_id = std::uint8_t(m.dict_find_int_value("ut_holepunch", 0));
-			m_dont_have_id = std::uint8_t(m.dict_find_int_value("lt_donthave", 0));
+			// extension message IDs are a single byte on the wire. An ID
+			// that doesn't fit is treated as the extension being disabled
+			auto const ext_id = [&m](string_view const name) {
+				std::int64_t const id = m.dict_find_int_value(name, 0);
+				return (id > 0 && id <= 255) ? std::uint8_t(id) : std::uint8_t(0);
+			};
+			m_upload_only_id = ext_id("upload_only");
+			m_holepunch_id = ext_id("ut_holepunch");
+			m_dont_have_id = ext_id("lt_donthave");
 		}
 
 		// there is supposed to be a remote listen port
-		int const listen_port = int(root.dict_find_int_value("p"));
-		if (listen_port > 0 && peer_info_struct() != nullptr)
+		std::int64_t const listen_port = root.dict_find_int_value("p");
+		if (listen_port > 0 && listen_port <= 65535 && peer_info_struct() != nullptr
+			&& t->update_peer_port(int(listen_port), peer_info_struct(), peer_info::incoming))
 		{
-			t->update_peer_port(listen_port, peer_info_struct(), peer_info::incoming);
 			received_listen_port();
 			if (is_disconnecting()) return;
 		}
@@ -2037,7 +2096,7 @@ namespace {
 		auto const client_info = root.dict_find_string_value("v");
 		if (!client_info.empty())
 		{
-			m_client_version = client_info.to_string();
+			m_client_version = std::string(client_info);
 			// the client name is supposed to be UTF-8
 			aux::verify_encoding(m_client_version);
 		}
@@ -2177,7 +2236,7 @@ namespace {
 			int const counter = (packet_type <= msg_dht_port)
 				? counters::num_incoming_choke + packet_type
 				: (packet_type <= msg_allowed_fast)
-				? counters::num_incoming_suggest + packet_type
+				? counters::num_incoming_suggest + packet_type - msg_suggest_piece
 				: counters::num_incoming_extended;
 
 			stats_counters().inc_stats_counter(counter);
@@ -2191,7 +2250,7 @@ namespace {
 		INVARIANT_CHECK;
 
 #if TORRENT_USE_ASSERTS && !defined TORRENT_DISABLE_SHARE_MODE
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(!t->share_mode());
 #endif
 
@@ -2216,7 +2275,7 @@ namespace {
 	{
 		INVARIANT_CHECK;
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		if (m_share_mode_id == 0) return;
 
 		char msg[7] = {0, 0, 0, 3, msg_extended};
@@ -2279,7 +2338,7 @@ namespace {
 		// know whether to send a have-all or have-none?
 		TORRENT_ASSERT(m_state >= state_t::read_peer_id);
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 		TORRENT_ASSERT(m_sent_handshake);
 		TORRENT_ASSERT(t->valid_metadata());
@@ -2288,7 +2347,7 @@ namespace {
 		if (t->super_seeding())
 		{
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "BITFIELD", "not sending bitfield, super seeding");
+			peer_log(peer_log_alert::info, peer_log_alert::bitfield, "not sending bitfield, super seeding");
 #endif
 			if (m_supports_fast) write_have_none();
 
@@ -2319,7 +2378,7 @@ namespace {
 		{
 			// don't send a bitfield if we don't have any pieces
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "BITFIELD", "not sending bitfield, have none");
+			peer_log(peer_log_alert::info, peer_log_alert::bitfield, "not sending bitfield, have none");
 #endif
 			m_sent_bitfield = true;
 			return;
@@ -2382,7 +2441,7 @@ namespace {
 				if (msg[5 + int(k) / CHAR_BIT] & (char_top_bit >> (k % CHAR_BIT))) bitfield_string[k] = '1';
 				else bitfield_string[k] = '0';
 			}
-			peer_log(peer_log_alert::outgoing_message, "BITFIELD"
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::bitfield
 				, "%s", bitfield_string.c_str());
 		}
 #endif
@@ -2403,7 +2462,7 @@ namespace {
 		entry handshake;
 		entry::dictionary_type& m = handshake["m"].dict();
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 
 		// if we're using a proxy, our listen port won't be useful
@@ -2516,7 +2575,7 @@ namespace {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (should_log(peer_log_alert::outgoing_message))
 		{
-			peer_log(peer_log_alert::outgoing_message, "EXTENDED_HANDSHAKE"
+			peer_log(peer_log_alert::outgoing_message, peer_log_alert::extended_handshake
 				, "%s", handshake.to_string(true).c_str());
 		}
 #endif
@@ -2616,7 +2675,7 @@ namespace {
 		TORRENT_ASSERT(m_sent_bitfield);
 		TORRENT_ASSERT(r.length >= 0);
 
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 
 	// the hash piece looks like this:
@@ -2636,14 +2695,10 @@ namespace {
 
 		send_buffer({msg, 13});
 
-		if (buffer.is_mutable())
-		{
-			append_send_buffer(std::move(buffer), r.length);
-		}
-		else
-		{
-			append_const_send_buffer(std::move(buffer), r.length);
-		}
+		// async_read() asks for disk_interface::force_copy whenever this
+		// connection transforms its send buffer in place, so this block is
+		// either exclusively ours to mutate or never written to
+		append_send_buffer(std::move(buffer), r.length);
 
 		m_payloads.emplace_back(send_buffer_size() - r.length, r.length);
 		setup_send();
@@ -2653,7 +2708,7 @@ namespace {
 		if (t->alerts().should_post<block_uploaded_alert>())
 		{
 			t->alerts().emplace_alert<block_uploaded_alert>(t->get_handle(),
-				remote(), pid(), r.start / t->block_size() , r.piece);
+				remote_endpoint(), pid(), r.start / t->block_size() , r.piece);
 		}
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
@@ -2686,7 +2741,7 @@ namespace {
 			int const consumed = m_enc_handler.decrypt(m_recv_buffer, bytes_transferred);
 #ifndef TORRENT_DISABLE_LOGGING
 			if (consumed + int(bytes_transferred) > 0)
-				peer_log(peer_log_alert::incoming_message, "ENCRYPTION"
+				peer_log(peer_log_alert::incoming_message, peer_log_alert::encryption
 					, "decrypted block s = %d", consumed + int(bytes_transferred));
 #endif
 			if (bytes_transferred == SIZE_MAX)
@@ -2750,7 +2805,7 @@ namespace {
 			rc4_decrypt(remaining);
 
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "ENCRYPTION"
+			peer_log(peer_log_alert::info, peer_log_alert::encryption
 				, "decrypted remaining %d bytes", int(remaining.size()));
 #endif
 		}
@@ -2772,7 +2827,7 @@ namespace {
 
 	void bt_peer_connection::on_receive_impl(std::size_t bytes_transferred)
 	{
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 
 		span<char const> recv_buffer = m_recv_buffer.get();
 
@@ -2798,11 +2853,15 @@ namespace {
 			if (is_disconnecting()) return;
 
 			// read dh key, generate shared secret
-			m_dh_key_exchange->compute_secret(
-				reinterpret_cast<std::uint8_t const*>(recv_buffer.data()));
+			if (!m_dh_key_exchange->compute_secret(
+					reinterpret_cast<std::uint8_t const*>(recv_buffer.data())))
+			{
+				disconnect(errors::invalid_encrypt_handshake, operation_t::encryption, peer_error);
+				return;
+			}
 
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "ENCRYPTION", "received DH key");
+			peer_log(peer_log_alert::info, peer_log_alert::encryption, "received DH key");
 #endif
 
 			// PadA/B can be a max of 512 bytes, and 20 bytes more for
@@ -2863,15 +2922,15 @@ namespace {
 
 				static char const req1[4] = {'r', 'e', 'q', '1'};
 				// compute synchash (hash('req1',S))
-				std::array<char, dh_key_len> const buffer = export_key(m_dh_key_exchange->get_secret());
+				std::array<char, dh_key_len> const& buffer = m_dh_key_exchange->get_secret();
 				hasher h(req1);
 				h.update(buffer);
-				m_sync_hash.reset(new sha1_hash(h.final()));
+				m_sync_hash = std::make_unique<sha1_hash>(h.final());
 
 #ifndef TORRENT_DISABLE_LOGGING
 				if (should_log(peer_log_alert::info))
 				{
-					peer_log(peer_log_alert::info, "ENCRYPTION"
+					peer_log(peer_log_alert::info, peer_log_alert::encryption
 						, "looking for synchash %s secret: %s"
 						, aux::to_hex(*m_sync_hash).c_str()
 						, aux::to_hex(buffer).c_str());
@@ -2905,7 +2964,7 @@ namespace {
 			{
 				int const bytes_processed = syncoffset + 20;
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "ENCRYPTION"
+				peer_log(peer_log_alert::info, peer_log_alert::encryption
 					, "sync point (hash) found at offset %d"
 					, m_sync_bytes_read + bytes_processed - 20);
 #endif
@@ -2942,7 +3001,7 @@ namespace {
 			TORRENT_ASSERT(!is_disconnecting());
 
 			sha1_hash ih(recv_buffer.data());
-			torrent const* ti = m_ses.find_encrypted_torrent(ih, m_dh_key_exchange->get_hash_xor_mask());
+			aux::torrent const* ti = m_ses.find_encrypted_torrent(ih, m_dh_key_exchange->get_hash_xor_mask());
 
 			if (ti)
 			{
@@ -2974,8 +3033,8 @@ namespace {
 				m_rc4 = init_pe_rc4_handler(m_dh_key_exchange->get_secret()
 					, associated_info_hash(), is_outgoing());
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "ENCRYPTION", "computed RC4 keys");
-				peer_log(peer_log_alert::info, "ENCRYPTION", "stream key found, torrent located");
+				peer_log(peer_log_alert::info, peer_log_alert::encryption, "computed RC4 keys");
+				peer_log(peer_log_alert::info, peer_log_alert::encryption, "stream key found, torrent located");
 #endif
 			}
 
@@ -2996,7 +3055,7 @@ namespace {
 			}
 
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "ENCRYPTION", "verification constant found");
+			peer_log(peer_log_alert::info, peer_log_alert::encryption, "verification constant found");
 #endif
 			m_state = state_t::read_pe_cryptofield;
 			m_recv_buffer.reset(4 + 2);
@@ -3060,7 +3119,7 @@ namespace {
 			{
 				int const bytes_processed = syncoffset + 8;
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "ENCRYPTION"
+				peer_log(peer_log_alert::info, peer_log_alert::encryption
 					, "sync point (verification constant) found at offset %d"
 					, m_sync_bytes_read + bytes_processed - 8);
 #endif
@@ -3099,7 +3158,7 @@ namespace {
 			std::uint32_t crypto_field = aux::read_uint32(recv_buffer);
 
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "ENCRYPTION", "crypto %s : [%s%s ]"
+			peer_log(peer_log_alert::info, peer_log_alert::encryption, "crypto %s : [%s%s ]"
 				, is_outgoing() ? "select" : "provide"
 				, (crypto_field & 1) ? " plaintext" : ""
 				, (crypto_field & 2) ? " rc4" : "");
@@ -3204,7 +3263,7 @@ namespace {
 				int const len_ia = aux::read_int16(recv_buffer);
 
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "ENCRYPTION", "len(IA) : %d", len_ia);
+				peer_log(peer_log_alert::info, peer_log_alert::encryption, "len(IA) : %d", len_ia);
 #endif
 				if (len_ia < 0 || len_ia > 68)
 				{
@@ -3251,7 +3310,7 @@ namespace {
 			rc4_decrypt(m_recv_buffer.mutable_buffer().first(m_recv_buffer.packet_size()));
 
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::info, "ENCRYPTION"
+			peer_log(peer_log_alert::info, peer_log_alert::encryption
 				, "decrypted ia : %d bytes", m_recv_buffer.packet_size());
 #endif
 
@@ -3293,7 +3352,7 @@ namespace {
 			{
 #if !defined TORRENT_DISABLE_ENCRYPTION
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "ENCRYPTION"
+				peer_log(peer_log_alert::info, peer_log_alert::encryption
 					, "unrecognized protocol header");
 #endif
 
@@ -3301,7 +3360,7 @@ namespace {
 				if (is_ssl(get_socket()))
 				{
 #ifndef TORRENT_DISABLE_LOGGING
-					peer_log(peer_log_alert::info, "ENCRYPTION"
+					peer_log(peer_log_alert::info, peer_log_alert::encryption
 						, "SSL peers are not allowed to use any other encryption");
 #endif
 					disconnect(errors::invalid_info_hash, operation_t::bittorrent, failure);
@@ -3328,7 +3387,7 @@ namespace {
 				}
 
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::info, "ENCRYPTION", "attempting encrypted connection");
+				peer_log(peer_log_alert::info, peer_log_alert::encryption, "attempting encrypted connection");
 #endif
 				m_state = state_t::read_pe_dhkey;
 				// we're "cutting" off 0 bytes from the receive buffer here
@@ -3360,7 +3419,7 @@ namespace {
 #endif
 
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::incoming_message, "HANDSHAKE", "BitTorrent protocol");
+				peer_log(peer_log_alert::incoming_message, peer_log_alert::handshake, "BitTorrent protocol");
 #endif
 			}
 
@@ -3388,7 +3447,7 @@ namespace {
 
 			if (should_log(peer_log_alert::incoming_message))
 			{
-				peer_log(peer_log_alert::incoming_message, "EXTENSIONS", "%s ext: %s%s%s%s"
+				peer_log(peer_log_alert::incoming_message, peer_log_alert::extensions, "%s ext: %s%s%s%s"
 					, extensions.c_str()
 					, (recv_buffer[7] & 0x01) ? "DHT " : ""
 					, (recv_buffer[7] & 0x04) ? "FAST " : ""
@@ -3409,24 +3468,23 @@ namespace {
 
 			t = associated_torrent().lock();
 
+			sha1_hash const peer_hash(recv_buffer.subspan(8, 20));
+
 			// ok, now we have got enough of the handshake. Is this connection
 			// attached to a torrent?
 			if (!t)
 			{
 				// now, we have to see if there's a torrent with the
 				// info_hash we got from the peer
-				sha1_hash info_hash;
-				std::copy(recv_buffer.begin() + 8, recv_buffer.begin() + 28
-					, info_hash.data());
-
-				attach_to_torrent(info_hash_t(info_hash));
+				attach_to_torrent(info_hash_t(peer_hash));
 				if (is_disconnecting()) return;
 
 				t = associated_torrent().lock();
 				TORRENT_ASSERT(t);
 
 				// this must go after the connection is attached to a torrent because that is what
-				// adds the peer info for incoming connections
+				// adds the peer info for incoming connections. The peer's own
+				// handshake overrides whatever gossip claimed about v2 support
 				if (recv_buffer[7] & 0x10)
 				{
 					if (t->valid_metadata() && !t->info_hash().has_v2())
@@ -3437,6 +3495,11 @@ namespace {
 					}
 					peer_info_struct()->protocol_v2 = true;
 				}
+				else if (!t->info_hash().has_v2()
+					|| peer_hash != t->info_hash().get(protocol_version::V2))
+				{
+					peer_info_struct()->protocol_v2 = false;
+				}
 			}
 			else
 			{
@@ -3444,25 +3507,29 @@ namespace {
 				// also check for all zero info hash in the torrent to make sure
 				// the client isn't attempting to use a protocol version the torrent
 				// doesn't support
-				if (std::equal(recv_buffer.begin() + 8, recv_buffer.begin() + 28
-					, t->info_hash().get(protocol_version::V2).data())
-					&& t->info_hash().has_v2())
+				if (t->info_hash().has_v2()
+					&& peer_hash == t->info_hash().get(protocol_version::V2))
 				{
 					peer_info_struct()->protocol_v2 = true;
 				}
-				else if (!std::equal(recv_buffer.begin() + 8, recv_buffer.begin() + 28
-						, associated_info_hash().data())
+				else if (peer_hash != associated_info_hash()
 					|| associated_info_hash().is_all_zeros())
 				{
 #ifndef TORRENT_DISABLE_LOGGING
-					peer_log(peer_log_alert::info, "ERROR", "received invalid info_hash");
+					peer_log(peer_log_alert::info, peer_log_alert::peer_error, "received invalid info_hash");
 #endif
 					disconnect(errors::invalid_info_hash, operation_t::bittorrent, failure);
 					return;
 				}
+				else
+				{
+					// the peer answered with the v1 hash, so whatever gossip
+					// claimed about v2 support was wrong
+					peer_info_struct()->protocol_v2 = false;
+				}
 
 #ifndef TORRENT_DISABLE_LOGGING
-				peer_log(peer_log_alert::incoming, "HANDSHAKE", "info_hash received");
+				peer_log(peer_log_alert::incoming, peer_log_alert::handshake, "info_hash received");
 #endif
 			}
 
@@ -3505,7 +3572,7 @@ namespace {
 				for (int i = 0; i != 20; ++i)
 					ascii_pid[i] = (is_print(recv_buffer[i])) ? recv_buffer[i] : '.';
 
-				peer_log(peer_log_alert::incoming, "HANDSHAKE", "received peer_id: %s client: %s ascii: \"%s\""
+				peer_log(peer_log_alert::incoming, peer_log_alert::handshake, "received peer_id: %s client: %s ascii: \"%s\""
 					, hex_pid, identify_client(peer_id(recv_buffer.data())).c_str(), ascii_pid);
 			}
 #endif
@@ -3513,25 +3580,28 @@ namespace {
 			std::copy(recv_buffer.begin(), recv_buffer.begin() + 20, pid.data());
 
 			// now, let's see if this connection should be closed
-			peer_connection* p = t->find_peer(pid);
-			if (p)
+			if (!t->settings().get_bool(settings_pack::allow_multiple_connections_per_pid))
 			{
-				TORRENT_ASSERT(p->pid() == pid);
-				// we found another connection with the same peer-id
-				// which connection should be closed in order to be
-				// sure that the other end closes the same connection?
-				// the peer with greatest peer-id is the one allowed to
-				// initiate connections. So, if our peer-id is greater than
-				// the others, we should close the incoming connection,
-				// if not, we should close the outgoing one.
-				if ((pid < m_our_peer_id) == is_outgoing())
+				peer_connection* p = t->find_peer(pid);
+				if (p)
 				{
-					p->disconnect(errors::duplicate_peer_id, operation_t::bittorrent);
-				}
-				else
-				{
-					disconnect(errors::duplicate_peer_id, operation_t::bittorrent);
-					return;
+					TORRENT_ASSERT(p->pid() == pid);
+					// we found another connection with the same peer-id
+					// which connection should be closed in order to be
+					// sure that the other end closes the same connection?
+					// the peer with greatest peer-id is the one allowed to
+					// initiate connections. So, if our peer-id is greater than
+					// the others, we should close the incoming connection,
+					// if not, we should close the outgoing one.
+					if ((pid < m_our_peer_id) == is_outgoing())
+					{
+						p->disconnect(errors::duplicate_peer_id, operation_t::bittorrent);
+					}
+					else
+					{
+						disconnect(errors::duplicate_peer_id, operation_t::bittorrent);
+						return;
+					}
 				}
 			}
 
@@ -3568,7 +3638,7 @@ namespace {
 			if (m_supports_extensions) write_extensions();
 
 #ifndef TORRENT_DISABLE_LOGGING
-			peer_log(peer_log_alert::incoming_message, "HANDSHAKE", "connection ready");
+			peer_log(peer_log_alert::incoming_message, peer_log_alert::handshake, "connection ready");
 #endif
 			// consider this a successful connection, reset the failcount
 			if (peer_info_struct())
@@ -3606,6 +3676,14 @@ namespace {
 					// in case it's interested.
 					maybe_unchoke_this_peer();
 				}
+#if TORRENT_USE_RTC
+				// WebTorrent JavaScript implementation might not send interested message at connection
+				if(pid[0] == '-' && pid[1] == 'W' && (pid[2] == 'W' || pid[2] == 'D'))
+				{
+					// This is WebTorrent or WebTorrent Desktop, simulate INTERESTED message
+					incoming_interested();
+				}
+#endif
 			}
 
 			m_state = state_t::read_packet_size;
@@ -3707,14 +3785,16 @@ namespace {
 	bt_peer_connection::hit_send_barrier(
 		span<span<char>> iovec)
 	{
-		int next_barrier;
-		span<span<char const>> out_iovec;
-		std::tie(next_barrier, out_iovec) = m_enc_handler.encrypt(iovec);
+		auto const [next_barrier, out_iovec] = m_enc_handler.encrypt(iovec);
 #ifndef TORRENT_DISABLE_LOGGING
 		if (next_barrier != 0)
-			peer_log(peer_log_alert::outgoing, "SEND_BARRIER"
+			peer_log(peer_log_alert::outgoing, peer_log_alert::send_barrier
 				, "encrypted block s = %d", next_barrier);
 #endif
+		// encrypt() retires the last barrier once a bounded encrypted run has
+		// been consumed, which is the other way this connection stops mutating
+		// its send buffer
+		m_mutates_send_buffer = m_enc_handler.mutates_send_buffer();
 		return std::make_tuple(next_barrier, out_iovec);
 	}
 #endif
@@ -3772,7 +3852,7 @@ namespace {
 
 		if (amount_payload > 0)
 		{
-			std::shared_ptr<torrent> t = associated_torrent().lock();
+			auto t = associated_torrent().lock();
 			TORRENT_ASSERT(t);
 			if (t) t->update_last_upload();
 		}
@@ -3781,7 +3861,7 @@ namespace {
 #if TORRENT_USE_INVARIANT_CHECKS
 	void bt_peer_connection::check_invariant() const
 	{
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 
 #if !defined TORRENT_DISABLE_ENCRYPTION
 		TORRENT_ASSERT( (bool(m_state != state_t::read_pe_dhkey) || m_dh_key_exchange.get())

@@ -20,6 +20,7 @@ see LICENSE file.
 #include "libtorrent/string_view.hpp"
 #include "libtorrent/session_params.hpp" // for disk_io_constructor_type
 #include "libtorrent/aux_/vector.hpp"
+#include "libtorrent/aux_/ceil_div.hpp"
 #include "libtorrent/aux_/path.hpp" // for combine_path etc.
 #include "libtorrent/fwd.hpp"
 #include "libtorrent/aux_/throw.hpp"
@@ -28,6 +29,10 @@ see LICENSE file.
 #include <vector>
 #include <string>
 #include <utility>
+
+#if TORRENT_ABI_VERSION < 4
+#include <optional>
+#endif
 
 // OVERVIEW
 //
@@ -56,12 +61,10 @@ see LICENSE file.
 //
 // .. code:: c++
 //
-//	file_storage fs;
+//	// recursively create a list of all files in the directory
+//	auto fs = list_files("./my_torrent");
 //
-//	// recursively adds files in directories
-//	add_files(fs, "./my_torrent");
-//
-//	create_torrent t(fs);
+//	create_torrent t(std::move(fs));
 //	t.add_tracker("http://my.tracker.com/announce");
 //	t.set_creator("libtorrent example");
 //
@@ -78,8 +81,47 @@ see LICENSE file.
 //
 namespace libtorrent {
 
+TORRENT_VERSION_NAMESPACE_4
+
 	// hidden
 	using create_flags_t = flags::bitfield_flag<std::uint32_t, struct create_flags_tag>;
+
+	// This represents one file in the torrent file to be created
+	struct TORRENT_EXPORT create_file_entry
+	{
+		// construct a file entry for the file at relative path ``fn``
+		// with size ``sz``.
+		// ``f`` is the set of file flags that applies to the file, see file_flags_t.
+		// ``ts`` is an optional modification time (0 to omit).
+		// ``sl`` is the symlink target, only used when ``f`` includes the symlink
+		// flag. Symlinks are only allowed to target other files or directories
+		// in the torrent.
+		create_file_entry(std::string fn, std::int64_t const sz
+			, file_flags_t const f = {}, std::time_t const ts = 0, std::string sl = {})
+			: filename(std::move(fn))
+			, size(sz)
+			, flags(f)
+			, mtime(ts)
+			, symlink(std::move(sl))
+		{}
+
+		// the path and name of the file. The path is relative to the root of
+		// the torrent file.
+		std::string filename;
+
+		// the size of the file
+		std::int64_t size;
+
+		// bitmask of ``file_flags_t`` (pad-file, hidden, executable,
+		// symlink) for this file.
+		file_flags_t flags;
+
+		// optional modification time of the file. 0 means "do not record".
+		std::time_t mtime;
+
+		// the link target, only considered if the symlink flag is set
+		std::string symlink;
+	};
 
 	// This class holds state for creating a torrent. After having added
 	// all information to it, call create_torrent::generate() to generate
@@ -97,11 +139,11 @@ namespace libtorrent {
 		// files, to keep the impact down for clients that don't support
 		// them.
 		// incompatible with v2 metadata, ignored
-		TORRENT_DEPRECATED static constexpr create_flags_t optimize_alignment = 0_bit;
+		TORRENT_DEPRECATED static inline constexpr create_flags_t optimize_alignment = 0_bit;
 #endif
 #if TORRENT_ABI_VERSION == 1
 		// same as optimize_alignment, for backwards compatibility
-		TORRENT_DEPRECATED static constexpr create_flags_t optimize = 0_bit;
+		TORRENT_DEPRECATED static inline constexpr create_flags_t optimize = 0_bit;
 #endif
 
 #if TORRENT_ABI_VERSION <= 2
@@ -114,7 +156,7 @@ namespace libtorrent {
 		// and should be saved off separately. It is accessed through the
 		// create_torrent::merkle_tree() function.
 		// support for BEP 30 merkle torrents has been removed
-		TORRENT_DEPRECATED static constexpr create_flags_t merkle = 1_bit;
+		TORRENT_DEPRECATED static inline constexpr create_flags_t merkle = 1_bit;
 #endif
 
 		// This will include the file modification time as part of the torrent.
@@ -123,13 +165,13 @@ namespace libtorrent {
 		// yield the same info-hash. If the files have different modification times,
 		// with this option enabled, you would get different info-hashes for the
 		// files.
-		static constexpr create_flags_t modification_time = 2_bit;
+		static inline constexpr create_flags_t modification_time = 2_bit;
 
 		// If this flag is set, files that are symlinks get a symlink attribute
 		// set on them and their data will not be included in the torrent. This
 		// is useful if you need to reconstruct a file hierarchy which contains
 		// symlinks.
-		static constexpr create_flags_t symlinks = 3_bit;
+		static inline constexpr create_flags_t symlinks = 3_bit;
 
 		// to create a torrent that can be updated via a *mutable torrent*
 		// (see `BEP 38`_). This also needs to be enabled for torrents that update
@@ -137,36 +179,36 @@ namespace libtorrent {
 #if TORRENT_ABI_VERSION <= 2
 		// BEP 52 requires files to be piece aligned so all torrents are now compatible
 		// with BEP 38
-		TORRENT_DEPRECATED static constexpr create_flags_t mutable_torrent_support = 4_bit;
+		TORRENT_DEPRECATED static inline constexpr create_flags_t mutable_torrent_support = 4_bit;
 #endif
 
 		// Do not generate v1 metadata. The resulting torrent will only be usable by
 		// clients which support v2. This requires setting all v2 hashes, with
 		// set_hash2() before calling generate(). Setting v1 hashes (with
 		// set_hash()) is an error with this flag set.
-		static constexpr create_flags_t v2_only = 5_bit;
+		static inline constexpr create_flags_t v2_only = 5_bit;
 
 		// do not generate v2 metadata or enforce v2 alignment and padding rules
 		// this is mainly for tests, not recommended for production use. This
 		// requires setting all v1 hashes, with set_hash(), before calling
 		// generate(). Setting v2 hashes (with set_hash2()) is an error with
 		// this flag set.
-		static constexpr create_flags_t v1_only = 6_bit;
+		static inline constexpr create_flags_t v1_only = 6_bit;
 
 		// This flag only affects v1-only torrents, and is only relevant
 		// together with the v1_only_flag. This flag will force the
 		// same file order and padding as a v2 (or hybrid) torrent would have.
 		// It has the effect of ordering files and inserting pad files to align
 		// them with piece boundaries.
-		static constexpr create_flags_t canonical_files = 7_bit;
+		static inline constexpr create_flags_t canonical_files = 7_bit;
 
-		// passing this flag to add_files() will ignore file attributes (such as
+		// passing this flag to list_files() will ignore file attributes (such as
 		// executable or hidden) when adding the files to the file storage.
 		// Since not all filesystems and operating systems support all file
 		// attributes the resulting torrent may differ depending on where it's
 		// created. If it's important for torrents to be created consistently
 		// across systems, this flag should be set.
-		static constexpr create_flags_t no_attributes = 8_bit;
+		static inline constexpr create_flags_t no_attributes = 8_bit;
 
 		// this flag enforces the file layout to be canonical according to the
 		// bittorrent v2 specification (just like the ``canonical_files`` flag)
@@ -175,7 +217,7 @@ namespace libtorrent {
 		// This behavior deviates from the specification but was the way
 		// libtorrent created torrents in version up to and including 2.0.7.
 		// This flag is here for backwards compatibility.
-		static constexpr create_flags_t canonical_files_no_tail_padding = 9_bit;
+		static inline constexpr create_flags_t canonical_files_no_tail_padding = 9_bit;
 
 		// hidden
 		static constexpr create_flags_t allow_odd_piece_size = 31_bit;
@@ -189,9 +231,27 @@ namespace libtorrent {
 		// The ``flags`` arguments specifies options for the torrent creation. It can
 		// be any combination of the flags defined by create_flags_t.
 		//
+		// The ``files`` argument is a list of all files to be included in the
+		// torrent file. If it has more than one file in it, all files must
+		// share a common root directory (which will be the name of the
+		// torrent).
+		//
+		// If ``files`` has a single file without any directory component (i.e.
+		// just a filename) it will create a single file torrent. If it has a
+		// directory path, it will create a multi-file torrent with a single
+		// file. This is in order to preserve the directory path.
+		//
+		// deprecated overloads
+		// ....................
+		//
+		// There are two deprecated constructors that take a file_storage object
+		// and a torrent_info object respectively.
+		//
 		// The file_storage (``fs``) parameter defines the files, sizes and
 		// their properties for the torrent to be created. Set this up first,
-		// before passing it to the create_torrent constructor.
+		// before passing it to the create_torrent constructor. Instead of using
+		// this overload, consider using the overload taking a vector of
+		// create_file_entry objects instead. It is more efficient.
 		//
 		// The overload that takes a ``torrent_info`` object will make a verbatim
 		// copy of its info dictionary (to preserve the info-hash). The copy of
@@ -205,15 +265,20 @@ namespace libtorrent {
 		// 	The file_storage and torrent_info objects must stay alive for the
 		// 	entire duration of the create_torrent object.
 		//
+		explicit create_torrent(std::vector<create_file_entry> files, int piece_size = 0
+			, create_flags_t flags = {});
+#if TORRENT_ABI_VERSION < 4
+		TORRENT_DEPRECATED
 		explicit create_torrent(file_storage& fs, int piece_size = 0
 			, create_flags_t flags = {});
+		TORRENT_DEPRECATED
 		explicit create_torrent(torrent_info const& ti);
+#endif
 
 #if TORRENT_ABI_VERSION <= 2
 		TORRENT_DEPRECATED
 		explicit create_torrent(file_storage& fs, int piece_size
-			, int, create_flags_t flags = {}, int = -1)
-			: create_torrent(fs, piece_size, flags) {}
+			, int, create_flags_t flags = {}, int = -1);
 #endif
 
 		// internal
@@ -246,9 +311,15 @@ namespace libtorrent {
 		entry generate() const;
 		std::vector<char> generate_buf() const;
 
+#if TORRENT_ABI_VERSION < 4
 		// returns an immutable reference to the file_storage used to create
 		// the torrent from.
-		file_storage const& files() const { return m_files; }
+		TORRENT_DEPRECATED
+		file_storage const& files() const;
+#endif
+
+		// internal
+		aux::vector<create_file_entry, file_index_t> const& file_list() const { return m_files; }
 
 		// Sets the comment for the torrent. The string ``str`` should be utf-8 encoded.
 		// The comment in a torrent file is optional.
@@ -305,10 +376,12 @@ namespace libtorrent {
 		// content as the file of the torrent. For a multi-file torrent, it should point to
 		// a directory containing a directory with the same name as this torrent, and all the
 		// files of the torrent in it.
-		//
-		// The second function, ``add_http_seed()`` adds an HTTP seed instead.
 		void add_url_seed(string_view url);
+
+#if TORRENT_ABI_VERSION < 4
+		TORRENT_DEPRECATED
 		void add_http_seed(string_view url);
+#endif
 
 		// This adds a DHT node to the torrent. This especially useful if you're creating a
 		// tracker less torrent. It can be used by clients to bootstrap their DHT node from.
@@ -340,38 +413,58 @@ namespace libtorrent {
 		void set_priv(bool p) { m_private = p; }
 		bool priv() const { return m_private; }
 
+		// query which protocol versions will be written by this
+		// builder. ``is_v2_only()`` returns true if no v1 info dict
+		// will be written; ``is_v1_only()`` returns true if no v2
+		// file tree will be written. A torrent that is neither
+		// v1-only nor v2-only is a hybrid v1+v2 torrent.
 		bool is_v2_only() const { return m_v2_only; }
 		bool is_v1_only() const { return m_v1_only; }
 
 		// returns the number of pieces in the associated file_storage object.
-		int num_pieces() const { return m_files.num_pieces(); }
+		int num_pieces() const { return m_num_pieces; }
 
-		piece_index_t end_piece() const { return m_files.end_piece(); }
+		// one past-the-end piece index
+		piece_index_t end_piece() const { return piece_index_t(m_num_pieces); }
 
 		// all piece indices in the torrent to be created
 		index_range<piece_index_t> piece_range() const noexcept
 		{ return {piece_index_t{0}, end_piece()}; }
 
-		file_index_t end_file() const { return m_files.end_file(); }
+		// one past-the-end file index
+		file_index_t end_file() const { return file_index_t{int(m_files.size())}; }
 
 		// all file indices in the torrent to be created
 		index_range<file_index_t> file_range() const noexcept
-		{ return m_files.file_range(); }
+		{ return {file_index_t{0}, end_file()}; }
+
+		// returns a reference to the create_file_entry at the given file index.
+		// Note that this is not necessarily the same entries passed into the
+		// constructor, since the layout may have been canonicalized. e.g. file
+		// order and padding may have changed.
+		create_file_entry const& file_at(file_index_t f) const
+		{ return m_files[f]; }
 
 		// for v2 and hybrid torrents only, the pieces in the
 		// specified file, specified as delta from the first piece in the file.
 		// i.e. the first index is 0.
 		index_range<piece_index_t::diff_type> file_piece_range(file_index_t f)
-		{ return m_files.file_piece_range(f); }
+		{
+			TORRENT_ASSERT_PRECOND(f >= file_index_t{0});
+			TORRENT_ASSERT_PRECOND(f < m_files.end_index());
+			using t = piece_index_t::diff_type;
+			return {t{0},
+				t{static_cast<int>(aux::ceil_div(m_files[f].size, std::int64_t(m_piece_length)))}};
+		}
 
 		// the total number of bytes of all files and pad files
-		std::int64_t total_size() const { return m_files.total_size(); }
+		std::int64_t total_size() const { return m_total_size; }
 
 		// ``piece_length()`` returns the piece size of all pieces but the
 		// last one. ``piece_size()`` returns the size of the specified piece.
 		// these functions are just forwarding to the associated file_storage.
-		int piece_length() const { return m_files.piece_length(); }
-		int piece_size(piece_index_t i) const { return m_files.piece_size(i); }
+		int piece_length() const { return m_piece_length; }
+		int piece_size(piece_index_t i) const;
 
 #if TORRENT_ABI_VERSION <= 2
 		// support for BEP 30 merkle torrents has been removed
@@ -397,25 +490,41 @@ namespace libtorrent {
 
 	private:
 
-		file_storage const& m_files;
+		aux::vector<create_file_entry, file_index_t> m_files;
+
+		std::int64_t m_total_size;
+
+		int m_piece_length;
+
+		int m_num_pieces;
+
+		std::string m_name;
+
+#if TORRENT_ABI_VERSION < 4
 		// if m_info_dict is initialized, it is
 		// used instead of m_files to generate
 		// the info dictionary
 		entry m_info_dict;
+#endif
 
 		// the URLs to the trackers
 		std::vector<std::pair<std::string, int>> m_urls;
 
 		std::vector<std::string> m_url_seeds;
-		std::vector<std::string> m_http_seeds;
 
 		aux::vector<sha1_hash, piece_index_t> m_piece_hash;
 
+#if TORRENT_ABI_VERSION < 4
 		// leave this here for now, to preserve ABI between building with
 		// deprecated functions and without
 		aux::vector<sha1_hash, file_index_t> m_filehashes;
 
-		mutable aux::vector<sha256_hash, file_index_t> m_fileroots;
+		// this is here to support the (deprecated) API of asking the
+		// create_torrent object for the file storage.
+		// it's create on demand, that's why it's mutable
+		mutable std::optional<file_storage> m_file_storage_compat;
+#endif
+
 		aux::vector<aux::vector<sha256_hash, piece_index_t::diff_type>, file_index_t> m_file_piece_hash;
 
 		std::vector<sha1_hash> m_similar;
@@ -466,6 +575,8 @@ namespace libtorrent {
 		bool m_v1_only:1;
 	};
 
+TORRENT_VERSION_NAMESPACE_4_END
+
 namespace aux {
 	inline void nop(piece_index_t) {}
 }
@@ -489,10 +600,19 @@ namespace aux {
 	//
 	// The ``flags`` argument should be the same as the flags passed to the `create_torrent`_
 	// constructor.
+	TORRENT_EXPORT std::vector<create_file_entry> list_files(std::string const& file
+		, std::function<bool(std::string)> p, create_flags_t flags = {});
+	TORRENT_EXPORT std::vector<create_file_entry> list_files(std::string const& file
+		, create_flags_t flags = {});
+
+#if TORRENT_ABI_VERSION < 4
+	TORRENT_DEPRECATED
 	TORRENT_EXPORT void add_files(file_storage& fs, std::string const& file
 		, std::function<bool(std::string)> p, create_flags_t flags = {});
+	TORRENT_DEPRECATED
 	TORRENT_EXPORT void add_files(file_storage& fs, std::string const& file
 		, create_flags_t flags = {});
+#endif
 
 	// This function will assume that the files added to the torrent file exists at path
 	// ``p``, read those files and hash the content and set the hashes in the ``create_torrent``
@@ -511,10 +631,10 @@ namespace aux {
 	TORRENT_EXPORT void set_piece_hashes(create_torrent& t, std::string const& p
 		, std::function<void(piece_index_t)> const& f, error_code& ec);
 	TORRENT_EXPORT void set_piece_hashes(create_torrent& t, std::string const& p
-		, settings_interface const& settings
+		, settings_pack const& settings
 		, std::function<void(piece_index_t)> const& f, error_code& ec);
 	TORRENT_EXPORT void set_piece_hashes(create_torrent& t, std::string const& p
-		, settings_interface const& settings, disk_io_constructor_type disk_io
+		, settings_pack const& settings, disk_io_constructor_type disk_io
 		, std::function<void(piece_index_t)> const& f, error_code& ec);
 	inline void set_piece_hashes(create_torrent& t, std::string const& p, error_code& ec)
 	{
@@ -535,7 +655,7 @@ namespace aux {
 		if (ec) aux::throw_ex<system_error>(ec);
 	}
 	inline void set_piece_hashes(create_torrent& t, std::string const& p
-		, settings_interface const& settings
+		, settings_pack const& settings
 		, std::function<void(piece_index_t)> const& f)
 	{
 		error_code ec;
@@ -545,8 +665,12 @@ namespace aux {
 #endif
 
 namespace aux {
-	TORRENT_EXTRA_EXPORT file_flags_t get_file_attributes(std::string const& p);
-	TORRENT_EXTRA_EXPORT std::string get_symlink_path(std::string const& p);
+	TORRENT_EXTRA_EXPORT std::string get_symlink_path(std::string const& p, error_code& ec);
+
+	TORRENT_EXTRA_EXPORT
+	std::tuple<aux::vector<create_file_entry, file_index_t>, std::int64_t>
+	canonicalize(aux::vector<create_file_entry, file_index_t> files, int piece_length
+		, bool backwards_compatible);
 }
 
 }

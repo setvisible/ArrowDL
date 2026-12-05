@@ -31,14 +31,13 @@ POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include "libtorrent/aux_/hasher512.hpp"
-#include "libtorrent/error_code.hpp"
 #include "libtorrent/assert.hpp"
-#include "libtorrent/aux_/ssl.hpp"
 
-#include "libtorrent/aux_/disable_deprecation_warnings_push.hpp"
+#if defined TORRENT_USE_LIBCRYPTO
+#include <openssl/opensslv.h> // for OPENSSL_VERSION_NUMBER
+#endif
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
 
 	hasher512::hasher512()
 	{
@@ -49,7 +48,8 @@ namespace aux {
 #elif TORRENT_USE_CNG
 #elif TORRENT_USE_CRYPTOAPI_SHA_512
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA512_Init(&m_context);
+		m_context = EVP_MD_CTX_new();
+		EVP_DigestInit_ex(m_context, EVP_sha512(), nullptr);
 #else
 		SHA512_init(&m_context);
 #endif
@@ -74,9 +74,39 @@ namespace aux {
 		gcry_md_copy(&m_context, h.m_context);
 		return *this;
 	}
+#elif defined TORRENT_USE_LIBCRYPTO
+	hasher512::hasher512(hasher512 const& h)
+		: hasher512()
+	{
+		EVP_MD_CTX_copy_ex(m_context, h.m_context);
+	}
+
+	hasher512& hasher512::operator=(hasher512 const& h) &
+	{
+		if (this == &h) return *this;
+		EVP_MD_CTX_copy_ex(m_context, h.m_context);
+		return *this;
+	}
 #else
 	hasher512::hasher512(hasher512 const&) = default;
 	hasher512& hasher512::operator=(hasher512 const&) & = default;
+#endif
+
+#if defined TORRENT_USE_LIBCRYPTO
+	hasher512::hasher512(hasher512&& h) noexcept
+	{
+		std::swap(m_context, h.m_context);
+	}
+
+	hasher512& hasher512::operator=(hasher512&& h) & noexcept
+	{
+		if (this == &h) return *this;
+		std::swap(m_context, h.m_context);
+		return *this;
+	}
+#else
+	hasher512::hasher512(hasher512&&) noexcept = default;
+	hasher512& hasher512::operator=(hasher512&&) & noexcept = default;
 #endif
 
 	hasher512& hasher512::update(span<char const> data)
@@ -91,7 +121,7 @@ namespace aux {
 #elif TORRENT_USE_CRYPTOAPI_SHA_512
 		m_context.update(data);
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA512_Update(&m_context, reinterpret_cast<unsigned char const*>(data.data())
+		EVP_DigestUpdate(m_context, reinterpret_cast<unsigned char const*>(data.data())
 			, static_cast<std::size_t>(data.size()));
 #else
 		SHA512_update(&m_context, reinterpret_cast<unsigned char const*>(data.data())
@@ -113,7 +143,7 @@ namespace aux {
 #elif TORRENT_USE_CRYPTOAPI_SHA_512
 		m_context.get_hash(digest.data(), digest.size());
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA512_Final(reinterpret_cast<unsigned char*>(digest.data()), &m_context);
+		EVP_DigestFinal_ex(m_context, reinterpret_cast<unsigned char*>(digest.data()), nullptr);
 #else
 		SHA512_final(reinterpret_cast<unsigned char*>(digest.data()), &m_context);
 #endif
@@ -131,22 +161,19 @@ namespace aux {
 #elif TORRENT_USE_CRYPTOAPI_SHA_512
 		m_context.reset();
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA512_Init(&m_context);
+		EVP_DigestInit_ex(m_context, EVP_sha512(), nullptr);
 #else
 		SHA512_init(&m_context);
 #endif
 	}
 
-#if defined TORRENT_USE_LIBGCRYPT
 	hasher512::~hasher512()
 	{
+#if defined TORRENT_USE_LIBGCRYPT
 		gcry_md_close(m_context);
-	}
-#else
-	hasher512::~hasher512() = default;
+#elif defined TORRENT_USE_LIBCRYPTO
+		if (m_context) EVP_MD_CTX_free(m_context);
 #endif
+	}
 
 }
-}
-
-#include "libtorrent/aux_/disable_warnings_pop.hpp"

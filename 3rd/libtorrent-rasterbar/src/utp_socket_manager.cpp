@@ -17,15 +17,14 @@ see LICENSE file.
 #include "libtorrent/aux_/socket_io.hpp"
 #include "libtorrent/socket.hpp" // for TORRENT_HAS_DONT_FRAGMENT
 #include "libtorrent/aux_/ip_helpers.hpp" // for is_teredo
-#include "libtorrent/random.hpp"
+#include "libtorrent/aux_/random.hpp"
 #include "libtorrent/performance_counters.hpp"
 #include "libtorrent/aux_/time.hpp" // for aux::time_now()
 #include "libtorrent/span.hpp"
 
 // #define TORRENT_DEBUG_MTU 1135
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
 
 	utp_socket_manager::utp_socket_manager(
 		send_fun_t send_fun
@@ -184,10 +183,10 @@ namespace aux {
 			utp_stream* str = nullptr;
 #ifdef TORRENT_SSL_PEERS
 			if (is_ssl(c))
-				str = &boost::get<ssl_stream<utp_stream>>(c).next_layer();
+				str = &std::get<ssl_stream<utp_stream>>(c).next_layer();
 			else
 #endif
-				str = boost::get<utp_stream>(&c);
+				str = std::get_if<utp_stream>(&c);
 
 			TORRENT_ASSERT(str);
 			int const mtu = mtu_for_dest(ep.address());
@@ -216,16 +215,23 @@ namespace aux {
 		m_stalled_sockets.push_back(s);
 	}
 
-	void utp_socket_manager::writable()
+	void utp_socket_manager::writable(std::weak_ptr<utp_socket_interface> sock)
 	{
-		if (!m_stalled_sockets.empty())
+		if (m_stalled_sockets.empty())
+			return;
+
+		auto const iface = sock.lock();
+		m_temp_sockets.clear();
+		m_stalled_sockets.swap(m_temp_sockets);
+		for (auto const& s : m_temp_sockets)
 		{
-			m_temp_sockets.clear();
-			m_stalled_sockets.swap(m_temp_sockets);
-			for (auto const &s : m_temp_sockets)
+			// sockets on other interfaces are still blocked
+			if (s->m_sock.lock() != iface)
 			{
-				s->writable();
+				m_stalled_sockets.push_back(s);
+				continue;
 			}
+			s->writable();
 		}
 	}
 
@@ -242,7 +248,7 @@ namespace aux {
 		{
 			m_temp_sockets.clear();
 			m_drained_event.swap(m_temp_sockets);
-			for (auto const &s : m_temp_sockets)
+			for (auto const& s : m_temp_sockets)
 				s->socket_drained();
 		}
 	}
@@ -313,9 +319,8 @@ namespace aux {
 			recv_id = send_id - 1;
 		}
 		auto impl = std::make_unique<utp_socket_impl>(recv_id, send_id, str, *this);
-		auto const ret = impl.get();
+		auto* const ret = impl.get();
 		m_utp_sockets.emplace(recv_id, std::move(impl));
 		return ret;
 	}
-}
 }

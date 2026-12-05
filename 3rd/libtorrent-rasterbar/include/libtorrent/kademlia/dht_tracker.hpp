@@ -39,8 +39,7 @@ namespace aux {
 }
 }
 
-namespace libtorrent {
-namespace dht {
+namespace libtorrent::dht {
 
 	struct TORRENT_EXTRA_EXPORT dht_tracker final
 		: socket_manager
@@ -48,7 +47,7 @@ namespace dht {
 	{
 		using send_fun_t = std::function<void(
 			aux::listen_socket_handle const&, udp::endpoint const&
-			, span<char const>, error_code&, udp_send_flags_t)>;
+			, span<char const>, error_code&, aux::udp_send_flags_t)>;
 
 		dht_tracker(dht_observer* observer
 			, io_context& ios
@@ -154,7 +153,7 @@ namespace dht {
 			tracker_node(tracker_node&&) = delete;
 
 			node dht;
-			deadline_timer connection_timer;
+			aux::deadline_timer connection_timer;
 		};
 		using tracker_nodes_t = std::map<aux::listen_socket_handle, tracker_node>;
 
@@ -165,7 +164,7 @@ namespace dht {
 		void refresh_timeout(error_code const& e);
 		void refresh_key(error_code const& e);
 		void update_storage_node_ids();
-		node* get_node(node_id const& id, std::string const& family_name);
+		node* get_node(node_id const& id, string_view family_name);
 
 		// implements socket_manager
 		bool has_quota() override;
@@ -186,8 +185,8 @@ namespace dht {
 		std::vector<char> m_send_buf;
 		dos_blocker m_blocker;
 
-		deadline_timer m_key_refresh_timer;
-		deadline_timer m_refresh_timer;
+		aux::deadline_timer m_key_refresh_timer;
+		aux::deadline_timer m_refresh_timer;
 		aux::session_settings const& m_settings;
 
 		bool m_running;
@@ -201,7 +200,6 @@ namespace dht {
 
 		io_context& m_ioc;
 	};
-} // namespace dht
-} // namespace libtorrent
+} // namespace libtorrent::dht
 
 #endif

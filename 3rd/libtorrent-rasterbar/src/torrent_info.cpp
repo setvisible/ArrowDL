@@ -21,12 +21,10 @@ see LICENSE file.
 #include "libtorrent/aux_/open_mode.hpp"
 #include "libtorrent/aux_/utf8.hpp"
 #include "libtorrent/time.hpp"
-#include "libtorrent/random.hpp"
+#include "libtorrent/aux_/random.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
 #include "libtorrent/aux_/escape_string.hpp" // maybe_url_encode
-#include "libtorrent/aux_/merkle.hpp" // for merkle_*
 #include "libtorrent/aux_/throw.hpp"
-#include "libtorrent/add_torrent_params.hpp"
 #include "libtorrent/magnet_uri.hpp"
 #include "libtorrent/announce_entry.hpp"
 #include "libtorrent/hex.hpp" // to_hex
@@ -34,10 +32,12 @@ see LICENSE file.
 #include "libtorrent/aux_/file_pointer.hpp"
 #include "libtorrent/disk_interface.hpp" // for default_block_size
 #include "libtorrent/span.hpp"
+#include "libtorrent/aux_/parse_url.hpp" // for is_valid_tracker_url
 
-#include "libtorrent/aux_/disable_warnings_push.hpp"
-#include <boost/crc.hpp>
-#include "libtorrent/aux_/disable_warnings_pop.hpp"
+#include "libtorrent/load_torrent.hpp" // for aux::parse_torrent_file()
+#if TORRENT_ABI_VERSION < 4
+#include "libtorrent/aux_/resolve_duplicate_filenames.hpp"
+#endif
 
 #include <unordered_map>
 #include <unordered_set>
@@ -47,18 +47,21 @@ see LICENSE file.
 #include <iterator>
 #include <algorithm>
 #include <set>
+#include <map>
+#include <cstring>
 #include <ctime>
 #include <array>
 
+// file_storage::sanitize_symlinks() is deprecated as public API but is
+// still called internally while parsing torrent files.
+#include "libtorrent/aux_/disable_deprecation_warnings_push.hpp"
+
 namespace libtorrent {
 
+#if TORRENT_ABI_VERSION < 4
 	TORRENT_EXPORT from_span_t from_span;
-
-	constexpr torrent_info_flags_t torrent_info::multifile;
-	constexpr torrent_info_flags_t torrent_info::private_torrent;
-	constexpr torrent_info_flags_t torrent_info::i2p;
-	constexpr torrent_info_flags_t torrent_info::ssl_torrent;
-	constexpr torrent_info_flags_t torrent_info::v2_has_piece_hashes;
+#endif
+	TORRENT_EXPORT from_info_section_t from_info_section;
 
 	namespace {
 
@@ -70,33 +73,46 @@ namespace libtorrent {
 #ifdef TORRENT_WINDOWS
 		// On windows, both the filesystem and the operating system impose
 		// restrictions.
-		static const char invalid_chars[] = "?<>\"|\b*:";
+		constexpr string_view invalid_chars = "?<>\"|\b*:"_sv;
 #elif defined TORRENT_ANDROID
 		// The Android kernel probably has similar restrictions as Linux (i.e.
 		// very few) but it appears some user-space system libraries impose
 		// additional restrictions, and it's probably more common to use FAT32
 		// style filesystems, which also further restricts valid characters
 		// https://cs.android.com/android/platform/superproject/+/master:frameworks/base/core/java/android/os/FileUtils.java;l=997?q=isValidFatFilenameChar
-		static const char invalid_chars[] = "\"*:<>?|";
+		constexpr string_view invalid_chars = "\"*:<>?|"_sv;
 #else
-		static const char invalid_chars[] = "";
+		constexpr string_view invalid_chars = ""_sv;
 #endif
-		if (c < 32) return false;
+		// C0 controls and DEL
+		if (c < 32 || c == 0x7f) return false;
+		// C1 controls
+		if (c >= 0x80 && c <= 0x9f) return false;
 		if (c > 127) return true;
-		return std::strchr(invalid_chars, static_cast<char>(c)) == nullptr;
+		return std::find(invalid_chars.begin(), invalid_chars.end(), static_cast<char>(c))
+			== invalid_chars.end();
 	}
 
 	bool filter_path_character(std::int32_t const c)
 	{
-		// these unicode characters change the writing direction of the
-		// string and can be used for attacks:
+		// Unicode formatting characters that are zero-width, invisible, or
+		// change writing direction. These can be used to spoof filenames so
+		// that they appear identical to legitimate names but resolve to a
+		// different path:
 		// https://security.stackexchange.com/questions/158802/how-can-this-executable-have-an-avi-extension
-		static const std::array<std::int32_t, 7> bad_cp = {{0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x200e, 0x200f}};
-		if (std::find(bad_cp.begin(), bad_cp.end(), c) != bad_cp.end()) return true;
+		// - U+061C: Arabic letter mark
+		// - U+200B-200D: ZWSP, ZWNJ, ZWJ
+		// - U+200E-200F: LRM, RLM
+		// - U+202A-202E: LRE, RLE, PDF, LRO, RLO (bidi embedding/override)
+		// - U+2060-2064: word joiner and invisible math operators
+		// - U+2066-2069: LRI, RLI, FSI, PDI (bidi isolates, Unicode 6.3+)
+		// - U+FEFF: byte order mark / zero-width no-break space
+		if (c == 0x061c || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e)
+			|| (c >= 0x2060 && c <= 0x2064) || (c >= 0x2066 && c <= 0x2069) || c == 0xfeff)
+			return true;
 
-		static const char invalid_chars[] = "/\\";
 		if (c > 127) return false;
-		return std::strchr(invalid_chars, static_cast<char>(c)) != nullptr;
+		return c == '/' || c == '\\' || c == '\0';
 	}
 
 	} // anonymous namespace
@@ -115,11 +131,8 @@ namespace aux {
 		string_view ptr = target;
 		while (!ptr.empty())
 		{
-			std::int32_t codepoint;
-			int len;
-
 			// decode a single utf-8 character
-			std::tie(codepoint, len) = parse_utf8_codepoint(ptr);
+			auto [codepoint, len] = parse_utf8_codepoint(ptr);
 
 			// this was the last character, and nothing was
 			// written to the destination buffer (i.e. the source character was
@@ -144,11 +157,16 @@ namespace aux {
 		return valid_encoding;
 	}
 
-	void sanitize_append_path_element(std::string& path, string_view element)
+	// it's important that every call adds a path element to the path, even if
+	// the name is invalid. It can never be empty. Empty files have special
+	// meaning in v2 torrents (it means the previous path element was the
+	// filename). Also, If we're adding the torrent name as the first path
+	// element, in a multi-file torrent, we must have a directory name.
+	void sanitize_append_path_element(std::string& path, string_view element, bool const force_element)
 	{
-		if (element.size() == 1 && element[0] == '.') return;
+		if (element.size() == 1 && element[0] == '.' && !force_element) return;
 
-#ifdef TORRENT_WINDOWS
+#if defined(TORRENT_WINDOWS) || defined(TORRENT_OS2)
 #define TORRENT_SEPARATOR '\\'
 #else
 #define TORRENT_SEPARATOR '/'
@@ -184,7 +202,7 @@ namespace aux {
 
 		// this is not very efficient, but it only affects some specific
 		// windows builds for now anyway (not even the default windows build)
-		std::string pe = element.to_string();
+		std::string pe(element);
 		char const* file_end = strrchr(pe.c_str(), '.');
 		std::string name = file_end
 			? std::string(pe.data(), file_end)
@@ -273,8 +291,17 @@ namespace aux {
 
 		if (added == num_dots && added <= 2)
 		{
-			// revert everything
-			path.erase(path.end() - added - added_separator, path.end());
+			if (force_element)
+			{
+				// revert the invalid filename and replace it with an underscore
+				path.erase(path.end() - added, path.end());
+				path += "_";
+			}
+			else
+			{
+				// revert everything
+				path.erase(path.end() - added - added_separator, path.end());
+			}
 			return;
 		}
 
@@ -288,7 +315,11 @@ namespace aux {
 			TORRENT_ASSERT(added >= 0);
 		}
 
-		if (added == 0 && added_separator)
+		if (force_element && added == 0)
+		{
+			path += "_";
+		}
+		else if (added == 0 && added_separator)
 		{
 			// remove the separator added at the beginning
 			path.erase(path.end() - 1);
@@ -342,12 +373,22 @@ namespace {
 		return ret + len;
 	}
 
-	bool extract_single_file2(bdecode_node const& dict, file_storage& files
-		, std::string const& path, string_view const name
-		, std::ptrdiff_t const info_offset, char const* info_buffer
-		, error_code& ec)
+	bool extract_single_file2(
+		bdecode_node const& dict,
+		file_storage& files,
+		std::string const& path,
+		string_view const name,
+		std::ptrdiff_t const info_offset,
+		char const* info_buffer,
+		int const max_directory_depth,
+		error_code& ec
+	)
 	{
-		if (dict.type() != bdecode_node::dict_t) return false;
+		if (dict.type() != bdecode_node::dict_t)
+		{
+			ec = errors::torrent_file_parse_failed;
+			return false;
+		}
 
 		file_flags_t file_flags = get_file_attributes(dict);
 
@@ -373,7 +414,7 @@ namespace {
 			return false;
 		}
 
-		std::time_t const mtime = std::time_t(dict.dict_find_int_value("mtime", 0));
+		auto const mtime = static_cast<std::time_t>(dict.dict_find_int_value("mtime", 0));
 
 		char const* pieces_root = nullptr;
 
@@ -382,13 +423,27 @@ namespace {
 		{
 			if (bdecode_node const s_p = dict.dict_find_list("symlink path"))
 			{
+				if (s_p.list_size() > max_directory_depth)
+				{
+					ec = errors::torrent_directory_too_deep;
+					return false;
+				}
 				auto const preallocate = static_cast<std::size_t>(path_length(s_p, ec));
 				if (ec) return false;
 				symlink_path.reserve(preallocate);
 				for (int i = 0, end(s_p.list_size()); i < end; ++i)
 				{
 					auto pe = s_p.list_at(i).string_value();
-					aux::sanitize_append_path_element(symlink_path, pe);
+					// BEP 47 forbids "." and ".." in symlink path components.
+					// We tolerate them for backwards compatibility with
+					// non-conforming torrents by dropping them, leaving the
+					// remaining components to be interpreted relative to the
+					// torrent root.
+					if (pe == "." || pe == "..") continue;
+					// force_element=true keeps sanitization in sync with the
+					// file paths the symlink may point to, so sanitize_symlinks()
+					// can match the target.
+					aux::sanitize_append_path_element(symlink_path, pe, true);
 				}
 			}
 		}
@@ -410,7 +465,7 @@ namespace {
 			}
 		}
 
-		files.add_file_borrow(ec, name, path, file_size, file_flags, nullptr
+		files.add_file_borrow(ec, name, path, file_size, file_flags
 			, mtime, symlink_path, pieces_root);
 		return !ec;
 	}
@@ -420,11 +475,22 @@ namespace {
 	// "path"
 	// root_dir is the name of the torrent, unless this is a single file
 	// torrent, in which case it's empty.
-	bool extract_single_file(bdecode_node const& dict, file_storage& files
-		, std::string const& root_dir, std::ptrdiff_t const info_offset
-		, char const* info_buffer, bool top_level, error_code& ec)
+	bool extract_single_file(
+		bdecode_node const& dict,
+		file_storage& files,
+		std::string const& root_dir,
+		std::ptrdiff_t const info_offset,
+		char const* info_buffer,
+		bool const top_level,
+		int const max_directory_depth,
+		error_code& ec
+	)
 	{
-		if (dict.type() != bdecode_node::dict_t) return false;
+		if (dict.type() != bdecode_node::dict_t)
+		{
+			ec = errors::torrent_file_parse_failed;
+			return false;
+		}
 
 		file_flags_t file_flags = get_file_attributes(dict);
 
@@ -444,7 +510,7 @@ namespace {
 			return false;
 		}
 
-		std::time_t const mtime = std::time_t(dict.dict_find_int_value("mtime", 0));
+		auto const mtime(static_cast<std::time_t>(dict.dict_find_int_value("mtime", 0)));
 
 		std::string path = root_dir;
 		string_view filename;
@@ -464,9 +530,6 @@ namespace {
 			filename = { info_buffer + (p.string_offset() - info_offset)
 				, static_cast<std::size_t>(p.string_length())};
 
-			while (!filename.empty() && filename.front() == TORRENT_SEPARATOR)
-				filename.remove_prefix(1);
-
 			aux::sanitize_append_path_element(path, p.string_value());
 			if (path.empty())
 			{
@@ -481,8 +544,12 @@ namespace {
 
 			if (p && p.list_size() > 0)
 			{
+				if (p.list_size() > max_directory_depth)
+				{
+					ec = errors::torrent_directory_too_deep;
+					return false;
+				}
 				std::size_t const preallocate = path.size() + std::size_t(path_length(p, ec));
-				std::size_t const orig_path_len = path.size();
 				if (ec) return false;
 				path.reserve(preallocate);
 
@@ -491,20 +558,10 @@ namespace {
 					bdecode_node const e = p.list_at(i);
 					if (i == end - 1)
 					{
-						filename = {info_buffer + (e.string_offset() - info_offset)
-							, static_cast<std::size_t>(e.string_length()) };
-						while (!filename.empty() && filename.front() == TORRENT_SEPARATOR)
-							filename.remove_prefix(1);
+						filename = {info_buffer + (e.string_offset() - info_offset),
+							static_cast<std::size_t>(e.string_length())};
 					}
-					aux::sanitize_append_path_element(path, e.string_value());
-				}
-
-				// if all path elements were sanitized away, we need to use another
-				// name instead
-				if (path.size() == orig_path_len)
-				{
-					path += TORRENT_SEPARATOR;
-					path += "_";
+					aux::sanitize_append_path_element(path, e.string_value(), true);
 				}
 			}
 			else if (file_flags & file_storage::flag_pad_file)
@@ -512,7 +569,7 @@ namespace {
 				// pad files don't need a path element, we'll just store them
 				// under the .pad directory
 				char cnt[20];
-				std::snprintf(cnt, sizeof(cnt), "%" PRIu64, file_size);
+				std::snprintf(cnt, sizeof(cnt), "%" PRIi64, file_size);
 				path = combine_path(".pad", cnt);
 			}
 			else
@@ -526,23 +583,39 @@ namespace {
 		if (path.find("_____padding_file_") != std::string::npos)
 			file_flags |= file_storage::flag_pad_file;
 
+#if TORRENT_ABI_VERSION < 4
 		bdecode_node const fh = dict.dict_find_string("sha1");
 		char const* filehash = nullptr;
 		if (fh && fh.string_length() == 20)
 			filehash = info_buffer + (fh.string_offset() - info_offset);
+#endif
 
 		std::string symlink_path;
 		if (file_flags & file_storage::flag_symlink)
 		{
 			if (bdecode_node const s_p = dict.dict_find_list("symlink path"))
 			{
+				if (s_p.list_size() > max_directory_depth)
+				{
+					ec = errors::torrent_directory_too_deep;
+					return false;
+				}
 				auto const preallocate = static_cast<std::size_t>(path_length(s_p, ec));
 				if (ec) return false;
 				symlink_path.reserve(preallocate);
 				for (int i = 0, end(s_p.list_size()); i < end; ++i)
 				{
 					auto pe = s_p.list_at(i).string_value();
-					aux::sanitize_append_path_element(symlink_path, pe);
+					// BEP 47 forbids "." and ".." in symlink path components.
+					// We tolerate them for backwards compatibility with
+					// non-conforming torrents by dropping them, leaving the
+					// remaining components to be interpreted relative to the
+					// torrent root.
+					if (pe == "." || pe == "..") continue;
+					// force_element=true keeps sanitization in sync with the
+					// file paths the symlink may point to, so sanitize_symlinks()
+					// can match the target.
+					aux::sanitize_append_path_element(symlink_path, pe, true);
 				}
 			}
 			else
@@ -554,22 +627,28 @@ namespace {
 			// directory we haven't parsed yet
 		}
 
-		if (filename.size() > path.length()
-			|| path.substr(path.size() - filename.size()) != filename)
+		if (rsplit_path(path).second != filename)
 		{
 			// if the filename was sanitized and differ, clear it to just use path
 			filename = {};
 		}
 
-		files.add_file_borrow(ec, filename, path, file_size, file_flags, filehash
+		files.add_file_borrow(ec, filename, path, file_size, file_flags
+#if TORRENT_ABI_VERSION < 4
+			, filehash
+#endif
 			, mtime, symlink_path);
 		return !ec;
 	}
 
-	bool extract_files2(bdecode_node const& tree, file_storage& target
-		, std::string const& root_dir, ptrdiff_t const info_offset
-		, char const* info_buffer
-		, bool const has_files, int const depth, error_code& ec)
+	bool extract_files2(bdecode_node const& tree,
+		file_storage& target,
+		std::string const& root_dir,
+		ptrdiff_t const info_offset,
+		char const* info_buffer,
+		bool is_multi_file,
+		int const max_directory_depth,
+		error_code& ec)
 	{
 		if (tree.type() != bdecode_node::dict_t)
 		{
@@ -577,58 +656,97 @@ namespace {
 			return false;
 		}
 
-		// since we're parsing this recursively, we have to be careful not to blow
-		// up the stack. 100 levels of sub directories should be enough. This
-		// could be improved by an iterative parser, keeping the state on a more
-		// compact side-stack
-		if (depth > 100)
+		// the v2 file tree can be arbitrarily deeply nested. Walk it
+		// iteratively with an explicit parse stack so the C++ call stack
+		// doesn't grow with the directory depth. The depth is still bounded
+		// by max_directory_depth to defend against malicious torrents.
+		struct stack_frame
 		{
-			ec = errors::torrent_file_parse_failed;
-			return false;
-		}
+			bdecode_node tree;
+			std::string path;
+			int index;
+		};
 
-		for (int i = 0; i < tree.dict_size(); ++i)
+		std::vector<stack_frame> stack;
+		stack.push_back({tree, root_dir, 0});
+
+		while (!stack.empty())
 		{
-			auto e = tree.dict_at_node(i);
+			stack_frame& frame = stack.back();
+			if (frame.index >= frame.tree.dict_size())
+			{
+				stack.pop_back();
+				continue;
+			}
+
+			auto e = frame.tree.dict_at_node(frame.index);
+			++frame.index;
+
 			if (e.second.type() != bdecode_node::dict_t || e.first.string_value().empty())
 			{
 				ec = errors::torrent_file_parse_failed;
 				return false;
 			}
 
-			string_view filename = { info_buffer + (e.first.string_offset() - info_offset)
-				, static_cast<size_t>(e.first.string_length()) };
-			while (!filename.empty() && filename.front() == TORRENT_SEPARATOR)
-				filename.remove_prefix(1);
+			string_view filename = {info_buffer + (e.first.string_offset() - info_offset),
+				static_cast<size_t>(e.first.string_length())};
 
 			bool const leaf_node = e.second.dict_size() == 1 && e.second.dict_at(0).first.empty();
-			bool const single_file = leaf_node && !has_files && tree.dict_size() == 1;
+			bool const single_file = leaf_node && !is_multi_file && frame.tree.dict_size() == 1;
 
-			std::string path = single_file ? std::string() : root_dir;
-			aux::sanitize_append_path_element(path, filename);
+			std::string path = single_file ? std::string() : frame.path;
+			aux::sanitize_append_path_element(path, filename, true);
 
 			if (leaf_node)
 			{
-				if (filename.size() > path.length()
-					|| path.substr(path.size() - filename.size()) != filename)
+				if (rsplit_path(path).second != filename)
 				{
 					// if the filename was sanitized and differ, clear it to just use path
 					filename = {};
 				}
 
-				if (!extract_single_file2(e.second.dict_at(0).second, target
-					, path, filename, info_offset, info_buffer, ec))
+				if (!extract_single_file2(
+						e.second.dict_at(0).second,
+						target,
+						path,
+						filename,
+						info_offset,
+						info_buffer,
+						max_directory_depth,
+						ec
+					))
 				{
 					return false;
 				}
-				continue;
+			}
+			else
+			{
+				// descend into the subdirectory. This matches the depth check
+				// in the original recursive implementation: an N-th level
+				// recursive call had depth==N, which is allowed up to
+				// max_directory_depth. stack.size() here equals the current
+				// depth + 1, so we bail when the about-to-be-pushed child
+				// would exceed the limit.
+				if (int(stack.size()) > max_directory_depth)
+				{
+					ec = errors::torrent_directory_too_deep;
+					return false;
+				}
+
+				// don't push a frame we would immediately pop. An empty
+				// subdirectory contributes no files; just skip it.
+				if (e.second.dict_size() > 0)
+				{
+					// note: `frame` is invalidated by push_back below; we're done with it
+					stack.push_back({e.second, std::move(path), 0});
+				}
 			}
 
-			if (!extract_files2(e.second, target, path, info_offset, info_buffer
-				, true, depth + 1, ec))
-			{
-				return false;
-			}
+			// the single-file shortcut only applies at the top of the file
+			// tree. After the first iteration we are either inside a
+			// subdirectory or past the only entry of a multi-entry root, so
+			// the shortcut can no longer fire.
+			is_multi_file = true;
 		}
 
 		return true;
@@ -636,9 +754,15 @@ namespace {
 
 	// root_dir is the name of the torrent, unless this is a single file
 	// torrent, in which case it's empty.
-	bool extract_files(bdecode_node const& list, file_storage& target
-		, std::string const& root_dir, std::ptrdiff_t info_offset
-		, char const* info_buffer, error_code& ec)
+	bool extract_files(
+		bdecode_node const& list,
+		file_storage& target,
+		std::string const& root_dir,
+		std::ptrdiff_t info_offset,
+		char const* info_buffer,
+		int const max_directory_depth,
+		error_code& ec
+	)
 	{
 		if (list.type() != bdecode_node::list_t)
 		{
@@ -649,8 +773,16 @@ namespace {
 
 		for (int i = 0, end(list.list_size()); i < end; ++i)
 		{
-			if (!extract_single_file(list.list_at(i), target, root_dir
-				, info_offset, info_buffer, false, ec))
+			if (!extract_single_file(
+					list.list_at(i),
+					target,
+					root_dir,
+					info_offset,
+					info_buffer,
+					false,
+					max_directory_depth,
+					ec
+				))
 				return false;
 		}
 		// this rewrites invalid symlinks to point to themselves
@@ -658,6 +790,7 @@ namespace {
 		return true;
 	}
 
+#if TORRENT_ABI_VERSION < 4
 	int load_file(std::string const& filename, std::vector<char>& v
 		, error_code& ec, int const max_buffer_size = 80000000)
 	{
@@ -709,168 +842,16 @@ namespace {
 		}
 		return 0;
 	}
+#endif
 
 } // anonymous namespace
 
-	web_seed_entry::web_seed_entry(std::string url_, type_t type_
-		, std::string auth_
-		, headers_t extra_headers_)
-		: url(std::move(url_))
-		, auth(std::move(auth_))
-		, extra_headers(std::move(extra_headers_))
-		, type(std::uint8_t(type_))
-	{
-	}
-
-TORRENT_VERSION_NAMESPACE_3
+TORRENT_VERSION_NAMESPACE_4
 
 	torrent_info::torrent_info(torrent_info const&) = default;
-	torrent_info& torrent_info::operator=(torrent_info&&) = default;
+	torrent_info& torrent_info::operator=(torrent_info&&) noexcept = default;
 
-	void torrent_info::resolve_duplicate_filenames()
-	{
-		INVARIANT_CHECK;
-
-		std::unordered_set<std::uint32_t> files;
-
-		std::string const empty_str;
-
-		// insert all directories first, to make sure no files
-		// are allowed to collied with them
-		m_files.all_path_hashes(files);
-		for (auto const i : m_files.file_range())
-		{
-			// as long as this file already exists
-			// increase the counter
-			std::uint32_t const h = m_files.file_path_hash(i, empty_str);
-			if (!files.insert(h).second)
-			{
-				// This filename appears to already exist!
-				// If this happens, just start over and do it the slow way,
-				// comparing full file names and come up with new names
-				resolve_duplicate_filenames_slow();
-				return;
-			}
-		}
-	}
-
-namespace {
-
-	template <class CRC>
-	void process_string_lowercase(CRC& crc, string_view str)
-	{
-		for (char const c : str)
-			crc.process_byte(to_lower(c) & 0xff);
-	}
-
-	struct name_entry
-	{
-		file_index_t idx;
-		int length;
-	};
-}
-
-	void torrent_info::resolve_duplicate_filenames_slow()
-	{
-		INVARIANT_CHECK;
-
-		// maps filename hash to file index
-		// or, if the file_index is negative, maps into the paths vector
-		std::unordered_multimap<std::uint32_t, name_entry> files;
-
-		std::vector<std::string> const& paths = m_files.paths();
-		files.reserve(paths.size() + aux::numeric_cast<std::size_t>(m_files.num_files()));
-
-		// insert all directories first, to make sure no files
-		// are allowed to collied with them
-		{
-			boost::crc_optimal<32, 0x1EDC6F41, 0xFFFFFFFF, 0xFFFFFFFF, true, true> crc;
-			if (!m_files.name().empty())
-			{
-				process_string_lowercase(crc, m_files.name());
-			}
-			file_index_t path_index{-1};
-			for (auto const& path : paths)
-			{
-				auto local_crc = crc;
-				if (!path.empty()) local_crc.process_byte(TORRENT_SEPARATOR);
-				int count = 0;
-				for (char const c : path)
-				{
-					if (c == TORRENT_SEPARATOR)
-						files.insert({local_crc.checksum(), {path_index, count}});
-					local_crc.process_byte(to_lower(c) & 0xff);
-					++count;
-				}
-				files.insert({local_crc.checksum(), {path_index, int(path.size())}});
-				--path_index;
-			}
-		}
-
-		// keep track of the total number of name collisions. If there are too
-		// many, it's probably a malicious torrent and we should just fail
-		int num_collisions = 0;
-		for (auto const i : m_files.file_range())
-		{
-			// as long as this file already exists
-			// increase the counter
-			std::uint32_t const hash = m_files.file_path_hash(i, "");
-			auto range = files.equal_range(hash);
-			auto const match = std::find_if(range.first, range.second, [&](std::pair<std::uint32_t, name_entry> const& o)
-			{
-				std::string const other_name = o.second.idx < file_index_t{}
-					? combine_path(m_files.name(), paths[std::size_t(-static_cast<int>(o.second.idx)-1)].substr(0, std::size_t(o.second.length)))
-					: m_files.file_path(o.second.idx);
-				return string_equal_no_case(other_name, m_files.file_path(i));
-			});
-
-			if (match == range.second)
-			{
-				files.insert({hash, {i, 0}});
-				continue;
-			}
-
-			// pad files are allowed to collide with each-other, as long as they have
-			// the same size.
-			file_index_t const other_idx = match->second.idx;
-			if (other_idx >= file_index_t{}
-				&& (m_files.file_flags(i) & file_storage::flag_pad_file)
-				&& (m_files.file_flags(other_idx) & file_storage::flag_pad_file)
-				&& m_files.file_size(i) == m_files.file_size(other_idx))
-				continue;
-
-			std::string filename = m_files.file_path(i);
-			std::string base = remove_extension(filename);
-			std::string ext = extension(filename);
-			int cnt = 0;
-			for (;;)
-			{
-				++cnt;
-				char new_ext[50];
-				std::snprintf(new_ext, sizeof(new_ext), ".%d%s", cnt, ext.c_str());
-				filename = base + new_ext;
-
-				boost::crc_optimal<32, 0x1EDC6F41, 0xFFFFFFFF, 0xFFFFFFFF, true, true> crc;
-				process_string_lowercase(crc, filename);
-				std::uint32_t const new_hash = crc.checksum();
-				if (files.find(new_hash) == files.end())
-				{
-					files.insert({new_hash, {i, 0}});
-					break;
-				}
-				++num_collisions;
-				if (num_collisions > 100)
-				{
-				// TODO: this should be considered a failure, and the .torrent file
-				// rejected
-				}
-			}
-
-			copy_on_write();
-			m_files.rename_file(i, filename);
-		}
-	}
-
+#if TORRENT_ABI_VERSION < 4
 	void torrent_info::remap_files(file_storage const& f)
 	{
 		INVARIANT_CHECK;
@@ -878,16 +859,29 @@ namespace {
 		TORRENT_ASSERT(is_loaded());
 		// the new specified file storage must have the exact
 		// same size as the current file storage
-		TORRENT_ASSERT(m_files.total_size() == f.total_size());
+		TORRENT_ASSERT_PRECOND(m_files.total_size() == f.total_size());
+
+		// v2 torrents cannot be remapped. The file sizes are tied to the merkle
+		// trees.
+		TORRENT_ASSERT_PRECOND(!m_files.v2());
+		TORRENT_ASSERT_PRECOND(!f.v2());
 
 		if (m_files.total_size() != f.total_size()) return;
-		copy_on_write();
-		m_files = f;
-		m_files.set_num_pieces(m_orig_files->num_pieces());
-		m_files.set_piece_length(m_orig_files->piece_length());
+		if (m_files.v2() || f.v2()) return;
+
+		m_modified_files.reset(new file_storage(f));
+		m_modified_files->set_num_pieces(m_files.num_pieces());
+		m_modified_files->set_piece_length(m_files.piece_length());
 	}
+#endif
 
 #if TORRENT_ABI_VERSION == 1
+#ifndef BOOST_NO_EXCEPTIONS
+	torrent_info::torrent_info(char const* buffer, int size, int)
+		: torrent_info(span<char const>{buffer, size}, from_span)
+	{}
+#endif
+
 	// standard constructor that parses a torrent file
 	torrent_info::torrent_info(entry const& torrent_file)
 	{
@@ -906,18 +900,35 @@ namespace {
 #endif
 		}
 #ifndef BOOST_NO_EXCEPTIONS
-		if (!parse_torrent_file(e, ec, load_torrent_limits{}.max_pieces))
+		if (!parse_torrent_file(e, ec, load_torrent_limits{}))
 			aux::throw_ex<system_error>(ec);
 #else
-		parse_torrent_file(e, ec, load_torrent_limits{}.max_pieces);
+		parse_torrent_file(e, ec, load_torrent_limits{});
 #endif
 		INVARIANT_CHECK;
 	}
+
+	torrent_info::torrent_info(bdecode_node const& torrent_file, error_code& ec, int)
+		: torrent_info(torrent_file, ec)
+	{}
+
+	torrent_info::torrent_info(std::string const& filename, error_code& ec, int)
+		: torrent_info(filename, ec)
+	{}
+
+	torrent_info::torrent_info(char const* buffer, int size, error_code& ec, int)
+		: torrent_info(span<char const>{buffer, size}, ec, from_span)
+	{}
 #endif // TORRENT_ABI_VERSION
 
+#if TORRENT_ABI_VERSION < 4
 #ifndef BOOST_NO_EXCEPTIONS
 	torrent_info::torrent_info(bdecode_node const& torrent_file)
 		: torrent_info(torrent_file, load_torrent_limits{})
+	{}
+
+	torrent_info::torrent_info(char const* buffer, int size)
+		: torrent_info(span<char const>{buffer, size}, from_span)
 	{}
 
 	torrent_info::torrent_info(span<char const> buffer, from_span_t)
@@ -932,7 +943,7 @@ namespace {
 		, load_torrent_limits const& cfg)
 	{
 		error_code ec;
-		if (!parse_torrent_file(torrent_file, ec, cfg.max_pieces))
+		if (!parse_torrent_file(torrent_file, ec, cfg))
 			aux::throw_ex<system_error>(ec);
 
 		INVARIANT_CHECK;
@@ -946,7 +957,7 @@ namespace {
 			, cfg.max_decode_depth, cfg.max_decode_tokens);
 		if (ec) aux::throw_ex<system_error>(ec);
 
-		if (!parse_torrent_file(e, ec, cfg.max_pieces))
+		if (!parse_torrent_file(e, ec, cfg))
 			aux::throw_ex<system_error>(ec);
 
 		INVARIANT_CHECK;
@@ -964,40 +975,30 @@ namespace {
 			, cfg.max_decode_tokens);
 		if (ec) aux::throw_ex<system_error>(ec);
 
-		if (!parse_torrent_file(e, ec, cfg.max_pieces))
+		if (!parse_torrent_file(e, ec, cfg))
 			aux::throw_ex<system_error>(ec);
 
 		INVARIANT_CHECK;
 	}
 #endif
 
-	file_storage const& torrent_info::orig_files() const
-	{
-		TORRENT_ASSERT(is_loaded());
-		return m_orig_files ? *m_orig_files : m_files;
-	}
-
-	void torrent_info::rename_file(file_index_t index, std::string const& new_filename)
-	{
-		TORRENT_ASSERT(is_loaded());
-		if (m_files.file_path(index) == new_filename) return;
-		copy_on_write();
-		m_files.rename_file(index, new_filename);
-	}
-
 	torrent_info::torrent_info(bdecode_node const& torrent_file
 		, error_code& ec)
 	{
-		parse_torrent_file(torrent_file, ec, load_torrent_limits{}.max_pieces);
+		parse_torrent_file(torrent_file, ec, load_torrent_limits{});
 		INVARIANT_CHECK;
 	}
+
+	torrent_info::torrent_info(char const* buffer, int size, error_code& ec)
+		: torrent_info(span<char const>{buffer, size}, ec, from_span)
+	{}
 
 	torrent_info::torrent_info(span<char const> buffer
 		, error_code& ec, from_span_t)
 	{
 		bdecode_node e = bdecode(buffer, ec);
 		if (ec) return;
-		parse_torrent_file(e, ec, load_torrent_limits{}.max_pieces);
+		parse_torrent_file(e, ec, load_torrent_limits{});
 
 		INVARIANT_CHECK;
 	}
@@ -1010,39 +1011,74 @@ namespace {
 
 		bdecode_node e = bdecode(buf, ec);
 		if (ec) return;
-		parse_torrent_file(e, ec, load_torrent_limits{}.max_pieces);
+		parse_torrent_file(e, ec, load_torrent_limits{});
 
 		INVARIANT_CHECK;
 	}
+#endif
 
-	// constructor used for creating new torrents
-	// will not contain any hashes, comments, creation date
-	// just the necessary to use it with piece manager
-	// used for torrents with no metadata
 	torrent_info::torrent_info(info_hash_t const& info_hash)
 		: m_info_hash(info_hash)
 	{}
 
+	torrent_info::torrent_info(bdecode_node const& info_section, error_code& ec
+		, load_torrent_limits const& cfg, from_info_section_t)
+	{
+		parse_info_section_impl(info_section, ec, cfg);
+	}
+
 	torrent_info::~torrent_info() = default;
+
+#if TORRENT_ABI_VERSION < 4
+	file_storage const& torrent_info::files() const
+	{
+		return files_impl();
+	}
+
+	file_storage const& torrent_info::orig_files() const
+	{
+		TORRENT_ASSERT(is_loaded());
+		return m_files;
+	}
+#endif
+
+	file_storage const& torrent_info::layout() const
+	{
+		TORRENT_ASSERT(is_loaded());
+		return m_files;
+	}
+
+#if TORRENT_ABI_VERSION < 4
+	void torrent_info::rename_file(file_index_t index, std::string const& new_filename)
+	{
+		TORRENT_ASSERT(is_loaded());
+		if (m_files.file_path(index) == new_filename) return;
+
+		copy_on_write();
+		m_modified_files->rename_file(index, new_filename);
+	}
 
 	// internal
 	void torrent_info::set_piece_layers(aux::vector<aux::vector<char>, file_index_t> pl)
 	{
 		m_piece_layers = pl;
-		m_flags |= v2_has_piece_hashes;
+		m_flags |= deprecated_v2_has_piece_hashes;
 	}
+#endif
 
 	sha1_hash torrent_info::hash_for_piece(piece_index_t const index) const
 	{ return sha1_hash(hash_for_piece_ptr(index)); }
 
+#if TORRENT_ABI_VERSION < 4
 	void torrent_info::copy_on_write()
 	{
 		TORRENT_ASSERT(is_loaded());
 		INVARIANT_CHECK;
 
-		if (m_orig_files) return;
-		m_orig_files.reset(new file_storage(m_files));
+		if (m_modified_files) return;
+		m_modified_files.reset(new file_storage(m_files));
 	}
+#endif
 
 #if TORRENT_ABI_VERSION <= 2
 	void torrent_info::swap(torrent_info& ti)
@@ -1054,68 +1090,70 @@ namespace {
 		*this = std::move(tmp);
 	}
 
-	boost::shared_array<char> torrent_info::metadata() const
+	boost::shared_array<char const> torrent_info::metadata() const
 	{
-		boost::shared_array<char> ret(new char[std::size_t(m_info_section_size)]);
-		std::memcpy(ret.get(), m_info_section.get(), std::size_t(m_info_section_size));
-		return ret;
+		return m_info_section;
 	}
 #endif
 
 	string_view torrent_info::ssl_cert() const
 	{
 		if (!(m_flags & ssl_torrent)) return "";
-
-		// this is parsed lazily
-		if (!m_info_dict)
-		{
-			error_code ec;
-			bdecode(m_info_section.get(), m_info_section.get()
-				+ m_info_section_size, m_info_dict, ec);
-			TORRENT_ASSERT(!ec);
-			if (ec) return "";
-		}
-		TORRENT_ASSERT(m_info_dict.type() == bdecode_node::dict_t);
-		if (m_info_dict.type() != bdecode_node::dict_t) return "";
-		return m_info_dict.dict_find_string_value("ssl-cert");
+		TORRENT_ASSERT(m_ssl_cert_offset >= 0);
+		TORRENT_ASSERT(m_ssl_cert_offset + m_ssl_cert_size <= m_info_section_size);
+		return {m_info_section.get() + m_ssl_cert_offset
+			, static_cast<std::size_t>(m_ssl_cert_size)};
 	}
 
 #if TORRENT_ABI_VERSION < 3
 	bool torrent_info::parse_info_section(bdecode_node const& info, error_code& ec)
 	{
-		return parse_info_section(info, ec, 0x200000);
+		return parse_info_section(info, ec, load_torrent_limits{}.max_pieces);
 	}
 #endif
 
+#if TORRENT_ABI_VERSION < 4
 	bool torrent_info::parse_info_section(bdecode_node const& info
 		, error_code& ec, int const max_pieces)
 	{
+		load_torrent_limits cfg;
+		cfg.max_pieces = max_pieces;
+		parse_info_section_impl(info, ec, cfg);
+		return !ec;
+	}
+#endif
+
+	void torrent_info::parse_info_section_impl(
+		bdecode_node const& info, error_code& ec, load_torrent_limits const& cfg
+	)
+	{
+		int const max_pieces = cfg.max_pieces;
+		int const max_directory_depth = cfg.max_directory_depth;
 		if (info.type() != bdecode_node::dict_t)
 		{
 			ec = errors::torrent_info_no_dict;
-			return false;
+			return;
 		}
 
-		// hash the info-field to calculate info-hash
 		auto section = info.data_section();
-		m_info_hash.v1 = hasher(section).final();
-		m_info_hash.v2 = hasher256(section).final();
-		if (info.data_section().size() >= std::numeric_limits<int>::max())
+		if (section.size() >= std::numeric_limits<int>::max())
 		{
 			ec = errors::metadata_too_large;
-			return false;
+			return;
 		}
 
 		if (section.empty() || section[0] != 'd' || section[section.size() - 1] != 'e')
 		{
 			ec = errors::invalid_bencoding;
-			return false;
+			return;
 		}
 
 		// copy the info section
-		m_info_section_size = int(section.size());
-		m_info_section.reset(new char[aux::numeric_cast<std::size_t>(m_info_section_size)]);
-		std::memcpy(m_info_section.get(), section.data(), aux::numeric_cast<std::size_t>(m_info_section_size));
+		m_info_section_size = aux::numeric_cast<int>(section.size());
+		// use std::make_unique_for_overwrite() in C++ 20
+		char* ptr = new char[aux::numeric_cast<std::size_t>(m_info_section_size)];
+		std::memcpy(ptr, section.data(), aux::numeric_cast<std::size_t>(m_info_section_size));
+		m_info_section.reset(ptr);
 
 		// this is the offset from the start of the torrent file buffer to the
 		// info-dictionary (within the torrent file).
@@ -1132,29 +1170,42 @@ namespace {
 			if (info.has_soft_error(error_string))
 			{
 				ec = errors::invalid_bencoding;
-				return false;
+				return;
 			}
 
 			if (version > 2)
 			{
 				ec = errors::torrent_unknown_version;
-				return false;
+				return;
 			}
 		}
 
-		if (version < 2)
-		{
-			// this is a v1 torrent so the v2 info hash has no meaning
-			// clear it just to make sure no one tries to use it
+		// a v1 info-hash is only meaningful for version < 2, or for a
+		// hybrid (v1+v2) torrent that also carries a "files"/"length"
+		// listing alongside "meta version" >= 2, mirroring the check
+		// further down that decides whether this ends up a v2-only torrent.
+		bdecode_node const files_node = info.dict_find_list("files");
+		bdecode_node const length_key = info.dict_find("length");
+		bool const need_v1_hash = version < 2 || bool(files_node) || bool(length_key);
+		bool const need_v2_hash = version >= 2;
+
+		// hash the info-field to calculate info-hash
+		if (need_v1_hash)
+			m_info_hash.v1 = hasher(section).final();
+		else
+			m_info_hash.v1.clear();
+
+		if (need_v2_hash)
+			m_info_hash.v2 = hasher256(section).final();
+		else
 			m_info_hash.v2.clear();
-		}
 
 		// extract piece length
 		std::int64_t const piece_length = info.dict_find_int_value("piece length", -1);
 		if (piece_length <= 0 || piece_length > file_storage::max_piece_size)
 		{
 			ec = errors::torrent_missing_piece_length;
-			return false;
+			return;
 		}
 
 		// according to BEP 52: "It must be a power of two and at least 16KiB."
@@ -1162,7 +1213,7 @@ namespace {
 			|| (piece_length & (piece_length - 1)) != 0))
 		{
 			ec = errors::torrent_missing_piece_length;
-			return false;
+			return;
 		}
 
 		file_storage files;
@@ -1176,17 +1227,22 @@ namespace {
 			ec = errors::torrent_missing_name;
 			// mark the torrent as invalid
 			m_files.set_piece_length(0);
-			return false;
+			return;
 		}
 
 		std::string name;
 		aux::sanitize_append_path_element(name, name_ent.string_value());
 		if (name.empty())
 		{
-			if (m_info_hash.has_v1())
-				name = aux::to_hex(m_info_hash.v1);
-			else
-				name = aux::to_hex(m_info_hash.v2);
+			// the fallback name is always based on the v1 (SHA-1) info-hash,
+			// even for v2-only torrents where it's otherwise not needed. Compute
+			// it lazily here rather than unconditionally up-front, to avoid the
+			// extra hash in the common case where the name field is valid.
+			// TODO: this should using the v2 hash for v2 torrents, but
+			// changing it is not backwards compatible. Version the sanitizer,
+			// letting the caller pick which sanitizer version to use. Then
+			// this can be fixed in an updated version.
+			name = aux::to_hex(m_info_hash.has_v1() ? m_info_hash.v1 : hasher(section).final());
 		}
 
 		// extract file list
@@ -1196,17 +1252,21 @@ namespace {
 		if (version >= 2)
 			v1_files = files;
 
-		bdecode_node const files_node = info.dict_find_list("files");
-
-		bdecode_node file_tree_node = info.dict_find_dict("file tree");
+		bdecode_node const file_tree_node = info.dict_find_dict("file tree");
 		if (version >= 2 && file_tree_node)
 		{
-			if (!extract_files2(file_tree_node, files, name, info_offset
-				, m_info_section.get(), bool(files_node), 0, ec))
+			if (!extract_files2(file_tree_node,
+					files,
+					name,
+					info_offset,
+					m_info_section.get(),
+					bool(files_node),
+					max_directory_depth,
+					ec))
 			{
 				// mark the torrent as invalid
 				m_files.set_piece_length(0);
-				return false;
+				return;
 			}
 
 			files.sanitize_symlinks();
@@ -1214,54 +1274,98 @@ namespace {
 				m_flags |= multifile;
 			else
 				m_flags &= ~multifile;
+
+			// files that share a "pieces root" are treated as identical, and
+			// share hashes. BEP 52 doesn't distinguish leaf hashes from interior
+			// nodes, so a 64 byte file containing the two children of another
+			// file's root has the same root, despite different content. Such
+			// torrents are deliberately rejected. They have no legitimate use
+			std::vector<file_index_t> with_root;
+			with_root.reserve(std::size_t(files.num_files()));
+			for (file_index_t const i : files.file_range())
+				if (files.root_ptr(i) != nullptr)
+					with_root.push_back(i);
+
+			auto const cmp_root = [&files](file_index_t const lhs, file_index_t const rhs) {
+				return std::memcmp(files.root_ptr(lhs), files.root_ptr(rhs), sha256_hash::size());
+			};
+			std::sort(with_root.begin(),
+				with_root.end(),
+				[&](file_index_t const lhs, file_index_t const rhs) {
+					return cmp_root(lhs, rhs) < 0;
+				});
+			auto const conflict = std::adjacent_find(with_root.begin(),
+				with_root.end(),
+				[&](file_index_t const lhs, file_index_t const rhs) {
+					return cmp_root(lhs, rhs) == 0 && files.file_size(lhs) != files.file_size(rhs);
+				});
+			if (conflict != with_root.end())
+			{
+				// mark the torrent as invalid
+				m_files.set_piece_length(0);
+				ec = errors::torrent_inconsistent_file_roots;
+				return;
+			}
 		}
 		else if (version >= 2)
 		{
 			// mark the torrent as invalid
 			m_files.set_piece_length(0);
 			ec = errors::torrent_missing_file_tree;
-			return false;
+			return;
 		}
 		else if (file_tree_node)
 		{
 			// mark the torrent as invalid
 			m_files.set_piece_length(0);
 			ec = errors::torrent_missing_meta_version;
-			return false;
+			return;
 		}
 
 		if (!files_node)
 		{
 			// if this is a v2 torrent it is ok for the length key to be missing
 			// that means it is a v2 only torrent
-			if (version < 2 || info.dict_find("length"))
+			if (version < 2 || length_key)
 			{
 				// if there's no list of files, there has to be a length
 				// field.
-				if (!extract_single_file(info, version == 2 ? v1_files : files, ""
-					, info_offset, m_info_section.get(), true, ec))
+				if (!extract_single_file(
+						info,
+						version == 2 ? v1_files : files,
+						"",
+						info_offset,
+						m_info_section.get(),
+						true,
+						max_directory_depth,
+						ec
+					))
 				{
 					// mark the torrent as invalid
 					m_files.set_piece_length(0);
-					return false;
+					return;
 				}
 
 				m_flags &= ~multifile;
 			}
-			else
-			{
-				// this is a v2 only torrent so clear the v1 info hash to make sure no one uses it
-				m_info_hash.v1.clear();
-			}
+			// else: this is a v2 only torrent, the v1 info-hash was already
+			// left cleared, and there's no v1 file length/listing to extract
 		}
 		else
 		{
-			if (!extract_files(files_node, version == 2 ? v1_files : files, name
-				, info_offset, m_info_section.get(), ec))
+			if (!extract_files(
+					files_node,
+					version == 2 ? v1_files : files,
+					name,
+					info_offset,
+					m_info_section.get(),
+					max_directory_depth,
+					ec
+				))
 			{
 				// mark the torrent as invalid
 				m_files.set_piece_length(0);
-				return false;
+				return;
 			}
 			m_flags |= multifile;
 		}
@@ -1270,14 +1374,14 @@ namespace {
 			ec = errors::no_files_in_torrent;
 			// mark the torrent as invalid
 			m_files.set_piece_length(0);
-			return false;
+			return;
 		}
 		if (files.name().empty())
 		{
 			ec = errors::torrent_missing_name;
 			// mark the torrent as invalid
 			m_files.set_piece_length(0);
-			return false;
+			return;
 		}
 
 		// ensure hybrid torrents have compatible v1 and v2 file storages
@@ -1295,7 +1399,7 @@ namespace {
 				// mark the torrent as invalid
 				m_files.set_piece_length(0);
 				ec = errors::torrent_inconsistent_files;
-				return false;
+				return;
 			}
 		}
 
@@ -1308,7 +1412,7 @@ namespace {
 			ec = errors::too_many_pieces_in_torrent;
 			// mark the torrent as invalid
 			m_files.set_piece_length(0);
-			return false;
+			return;
 		}
 
 		files.set_num_pieces(int((files.total_size() + files.piece_length() - 1)
@@ -1321,18 +1425,23 @@ namespace {
 			ec = errors::too_many_pieces_in_torrent;
 			// mark the torrent as invalid
 			m_files.set_piece_length(0);
-			return false;
+			return;
 		}
 
 		bdecode_node const pieces = info.dict_find_string("pieces");
 		if (!pieces)
 		{
-			if (version < 2)
+			// whenever a v1 info-hash is computed (a v1 torrent, or a hybrid
+			// that also carries a "files"/"length" listing) the torrent claims
+			// to be verifiable with v1 piece hashes. Without a "pieces" string
+			// there are none, yet v1() would report true and hash_for_piece()
+			// would index past the info section. Require "pieces" in that case.
+			if (need_v1_hash)
 			{
 				ec = errors::torrent_missing_pieces;
 				// mark the torrent as invalid
 				m_files.set_piece_length(0);
-				return false;
+				return;
 			}
 		}
 		else
@@ -1342,7 +1451,7 @@ namespace {
 				ec = errors::torrent_invalid_hashes;
 				// mark the torrent as invalid
 				m_files.set_piece_length(0);
-				return false;
+				return;
 			}
 
 			std::ptrdiff_t const hash_offset = pieces.string_offset() - info_offset;
@@ -1381,21 +1490,26 @@ namespace {
 
 				if (str.type() != bdecode_node::string_t) continue;
 
-				m_collections.emplace_back(std::int32_t(str.string_offset() - info_offset)
+				m_collections.emplace_back(
+					aux::numeric_cast<std::int32_t>(str.string_offset() - info_offset)
 					, str.string_length());
 			}
 		}
 #endif // TORRENT_DISABLE_MUTABLE_TORRENTS
 
-		if (info.dict_find_string("ssl-cert"))
+		if (bdecode_node const ssl_cert = info.dict_find_string("ssl-cert"))
+		{
 			m_flags |= ssl_torrent;
+			m_ssl_cert_offset = aux::numeric_cast<std::int32_t>(ssl_cert.string_offset() - info_offset);
+			m_ssl_cert_size = ssl_cert.string_length();
+		}
 
 		if (files.total_size() == 0)
 		{
 			ec = errors::torrent_invalid_length;
 			// mark the torrent as invalid
 			m_files.set_piece_length(0);
-			return false;
+			return;
 		}
 
 		// now, commit the files structure we just parsed out
@@ -1403,82 +1517,9 @@ namespace {
 		m_files.swap(files);
 
 		TORRENT_ASSERT(m_info_hash.has_v2() == m_files.v2());
-		return true;
 	}
 
-	bool torrent_info::parse_piece_layers(bdecode_node const& e, error_code& ec)
-	{
-		std::map<sha256_hash, string_view> piece_layers;
-
-		if (e.type() != bdecode_node::dict_t)
-		{
-			ec = errors::torrent_missing_piece_layer;
-			return false;
-		}
-
-		std::set<sha256_hash> all_file_roots;
-		auto const& fs = orig_files();
-		for (file_index_t i : fs.file_range())
-		{
-			if (fs.file_size(i) <= fs.piece_length())
-				continue;
-			all_file_roots.insert(fs.root(i));
-		}
-
-		for (int i = 0; i < e.dict_size(); ++i)
-		{
-			auto const f = e.dict_at(i);
-			if (f.first.size() != static_cast<std::size_t>(sha256_hash::size())
-				|| f.second.type() != bdecode_node::string_t
-				|| f.second.string_length() % sha256_hash::size() != 0)
-			{
-				ec = errors::torrent_invalid_piece_layer;
-				return false;
-			}
-
-			sha256_hash const root(f.first);
-			if (all_file_roots.find(root) == all_file_roots.end())
-			{
-				// This piece layer doesn't refer to any file in this torrent
-				ec = errors::torrent_invalid_piece_layer;
-				return false;
-			}
-
-			piece_layers.emplace(sha256_hash(f.first), f.second.string_value());
-		}
-
-		m_piece_layers.resize(fs.num_files());
-
-		for (file_index_t i : fs.file_range())
-		{
-			if (fs.file_size(i) <= fs.piece_length())
-				continue;
-
-			auto const piece_layer = piece_layers.find(fs.root(i));
-			if (piece_layer == piece_layers.end()) continue;
-
-			int const num_pieces = fs.file_num_pieces(i);
-
-			if (ptrdiff_t(piece_layer->second.size()) != num_pieces * sha256_hash::size())
-			{
-				ec = errors::torrent_invalid_piece_layer;
-				return false;
-			}
-
-			auto const hashes = piece_layer->second;
-			if ((hashes.size() % sha256_hash::size()) != 0)
-			{
-				ec = errors::torrent_invalid_piece_layer;
-				return false;
-			}
-
-			m_piece_layers[i].assign(hashes.begin(), hashes.end());
-		}
-
-		m_flags |= v2_has_piece_hashes;
-		return true;
-	}
-
+#if TORRENT_ABI_VERSION < 4
 	span<char const> torrent_info::piece_layer(file_index_t f) const
 	{
 		TORRENT_ASSERT_PRECOND(f >= file_index_t(0));
@@ -1499,18 +1540,20 @@ namespace {
 		m_piece_layers.clear();
 		m_piece_layers.shrink_to_fit();
 
-		m_flags &= ~v2_has_piece_hashes;
+		m_flags &= ~deprecated_v2_has_piece_hashes;
 	}
 
 	void torrent_info::internal_set_creator(string_view const c)
 	{ m_created_by = std::string(c); }
 
-	void torrent_info::internal_set_creation_date(std::time_t const t)
-	{ m_creation_date = t; }
-
 	void torrent_info::internal_set_comment(string_view const s)
 	{ m_comment = std::string(s); }
 
+	void torrent_info::internal_set_creation_date(std::time_t const t)
+	{ m_creation_date = t; }
+#endif
+
+#if TORRENT_ABI_VERSION < 4
 	bdecode_node torrent_info::info(char const* key) const
 	{
 		if (m_info_dict.type() == bdecode_node::none_t)
@@ -1518,220 +1561,124 @@ namespace {
 			error_code ec;
 			bdecode(m_info_section.get(), m_info_section.get()
 				+ m_info_section_size, m_info_dict, ec);
-			if (ec) return bdecode_node();
+			if (ec) return {};
 		}
 		return m_info_dict.dict_find(key);
 	}
+#endif
 
+#if TORRENT_ABI_VERSION < 4
 	bool torrent_info::parse_torrent_file(bdecode_node const& torrent_file
-		, error_code& ec, int const piece_limit)
+		, error_code& ec, load_torrent_limits const& cfg)
 	{
-		if (torrent_file.type() != bdecode_node::dict_t)
-		{
-			ec = errors::torrent_is_no_dict;
-			return false;
-		}
+		add_torrent_params atp;
+		std::shared_ptr<torrent_info> ti = aux::parse_torrent_file(torrent_file, ec, cfg, atp);
+		if (ec) return false;
 
-		bdecode_node const info = torrent_file.dict_find_dict("info");
-		if (!info)
+		if (ti)
 		{
-			bdecode_node const uri = torrent_file.dict_find_string("magnet-uri");
-			if (uri)
+			auto const renamed_files = aux::resolve_duplicate_filenames(ti->layout(), cfg.max_duplicate_filenames, ec);
+			if (ec) return false;
+			// For backwards compatibility, make sure the file_storage has updated
+			// filenames as well
+			for (auto const& entry : renamed_files)
 			{
-				auto const p = parse_magnet_uri(uri.string_value(), ec);
-				if (ec) return false;
-
-				m_info_hash = p.info_hashes;
-				m_urls.reserve(m_urls.size() + p.trackers.size());
-				for (auto const& url : p.trackers)
-					m_urls.emplace_back(url);
-
-				return true;
+				ti->rename_file(entry.first, entry.second);
 			}
-
-			ec = errors::torrent_missing_info;
-			return false;
+			*this = std::move(*ti);
+		}
+		else
+		{
+			// this is a magnet-link "torrent" file
+			m_info_hash = atp.info_hashes;
+			return true;
 		}
 
-		if (!parse_info_section(info, ec, piece_limit)) return false;
-		resolve_duplicate_filenames();
-
-		if (m_info_hash.has_v2())
+		m_comment = atp.comment;
+		m_created_by = atp.created_by;
+		m_creation_date = atp.creation_date;
+		int tier = 0;
+		for (std::size_t i = 0; i < atp.trackers.size(); ++i)
 		{
-			// allow torrent files without piece layers, just like we allow magnet
-			// links. However, if there are piece layers, make sure they're
-			// valid
-			bdecode_node const& e = torrent_file.dict_find_dict("piece layers");
-			if (e && !parse_piece_layers(e, ec))
-			{
-				TORRENT_ASSERT(ec);
-				// mark the torrent as invalid
-				m_files.set_piece_length(0);
-				return false;
-			}
+			if (i < atp.tracker_tiers.size()) tier = atp.tracker_tiers[i];
+			announce_entry ent;
+			ent.url = atp.trackers[i];
+			ent.tier = std::uint8_t(tier);
+			m_urls.push_back(std::move(ent));
 		}
 
-#ifndef TORRENT_DISABLE_MUTABLE_TORRENTS
-		bdecode_node const similar = torrent_file.dict_find_list("similar");
-		if (similar)
+		if (atp.flags & torrent_flags::i2p_torrent)
 		{
-			for (int i = 0; i < similar.list_size(); ++i)
-			{
-				if (similar.list_at(i).type() != bdecode_node::string_t)
-					continue;
-
-				if (similar.list_at(i).string_length() != 20)
-					continue;
-
-				m_owned_similar_torrents.emplace_back(
-					similar.list_at(i).string_ptr());
-			}
+			m_flags |= i2p;
 		}
 
-		bdecode_node const collections = torrent_file.dict_find_list("collections");
-		if (collections)
+		if (v2())
 		{
-			for (int i = 0; i < collections.list_size(); ++i)
+			auto& trees = atp.merkle_trees;
+			auto& mask = atp.merkle_tree_mask;
+			auto& verified = atp.verified_leaf_hashes;
+
+			aux::vector<aux::vector<char>, file_index_t> v2_hashes;
+
+			auto const& fs = layout();
+			bitfield const empty_verified;
+			for (file_index_t i : fs.file_range())
 			{
-				bdecode_node const str = collections.list_at(i);
-
-				if (str.type() != bdecode_node::string_t) continue;
-
-				m_owned_collections.emplace_back(str.string_ptr()
-					, aux::numeric_cast<std::size_t>(str.string_length()));
-			}
-		}
-#endif // TORRENT_DISABLE_MUTABLE_TORRENTS
-
-		// extract the url of the tracker
-		bdecode_node const announce_node = torrent_file.dict_find_list("announce-list");
-		if (announce_node)
-		{
-			m_urls.reserve(announce_node.list_size());
-			for (int j = 0, end(announce_node.list_size()); j < end; ++j)
-			{
-				bdecode_node const tier = announce_node.list_at(j);
-				if (tier.type() != bdecode_node::list_t) continue;
-				for (int k = 0, end2(tier.list_size()); k < end2; ++k)
+				if (fs.pad_file_at(i) || fs.file_size(i) <= fs.piece_length())
 				{
-					announce_entry e(tier.list_string_value_at(k).to_string());
-					ltrim(e.url);
-					if (e.url.empty()) continue;
-					e.tier = std::uint8_t(j);
-					e.fail_limit = 0;
-					e.source = announce_entry::source_torrent;
-#if TORRENT_USE_I2P
-					if (is_i2p_url(e.url)) m_flags |= i2p;
-#endif
-					m_urls.push_back(e);
-				}
-			}
-
-			if (!m_urls.empty())
-			{
-				// shuffle each tier
-				aux::random_shuffle(m_urls);
-				std::stable_sort(m_urls.begin(), m_urls.end()
-					, [](announce_entry const& lhs, announce_entry const& rhs)
-					{ return lhs.tier < rhs.tier; });
-			}
-		}
-
-		if (m_urls.empty())
-		{
-			announce_entry e(torrent_file.dict_find_string_value("announce"));
-			e.fail_limit = 0;
-			e.source = announce_entry::source_torrent;
-			ltrim(e.url);
-#if TORRENT_USE_I2P
-			if (is_i2p_url(e.url)) m_flags |= i2p;
-#endif
-			if (!e.url.empty()) m_urls.push_back(e);
-		}
-
-		bdecode_node const nodes = torrent_file.dict_find_list("nodes");
-		if (nodes)
-		{
-			for (int i = 0, end(nodes.list_size()); i < end; ++i)
-			{
-				bdecode_node const n = nodes.list_at(i);
-				if (n.type() != bdecode_node::list_t
-					|| n.list_size() < 2
-					|| n.list_at(0).type() != bdecode_node::string_t
-					|| n.list_at(1).type() != bdecode_node::int_t)
+					v2_hashes.emplace_back();
 					continue;
-				m_nodes.emplace_back(
-					n.list_at(0).string_value().to_string()
-					, int(n.list_at(1).int_value()));
+				}
+
+				if (i >= atp.merkle_trees.end_index()) break;
+				bitfield const& verified_bitmask = (i >= verified.end_index()) ? empty_verified : verified[i];
+
+				aux::merkle_tree tree(fs.file_num_blocks(i), fs.blocks_per_piece(), fs.root_ptr(i));
+				if (i < mask.end_index() && !mask[i].empty())
+				{
+					tree.load_sparse_tree(trees[i], mask[i], verified_bitmask);
+				}
+				else
+				{
+					tree.load_tree(trees[i], verified_bitmask);
+				}
+
+				auto const& layer = tree.get_piece_layer();
+				std::vector<char> out_layer;
+				out_layer.reserve(layer.size() * sha256_hash::size());
+				for (auto const& h : layer)
+				{
+					// we're missing a piece layer. We can't return a valid
+					// torrent
+					if (h.is_all_zeros()) break;
+					out_layer.insert(out_layer.end(), h.data(), h.data() + sha256_hash::size());
+				}
+				v2_hashes.emplace_back(std::move(out_layer));
 			}
+			set_piece_layers(v2_hashes);
 		}
 
-		// extract creation date
-		std::int64_t const cd = torrent_file.dict_find_int_value("creation date", -1);
-		if (cd >= 0)
+		for (auto const& url : atp.url_seeds)
 		{
-			m_creation_date = std::time_t(cd);
-		}
-
-		// if there are any url-seeds, extract them
-		bdecode_node const url_seeds = torrent_file.dict_find("url-list");
-		if (url_seeds && url_seeds.type() == bdecode_node::string_t
-			&& url_seeds.string_length() > 0)
-		{
-			web_seed_entry ent(maybe_url_encode(url_seeds.string_value().to_string())
-				, web_seed_entry::url_seed);
-			if ((m_flags & multifile) && num_files() > 1)
-				ensure_trailing_slash(ent.url);
+			web_seed_entry ent(url);
+			ent.type = web_seed_entry::url_seed;
 			m_web_seeds.push_back(std::move(ent));
 		}
-		else if (url_seeds && url_seeds.type() == bdecode_node::list_t)
+
+		for (auto const& url : atp.http_seeds)
 		{
-			// only add a URL once
-			std::set<std::string> unique;
-			for (int i = 0, end(url_seeds.list_size()); i < end; ++i)
-			{
-				bdecode_node const url = url_seeds.list_at(i);
-				if (url.type() != bdecode_node::string_t) continue;
-				if (url.string_length() == 0) continue;
-				web_seed_entry ent(maybe_url_encode(url.string_value().to_string())
-					, web_seed_entry::url_seed);
-				if ((m_flags & multifile) && num_files() > 1)
-					ensure_trailing_slash(ent.url);
-				if (!unique.insert(ent.url).second) continue;
-				m_web_seeds.push_back(std::move(ent));
-			}
+			web_seed_entry ent(url);
+			ent.type = web_seed_entry::http_seed;
+			m_web_seeds.push_back(std::move(ent));
 		}
 
-		// if there are any http-seeds, extract them
-		bdecode_node const http_seeds = torrent_file.dict_find("httpseeds");
-		if (http_seeds && http_seeds.type() == bdecode_node::string_t
-			&& http_seeds.string_length() > 0)
+		for (auto const& n : atp.dht_nodes)
 		{
-			m_web_seeds.emplace_back(maybe_url_encode(http_seeds.string_value().to_string())
-				, web_seed_entry::http_seed);
-		}
-		else if (http_seeds && http_seeds.type() == bdecode_node::list_t)
-		{
-			// only add a URL once
-			std::set<std::string> unique;
-			for (int i = 0, end(http_seeds.list_size()); i < end; ++i)
-			{
-				bdecode_node const url = http_seeds.list_at(i);
-				if (url.type() != bdecode_node::string_t || url.string_length() == 0) continue;
-				std::string u = maybe_url_encode(url.string_value().to_string());
-				if (!unique.insert(u).second) continue;
-				m_web_seeds.emplace_back(std::move(u), web_seed_entry::http_seed);
-			}
+			m_nodes.emplace_back(n);
 		}
 
-		m_comment = torrent_file.dict_find_string_value("comment.utf-8").to_string();
-		if (m_comment.empty()) m_comment = torrent_file.dict_find_string_value("comment").to_string();
-		aux::verify_encoding(m_comment);
-
-		m_created_by = torrent_file.dict_find_string_value("created by.utf-8").to_string();
-		if (m_created_by.empty()) m_created_by = torrent_file.dict_find_string_value("created by").to_string();
-		aux::verify_encoding(m_created_by);
-
+		// TODO: collections
+		// TODO: similar
 		return true;
 	}
 
@@ -1747,6 +1694,7 @@ namespace {
 		auto const i = std::find_if(m_urls.begin(), m_urls.end()
 			, [&url](announce_entry const& ae) { return ae.url == url; });
 		if (i != m_urls.end()) return;
+		if (!lt::aux::is_valid_tracker_url(url)) return;
 
 		announce_entry e(url);
 		e.tier = std::uint8_t(tier);
@@ -1762,53 +1710,40 @@ namespace {
 	{
 		m_urls.clear();
 	}
+#endif
 
 #if TORRENT_ABI_VERSION == 1
-namespace {
-
-	struct filter_web_seed_type
-	{
-		explicit filter_web_seed_type(web_seed_entry::type_t t_) : t(t_) {}
-		void operator() (web_seed_entry const& w)
-		{ if (w.type == t) urls.push_back(w.url); }
-		std::vector<std::string> urls;
-		web_seed_entry::type_t t;
-	};
-}
-
 	std::vector<std::string> torrent_info::url_seeds() const
 	{
-		return std::for_each(m_web_seeds.begin(), m_web_seeds.end()
-			, filter_web_seed_type(web_seed_entry::url_seed)).urls;
+		std::vector<std::string> ret;
+		for (auto const& w : m_web_seeds)
+			ret.push_back(w.url);
+		return ret;
 	}
 
 	std::vector<std::string> torrent_info::http_seeds() const
 	{
-		return std::for_each(m_web_seeds.begin(), m_web_seeds.end()
-			, filter_web_seed_type(web_seed_entry::http_seed)).urls;
+		return {};
 	}
 #endif // TORRENT_ABI_VERSION
 
-	void torrent_info::add_url_seed(std::string const& url
-		, std::string const& ext_auth
-		, web_seed_entry::headers_t const& ext_headers)
+#if TORRENT_ABI_VERSION < 4
+	void torrent_info::add_url_seed(std::string const& url,
+		std::string const& extern_auth,
+		web_seed_entry::headers_t const& ext_headers)
 	{
-		m_web_seeds.emplace_back(url, web_seed_entry::url_seed
-			, ext_auth, ext_headers);
+		m_web_seeds.emplace_back(url, extern_auth, ext_headers);
 	}
 
-	void torrent_info::add_http_seed(std::string const& url
-		, std::string const& auth
-		, web_seed_entry::headers_t const& extra_headers)
-	{
-		m_web_seeds.emplace_back(url, web_seed_entry::http_seed
-			, auth, extra_headers);
-	}
+	void torrent_info::add_http_seed(
+		std::string const&, std::string const&, web_seed_entry::headers_t const&)
+	{}
 
 	void torrent_info::set_web_seeds(std::vector<web_seed_entry> seeds)
 	{
 		m_web_seeds = std::move(seeds);
 	}
+#endif
 
 	std::vector<sha1_hash> torrent_info::similar_torrents() const
 	{
@@ -1874,6 +1809,6 @@ namespace {
 	bool torrent_info::v1() const { return m_info_hash.has_v1(); }
 	bool torrent_info::v2() const { return m_info_hash.has_v2(); }
 
-TORRENT_VERSION_NAMESPACE_3_END
+TORRENT_VERSION_NAMESPACE_4_END
 
 }

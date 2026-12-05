@@ -51,13 +51,13 @@ see LICENSE file.
 
 namespace libtorrent {
 namespace aux {
+	struct torrent;
 	struct session_impl;
 }
 
 #if TORRENT_ABI_VERSION == 1
 	struct peer_list_entry;
 #endif
-	struct torrent;
 	struct client_data_t;
 
 #ifndef BOOST_NO_EXCEPTIONS
@@ -78,7 +78,7 @@ namespace aux {
 	struct TORRENT_EXPORT block_info
 	{
 		// this is the enum used for the block_info::state field.
-		enum block_state_t
+		enum block_state_t : std::uint8_t
 		{
 			// This block has not been downloaded or requested form any peer.
 			none,
@@ -100,28 +100,43 @@ namespace aux {
 		addr_t addr;
 
 		std::uint16_t port;
+
+		// the type of the addr union
+		// is_v6_addr:1 and num_peers:15 together fill exactly 16 bits (one uint16_t
+		// storage unit), so bytes_progress must start a new storage unit regardless
+		// of ABI. Clang's -Wms-bitfield-padding fires on any type transition between
+		// consecutive bit-fields without checking whether the prior unit is already
+		// full, making it a false positive here.
+#if defined __clang__ && defined __has_warning
+#  if __has_warning("-Wms-bitfield-padding")
+#    pragma clang diagnostic push
+#    pragma clang diagnostic ignored "-Wms-bitfield-padding"
+#  endif
+#endif
+		std::uint16_t is_v6_addr:1;
 	public:
+		// the number of peers that is currently requesting this block. Typically
+		// this is 0 or 1, but at the end of the torrent blocks may be requested
+		// by more peers in parallel to speed things up.
+		std::uint16_t num_peers:15;
 
 		// The peer is the ip address of the peer this block was downloaded from.
 		void set_peer(tcp::endpoint const& ep);
 		tcp::endpoint peer() const;
 
 		// the number of bytes that have been received for this block
-		unsigned bytes_progress:15;
+		std::uint32_t bytes_progress:15;
 
 		// the total number of bytes in this block.
-		unsigned block_size:15;
+		std::uint32_t block_size:15;
 
 		// the state this block is in (see block_state_t)
-		unsigned state:2;
-
-		// the number of peers that is currently requesting this block. Typically
-		// this is 0 or 1, but at the end of the torrent blocks may be requested
-		// by more peers in parallel to speed things up.
-		unsigned num_peers:14;
-	private:
-		// the type of the addr union
-		bool is_v6_addr:1;
+		std::uint32_t state:2;
+#if defined __clang__ && defined __has_warning
+#if __has_warning("-Wms-bitfield-padding")
+#pragma clang diagnostic pop
+#endif
+#endif
 	};
 
 	// This class holds information about pieces that have outstanding requests
@@ -219,7 +234,11 @@ namespace aux {
 	{
 		friend struct aux::session_impl;
 		friend struct session_handle;
-		friend struct torrent;
+		friend struct aux::torrent;
+
+		// ADL hook for ``boost::hash`` and the hash specialization for
+		// ``torrent_handle``. Two handles that refer to the same torrent
+		// hash to the same value.
 		TORRENT_EXPORT friend std::size_t hash_value(torrent_handle const& th);
 
 		// constructs a torrent handle that does not refer to a torrent.
@@ -246,7 +265,7 @@ namespace aux {
 		// flag when adding a piece that is actively being downloaded from other
 		// peers may have some unexpected consequences, as blocks currently
 		// being downloaded from peers may not be replaced.
-		static constexpr add_piece_flags_t overwrite_existing = 0_bit;
+		static inline constexpr add_piece_flags_t overwrite_existing = 0_bit;
 
 		// This function will write ``data`` to the storage as piece ``piece``,
 		// as if it had been downloaded from a peer.
@@ -267,11 +286,11 @@ namespace aux {
 		// The overload taking a raw pointer to the data is a blocking call. It
 		// won't return until the libtorrent thread has copied the data into its
 		// disk write buffer. ``data`` is expected to point to a buffer of as
-		// many bytes as the size of the specified piece. See
-		// file_storage::piece_size().
+		// many bytes as the size of the specified piece.
+		// For v2-only torrents, pieces at the end of files may not be full sized.
 		//
 		// The data in the buffer is copied and passed on to the disk IO thread
-		// to be written at a later point.
+		// to be written at some later point in time.
 		//
 		// The overload taking a ``std::vector<char>`` is not blocking, it will
 		// send the buffer to the main thread and return immediately.
@@ -286,10 +305,22 @@ namespace aux {
 		// alert, read_piece_alert. Since this alert is a response to an explicit
 		// call, it will always be posted, regardless of the alert mask.
 		//
-		// Note that if you read multiple pieces, the read operations are not
-		// guaranteed to finish in the same order as you initiated them.
+		// .. note:: that if you read multiple pieces, the read operations are not
+		//    guaranteed to finish in the same order as you initiated them.
+		//
+		// .. note:: the size of the buffer passed back in the alert is not
+		//    necessarily piece_length() long. The last piece or pieces at the end
+		//    of files (in v2 and hybrid torrents) are not full size.
 		void read_piece(piece_index_t piece) const;
 
+		// These functions set the first piece and the last piece of the range
+		// for the piece picker. They start downloading from the specified piece
+		// in sequential download mode, which is enabled. If the last piece is
+		// omitted then it is implicitly set to the end of the file the first
+		// piece is set to. If the torrent metadata has not been downloaded yet
+		// then the functions do nothing.
+		void set_sequential_range(piece_index_t first_piece, piece_index_t last_piece) const;
+		void set_sequential_range(piece_index_t first_piece) const;
 		// Returns true if this piece has been completely downloaded and written
 		// to disk, and false otherwise.
 		bool have_piece(piece_index_t piece) const;
@@ -317,30 +348,32 @@ namespace aux {
 
 		// calculates ``distributed_copies``, ``distributed_full_copies`` and
 		// ``distributed_fraction``.
-		static constexpr status_flags_t query_distributed_copies = 0_bit;
+		static inline constexpr status_flags_t query_distributed_copies = 0_bit;
 
 		// includes partial downloaded blocks in ``total_done`` and
 		// ``total_wanted_done``.
-		static constexpr status_flags_t query_accurate_download_counters = 1_bit;
+		static inline constexpr status_flags_t query_accurate_download_counters = 1_bit;
 
 		// includes ``last_seen_complete``.
-		static constexpr status_flags_t query_last_seen_complete = 2_bit;
+		static inline constexpr status_flags_t query_last_seen_complete = 2_bit;
 		// populate the ``pieces`` field in torrent_status.
-		static constexpr status_flags_t query_pieces = 3_bit;
+		static inline constexpr status_flags_t query_pieces = 3_bit;
 		// includes ``verified_pieces`` (only applies to torrents in *seed
 		// mode*).
-		static constexpr status_flags_t query_verified_pieces = 4_bit;
+		static inline constexpr status_flags_t query_verified_pieces = 4_bit;
 		// includes ``torrent_file``, which is all the static information from
 		// the .torrent file.
-		static constexpr status_flags_t query_torrent_file = 5_bit;
+		static inline constexpr status_flags_t query_torrent_file = 5_bit;
 		// includes ``name``, the name of the torrent. This is either derived
 		// from the .torrent file, or from the ``&dn=`` magnet link argument
 		// or possibly some other source. If the name of the torrent is not
 		// known, this is an empty string.
-		static constexpr status_flags_t query_name = 6_bit;
+		static inline constexpr status_flags_t query_name = 6_bit;
 		// includes ``save_path``, the path to the directory the files of the
 		// torrent are saved to.
-		static constexpr status_flags_t query_save_path = 7_bit;
+		static inline constexpr status_flags_t query_save_path = 7_bit;
+		// includes ``renamed_files``, a map of files that have been renamed in this torrent.
+		static inline constexpr status_flags_t query_renamed_files = 8_bit;
 
 		// ``status()`` will return a structure with information about the status
 		// of this torrent. If the torrent_handle is invalid, it will throw
@@ -370,6 +403,14 @@ namespace aux {
 		// with information about pieces that are partially downloaded or not
 		// downloaded but partially requested. See partial_piece_info for the
 		// fields in the returned vector.
+		//
+		// .. warning::
+		// 	``get_download_queue()`` is prone to threading errors. The
+		// 	block_info pointers its return value points to are owned by the
+		// 	session and will be cleared the next time ``get_download_queue()``
+		// 	is called. Therefore it's not safe to call this function from
+		// 	multiple threads. Using ``post_download_queue()`` is a safe
+		// 	alternative.
 		void post_download_queue() const;
 		std::vector<partial_piece_info> get_download_queue() const;
 		void get_download_queue(std::vector<partial_piece_info>& queue) const;
@@ -378,7 +419,7 @@ namespace aux {
 		// downloaded, by passing alert_when_available. When set, the
 		// read_piece_alert alert will be delivered, with the piece data, when
 		// it's downloaded.
-		static constexpr deadline_flags_t alert_when_available = 0_bit;
+		static inline constexpr deadline_flags_t alert_when_available = 0_bit;
 
 		// This function sets or resets the deadline associated with a specific
 		// piece index (``index``). libtorrent will attempt to download this
@@ -472,14 +513,18 @@ namespace aux {
 		std::vector<std::int64_t> file_progress(file_progress_flags_t flags = {}) const;
 		void post_file_progress(file_progress_flags_t flags) const;
 
-		// This function returns a vector with status about files
+		// ``file_status()`` returns a vector with status about files
 		// that are open for this torrent. Any file that is not open
 		// will not be reported in the vector, i.e. it's possible that
 		// the vector is empty when returning, if none of the files in the
 		// torrent are currently open.
 		//
+		// ``post_file_status()`` will trigger a file_status_alert to be posted,
+		// containing the open-file state of all currently open files in the torrent.
+		//
 		// See open_file_state
 		std::vector<open_file_state> file_status() const;
+		void post_file_status() const;
 
 		// If the torrent is in an error state (i.e. ``torrent_status::error`` is
 		// non-empty), this will clear the error and start the torrent again.
@@ -528,13 +573,18 @@ namespace aux {
 		void remove_url_seed(std::string const& url) const;
 		std::set<std::string> url_seeds() const;
 
+#if TORRENT_ABI_VERSION < 4
 		// These functions are identical as the ``*_url_seed()`` variants, but
 		// they operate on `BEP 17`_ web seeds instead of `BEP 19`_.
 		//
 		// See http-seeding_ for more information.
+		TORRENT_DEPRECATED
 		void add_http_seed(std::string const& url) const;
+		TORRENT_DEPRECATED
 		void remove_http_seed(std::string const& url) const;
+		TORRENT_DEPRECATED
 		std::set<std::string> http_seeds() const;
+#endif
 
 		// add the specified extension to this torrent. The ``ext`` argument is
 		// a function that will be called from within libtorrent's context
@@ -584,10 +634,10 @@ namespace aux {
 		// transferring the blocks that were requested from it, it is
 		// disconnected. This is a graceful shut down of the torrent in the sense
 		// that no downloaded bytes are wasted.
-		static constexpr pause_flags_t graceful_pause = 0_bit;
+		static inline constexpr pause_flags_t graceful_pause = 0_bit;
 
 		// hidden
-		TORRENT_DEPRECATED static constexpr pause_flags_t clear_disk_cache = 1_bit;
+		TORRENT_DEPRECATED static inline constexpr pause_flags_t clear_disk_cache = 1_bit;
 
 		// ``pause()``, and ``resume()`` will disconnect all peers and reconnect
 		// all peers respectively. When a torrent is paused, it will however
@@ -652,29 +702,24 @@ namespace aux {
 		// the disk cache will be flushed before creating the resume data.
 		// This avoids a problem with file timestamps in the resume data in
 		// case the cache hasn't been flushed yet.
-		static constexpr resume_data_flags_t flush_disk_cache = 0_bit;
+		static inline constexpr resume_data_flags_t flush_disk_cache = 0_bit;
 
 		// the resume data will contain the metadata from the torrent file as
 		// well. This is useful for clients that don't keep .torrent files
 		// around separately, or for torrents that were added via a magnet link.
-		static constexpr resume_data_flags_t save_info_dict = 1_bit;
-
-		// this flag has the same behavior as the combination of:
-		// if_counters_changed | if_download_progress | if_config_changed |
-		// if_state_changed | if_metadata_changed
-		static constexpr resume_data_flags_t only_if_modified = 2_bit;
+		static inline constexpr resume_data_flags_t save_info_dict = 1_bit;
 
 		// save resume data if any counters has changed since the last time
 		// resume data was saved. This includes upload/download counters, active
 		// time counters and scrape data. A torrent that is not paused will have
 		// its active time counters incremented continuously.
-		static constexpr resume_data_flags_t if_counters_changed = 3_bit;
+		static inline constexpr resume_data_flags_t if_counters_changed = 3_bit;
 
 		// save the resume data if any blocks have been downloaded since the
 		// last time resume data was saved. This includes:
 		// * checking existing files on disk
 		// * downloading a block from a peer
-		static constexpr resume_data_flags_t if_download_progress = 4_bit;
+		static inline constexpr resume_data_flags_t if_download_progress = 4_bit;
 
 		// save the resume data if configuration options changed since last time
 		// the resume data was saved. This includes:
@@ -689,7 +734,7 @@ namespace aux {
 		// * enable/disable sequential-mode
 		// * files renamed
 		// * storage moved (save_path changed)
-		static constexpr resume_data_flags_t if_config_changed = 5_bit;
+		static inline constexpr resume_data_flags_t if_config_changed = 5_bit;
 
 		// save the resume data if torrent state has changed since last time the
 		// resume data was saved. This includes:
@@ -697,23 +742,37 @@ namespace aux {
 		// * paused state
 		// * super-seeding
 		// * seed-mode
-		static constexpr resume_data_flags_t if_state_changed = 6_bit;
+		static inline constexpr resume_data_flags_t if_state_changed = 6_bit;
 
 		// save the resume data if any *metadata* changed since the last time
 		// resume data was saved. This includes:
 		// * add/remove web seeds
 		// * add/remove trackers
 		// * receiving metadata for a magnet link
-		static constexpr resume_data_flags_t if_metadata_changed = 7_bit;
+		static inline constexpr resume_data_flags_t if_metadata_changed = 7_bit;
 
-		// ``save_resume_data()`` asks libtorrent to generate fast-resume data for
-		// this torrent. The fast resume data (stored in an add_torrent_params
-		// object) can be used to resume a torrent in the next session without
-		// having to check all files for which pieces have been downloaded. It
-		// can also be used to save a .torrent file for a torrent_handle.
+		// this flag has the same behavior as the combination of:
+		// if_counters_changed | if_download_progress | if_config_changed |
+		// if_state_changed | if_metadata_changed
+		static inline constexpr resume_data_flags_t only_if_modified = if_metadata_changed
+			| if_state_changed
+			| if_config_changed
+			| if_download_progress
+			| if_counters_changed;
+
+		// ``save_resume_data()`` and ``get_resume_data()`` asks libtorrent to
+		// generate fast-resume data for this torrent. The fast resume data
+		// (stored in an add_torrent_params object) can be used to resume a
+		// torrent in the next session without having to check all files for
+		// which pieces have been downloaded. It can also be used to save a
+		// .torrent file for a torrent_handle.
 		//
-		// This operation is asynchronous, ``save_resume_data`` will return
-		// immediately. The resume data is delivered when it's done through a
+		// ``get_resume_data()`` is synchronous and will block the calling
+		// thread until the resume data is ready and returned from the
+		// libtorrent main thread.
+		///
+		// ``save_resume_data()`` is asynchronous. It will return immediately
+		// and deliver the resume data is when it's done through a
 		// save_resume_data_alert.
 		//
 		// The operation will fail, and post a save_resume_data_failed_alert
@@ -762,10 +821,8 @@ namespace aux {
 		//
 		//	while (outstanding_resume_data > 0)
 		//	{
-		//		alert const* a = ses.wait_for_alert(seconds(30));
-		//
 		//		// if we don't get an alert within 30 seconds, abort
-		//		if (a == nullptr) break;
+		//		if (!ses.wait_for_alert(seconds(30))) break;
 		//
 		//		std::vector<alert*> alerts;
 		//		ses.pop_alerts(&alerts);
@@ -803,6 +860,7 @@ namespace aux {
 		//	report that they don't need to save resume data again, and skipped by
 		//	the initial loop, and thwart the counter otherwise.
 		void save_resume_data(resume_data_flags_t flags = {}) const;
+		add_torrent_params get_resume_data(resume_data_flags_t flags = {}) const;
 
 		// This function returns true if anything that is stored in the resume
 		// data has changed since the last time resume data was saved.
@@ -907,6 +965,33 @@ namespace aux {
 		// call save_resume_data() and write_torrent_file() the
 		// add_torrent_params object passed back in the alert.
 		//
+		// Note that a torrent added from a magnet link may not have the full
+		// merkle trees for all files, and hence not have the complete piece
+		// layers. In that state, you cannot create a .torrent file from the
+		// torrent_info returned. Once the torrent completes downloading all
+		// files, becoming a seed, you can make a .torrent file from it.
+		//
+		// If any files in the torrent have been renamed, using
+		// torrent_handle::rename_file(), the new names will not be reflected
+		// in the returned torrent_info object.
+		std::shared_ptr<const torrent_info> torrent_file() const;
+
+		// Returns a copy of the renamed_files object for this torrent. This
+		// records all file renames applied via torrent_handle::rename_file().
+		// To get a complete view of the current file layout (original names
+		// plus any renames), combine this with the file_storage from
+		// torrent_file()->layout():
+		//
+		// .. code:: c++
+		//
+		//	auto tf = handle.torrent_file();
+		//	auto renames = handle.get_renamed_files();
+		//	lt::filenames fn(tf->layout(), renames);
+		//	for (auto i : fn.file_range())
+		//		std::cout << fn.file_path(i) << "\n";
+		//
+		renamed_files get_renamed_files() const;
+#if TORRENT_ABI_VERSION < 4
 		// torrent_file_with_hashes() returns a *copy* of the internal
 		// torrent_info and piece layer hashes (if it's a v2 torrent). The piece
 		// layers will only be included if they are available. If this torrent
@@ -917,15 +1002,9 @@ namespace aux {
 		// The torrent_file_with_hashes() is here for backwards compatibility
 		// when constructing a create_torrent object from a torrent_info that's
 		// in a session. Prefer save_resume_data() + write_torrent_file().
-		//
-		// Note that a torrent added from a magnet link may not have the full
-		// merkle trees for all files, and hence not have the complete piece
-		// layers. In that state, you cannot create a .torrent file even from
-		// the torrent_info returned from torrent_file_with_hashes(). Once the
-		// torrent completes downloading all files, becoming a seed, you can
-		// make a .torrent file from it.
-		std::shared_ptr<const torrent_info> torrent_file() const;
+		TORRENT_DEPRECATED
 		std::shared_ptr<torrent_info> torrent_file_with_hashes() const;
+#endif
 
 		// returns the piece layers for all files in the torrent. If this is a
 		// v1 torrent (and doesn't have any piece layers) it returns an empty
@@ -1126,6 +1205,10 @@ namespace aux {
 		void prioritize_files(std::vector<download_priority_t> const& files) const;
 		std::vector<download_priority_t> get_file_priorities() const;
 
+		// ``post_file_priorities()`` will trigger a file_priorities_alert to be
+		// posted, containing the download priority of each file in the torrent.
+		void post_file_priorities() const;
+
 #if TORRENT_ABI_VERSION == 1
 		TORRENT_DEPRECATED
 		void prioritize_files(std::vector<int> const& files) const;
@@ -1136,7 +1219,12 @@ namespace aux {
 		// by default, force-reannounce will still honor the min-interval
 		// published by the tracker. If this flag is set, it will be ignored
 		// and the tracker is announced immediately.
-		static constexpr reannounce_flags_t ignore_min_interval = 0_bit;
+		static inline constexpr reannounce_flags_t ignore_min_interval = 0_bit;
+
+		// by default, force-reannounce will queue the announce normally.
+		// If this flag is set, the announce will be put at the front of the
+		// tracker queue for immediate processing.
+		static constexpr reannounce_flags_t high_priority = 1_bit;
 
 		// ``force_reannounce()`` will force this torrent to do another tracker
 		// request, to receive new peers. The ``seconds`` argument specifies how
@@ -1151,14 +1239,16 @@ namespace aux {
 		// If set to -1 (which is the default), all trackers are re-announce.
 		//
 		// The ``flags`` argument can be used to affect the re-announce. See
-		// ignore_min_interval.
+		// ignore_min_interval and high_priority.
 		//
 		// ``force_dht_announce`` will announce the torrent to the DHT
 		// immediately.
 		//
 		// ``force_lsd_announce`` will announce the torrent on LSD
 		// immediately.
-		void force_reannounce(int seconds = 0, int idx = -1, reannounce_flags_t = {}) const;
+		void force_reannounce(int seconds, int idx, reannounce_flags_t = {}) const;
+		void force_reannounce(int seconds, std::string const& url, reannounce_flags_t = {}) const;
+		void force_reannounce(int seconds = 0, reannounce_flags_t = {}) const;
 		void force_dht_announce() const;
 		void force_lsd_announce() const;
 
@@ -1182,7 +1272,9 @@ namespace aux {
 		// ``num_incomplete`` fields in the torrent_status struct once it
 		// completes. When it completes, it will generate a scrape_reply_alert.
 		// If it fails, it will generate a scrape_failed_alert.
-		void scrape_tracker(int idx = -1) const;
+		void scrape_tracker(int idx) const;
+		void scrape_tracker() const;
+		void scrape_tracker(std::string url) const;
 
 		// ``set_upload_limit`` will limit the upload bandwidth used by this
 		// particular torrent to the limit you set. It is given as the number of
@@ -1216,6 +1308,16 @@ namespace aux {
 		// For possible values of ``flags``, see pex_flags_t.
 		void connect_peer(tcp::endpoint const& adr, peer_source_flags_t source = {}
 			, pex_flags_t flags = pex_encryption | pex_utp | pex_holepunch) const;
+
+		// Connect to an i2p peer, identified by the SHA-256 hash of its i2p
+		// destination (the same form as peer_info::i2p_destination()). The
+		// destination is resolved via the SAM bridge before connecting, so this
+		// requires a SAM bridge to be configured (see
+		// settings_pack::i2p_hostname). If the SAM connection is not
+		// established yet, the request is queued until it is. If no SAM bridge
+		// is configured, or libtorrent was built without i2p support, this call
+		// has no effect.
+		void connect_peer(sha256_hash const& i2p_dest, peer_source_flags_t source = {}) const;
 
 		// This will disconnect all peers and clear the peer list for this
 		// torrent. New peers will have to be acquired before resuming, from
@@ -1316,7 +1418,7 @@ namespace aux {
 
 		// Renames the file with the given index asynchronously. The rename
 		// operation is complete when either a file_renamed_alert or
-		// file_rename_failed_alert is posted.
+		// file_rename_failed_alert is posted. ``new_name`` must not be empty.
 		void rename_file(file_index_t index, std::string const& new_name) const;
 
 #if TORRENT_ABI_VERSION == 1
@@ -1359,13 +1461,14 @@ namespace aux {
 		// be relied on as little as possible. Accessing the handle returned by
 		// this function is not thread safe outside of libtorrent's internal
 		// thread (which is used to invoke plugin callbacks).
-		// The ``torrent`` class is not only eligible for changing ABI across
+		//
+		// The ``aux::torrent`` class is not only eligible for changing ABI across
 		// minor versions of libtorrent, its layout is also dependent on build
 		// configuration. This adds additional requirements on a client to be
 		// built with the exact same build configuration as libtorrent itself.
 		// i.e. the ``TORRENT_`` macros must match between libtorrent and the
 		// client builds.
-		std::shared_ptr<torrent> native_handle() const;
+		std::shared_ptr<aux::torrent> native_handle() const;
 
 		// returns the userdata pointer as set in add_torrent_params
 		client_data_t userdata() const;
@@ -1378,20 +1481,19 @@ namespace aux {
 		bool in_session() const;
 
 	private:
+		template <typename Fun, typename... Args>
+		TORRENT_UNEXPORT void async_call(Fun f, Args&&... a) const;
 
-		template<typename Fun, typename... Args>
-		void async_call(Fun f, Args&&... a) const;
+		template <typename Fun, typename... Args>
+		TORRENT_UNEXPORT void sync_call(Fun f, Args&&... a) const;
 
-		template<typename Fun, typename... Args>
-		void sync_call(Fun f, Args&&... a) const;
+		template <typename Ret, typename Fun, typename... Args>
+		TORRENT_UNEXPORT Ret sync_call_ret(Ret def, Fun f, Args&&... a) const;
 
-		template<typename Ret, typename Fun, typename... Args>
-		Ret sync_call_ret(Ret def, Fun f, Args&&... a) const;
-
-		explicit torrent_handle(std::weak_ptr<torrent> const& t)
+		explicit torrent_handle(std::weak_ptr<aux::torrent> const& t)
 		{ if (!t.expired()) m_torrent = t; }
 
-		std::weak_ptr<torrent> m_torrent;
+		std::weak_ptr<aux::torrent> m_torrent;
 	};
 }
 

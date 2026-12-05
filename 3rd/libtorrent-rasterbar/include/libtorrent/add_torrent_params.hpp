@@ -76,7 +76,7 @@ TORRENT_VERSION_NAMESPACE_3
 		add_torrent_params();
 		~add_torrent_params();
 		add_torrent_params(add_torrent_params&&) noexcept;
-		add_torrent_params& operator=(add_torrent_params&&) &;
+		add_torrent_params& operator=(add_torrent_params&&) & noexcept;
 		add_torrent_params(add_torrent_params const&);
 		add_torrent_params& operator=(add_torrent_params const&) &;
 
@@ -87,7 +87,7 @@ TORRENT_VERSION_NAMESPACE_3
 		using flags_t = torrent_flags_t;
 
 #define DECL_FLAG(name) \
-		TORRENT_DEPRECATED static constexpr torrent_flags_t flag_##name = torrent_flags::name
+		TORRENT_DEPRECATED static inline constexpr torrent_flags_t flag_##name = torrent_flags::name
 
 			DECL_FLAG(seed_mode);
 			DECL_FLAG(upload_mode);
@@ -120,28 +120,32 @@ TORRENT_VERSION_NAMESPACE_3
 
 		// torrent_info object with the torrent to add. Unless the
 		// info_hash is set, this is required to be initialized.
+#if TORRENT_ABI_VERSION < 4
 		std::shared_ptr<torrent_info> ti;
+#else
+		std::shared_ptr<torrent_info const> ti;
+#endif
 
 		// If the torrent doesn't have a tracker, but relies on the DHT to find
 		// peers, the ``trackers`` can specify tracker URLs for the torrent.
-		aux::noexcept_movable<std::vector<std::string>> trackers;
+		std::vector<std::string> trackers;
 
 		// the tiers the URLs in ``trackers`` belong to. Trackers belonging to
 		// different tiers may be treated differently, as defined by the multi
 		// tracker extension. This is optional, if not specified trackers are
 		// assumed to be part of tier 0, or whichever the last tier was as
 		// iterating over the trackers.
-		aux::noexcept_movable<std::vector<int>> tracker_tiers;
+		std::vector<int> tracker_tiers;
 
 		// a list of hostname and port pairs, representing DHT nodes to be added
 		// to the session (if DHT is enabled). The hostname may be an IP address.
-		aux::noexcept_movable<std::vector<std::pair<std::string, int>>> dht_nodes;
+		std::vector<std::pair<std::string, int>> dht_nodes;
 
 		// in case there's no other name in this torrent, this name will be used.
 		// The name out of the torrent_info object takes precedence if available.
 		std::string name;
 
-		// the path where the torrent is or will be stored.
+		// The path to the directory where the torrent is or will be stored.
 		//
 		// .. note::
 		// 	On windows this path (and other paths) are interpreted as UNC
@@ -151,6 +155,18 @@ TORRENT_VERSION_NAMESPACE_3
 		// Setting this to an absolute path performs slightly better than a
 		// relative path.
 		std::string save_path;
+
+		// This is an optional field. If set, the part-file for this torrent
+		// will be stored in the specified subdirectory, still inside its
+		// download directory. i.e. ``part_file_dir`` is a relative directory.
+		// The part file name is disambiguated by including the info-hash, in
+		// hexadecimal form. By default it's stored directly in the download
+		// directory. If the storage for a torrent is moved, the part file is
+		// also moved along with it, to the new download directory.
+		// A part file contains partial pieces that need to be downloaded in
+		// order to verify hashes and seeding, but are part of files whose
+		// priority is zero.
+		std::string part_file_dir;
 
 		// One of the values from storage_mode_t. For more information, see
 		// storage-allocation_.
@@ -171,7 +187,7 @@ TORRENT_VERSION_NAMESPACE_3
 		// in the torrent, the remaining files (not covered by this) will still
 		// have the default download priority. This default can be changed by
 		// setting the default_dont_download torrent_flag.
-		aux::noexcept_movable<std::vector<download_priority_t>> file_priorities;
+		std::vector<download_priority_t> file_priorities;
 
 		// torrent extension construction functions can be added to this vector
 		// to have them be added immediately when the torrent is constructed.
@@ -179,7 +195,7 @@ TORRENT_VERSION_NAMESPACE_3
 		// to avoid race conditions. For instance it may be important to have the
 		// plugin catch events that happen very early on after the torrent is
 		// created.
-		aux::noexcept_movable<std::vector<std::function<std::shared_ptr<torrent_plugin>(torrent_handle const&, client_data_t)>>>
+		std::vector<std::function<std::shared_ptr<torrent_plugin>(torrent_handle const&, client_data_t)>>
 			extensions;
 
 		// the default tracker id to be used when announcing to trackers. By
@@ -272,24 +288,24 @@ TORRENT_VERSION_NAMESPACE_3
 		int num_downloaded = -1;
 
 		// URLs can be added to these two lists to specify additional web
-		// seeds to be used by the torrent. If the ``flag_override_web_seeds``
+		// seeds to be used by the torrent. If the ``override_web_seeds`` flag
 		// is set, these will be the _only_ ones to be used. i.e. any web seeds
 		// found in the .torrent file will be overridden.
 		//
-		// http_seeds expects URLs to web servers implementing the original HTTP
-		// seed specification `BEP 17`_.
-		//
-		// url_seeds expects URLs to regular web servers, aka "get right" style,
+		// URLs are expected to be regular web servers, aka "get right" style,
 		// specified in `BEP 19`_.
-		aux::noexcept_movable<std::vector<std::string>> http_seeds;
-		aux::noexcept_movable<std::vector<std::string>> url_seeds;
+#if TORRENT_ABI_VERSION < 4
+		TORRENT_DEPRECATED
+		std::vector<std::string> http_seeds;
+#endif
+		std::vector<std::string> url_seeds;
 
 		// peers to add to the torrent, to be tried to be connected to as
 		// bittorrent peers.
-		aux::noexcept_movable<std::vector<tcp::endpoint>> peers;
+		std::vector<tcp::endpoint> peers;
 
-		// peers banned from this torrent. The will not be connected to
-		aux::noexcept_movable<std::vector<tcp::endpoint>> banned_peers;
+		// peers banned from this torrent. They will not be connected to
+		std::vector<tcp::endpoint> banned_peers;
 
 		// this is a map of partially downloaded piece. The key is the piece index
 		// and the value is a bitfield where each bit represents a 16 kiB block.
@@ -309,7 +325,7 @@ TORRENT_VERSION_NAMESPACE_3
 		// element in the vector represent the piece with the same index. If you
 		// set both file- and piece priorities, file priorities will take
 		// precedence.
-		aux::noexcept_movable<std::vector<download_priority_t>> piece_priorities;
+		std::vector<download_priority_t> piece_priorities;
 
 #if TORRENT_ABI_VERSION <= 2
 		// support for BEP 30 merkle torrents has been removed
@@ -317,7 +333,7 @@ TORRENT_VERSION_NAMESPACE_3
 		// if this is a merkle tree torrent, and you're seeding, this field must
 		// be set. It is all the hashes in the binary tree, with the root as the
 		// first entry. See torrent_info::set_merkle_tree() for more info.
-		TORRENT_DEPRECATED aux::noexcept_movable<std::vector<sha1_hash>> merkle_tree;
+		TORRENT_DEPRECATED std::vector<sha1_hash> merkle_tree;
 #endif
 
 		// v2 hashes, if known
@@ -329,12 +345,12 @@ TORRENT_VERSION_NAMESPACE_3
 		// set bit means the next hash in the corresponding vector in
 		// ``merkle_trees`` is the hash for that node. This is an optimization
 		// to avoid storing a lot of zeros.
-		aux::vector<std::vector<bool>, file_index_t> merkle_tree_mask;
+		aux::vector<bitfield, file_index_t> merkle_tree_mask;
 
 		// bit-fields indicating which v2 leaf hashes have been verified
 		// against the root hash. If this vector is empty and merkle_trees is
 		// non-empty it implies that all hashes in merkle_trees are verified.
-		aux::vector<std::vector<bool>, file_index_t> verified_leaf_hashes;
+		aux::vector<bitfield, file_index_t> verified_leaf_hashes;
 
 		// this is a map of file indices in the torrent and new filenames to be
 		// applied before the torrent is added.
@@ -346,6 +362,19 @@ TORRENT_VERSION_NAMESPACE_3
 		// payload for this torrent.
 		std::time_t last_download = 0;
 		std::time_t last_upload = 0;
+
+		// if a comment is found in the torrent file
+		// this will be set to that comment
+		std::string comment;
+
+		// an optional string naming the software used
+		// to create the torrent file
+		std::string created_by;
+
+		// if a creation date is found in the torrent file
+		// this will be set to that, otherwise it'll be
+		// 1970, Jan 1
+		std::time_t creation_date = 0;
 
 #if TORRENT_ABI_VERSION == 1
 		// deprecated in 1.2
@@ -369,7 +398,7 @@ TORRENT_VERSION_NAMESPACE_3
 		// torrent_handle. See fast-resume_. The ``vector`` that is passed in
 		// will be swapped into the running torrent instance with
 		// ``std::vector::swap()``.
-		TORRENT_DEPRECATED aux::noexcept_movable<std::vector<char>> resume_data;
+		TORRENT_DEPRECATED std::vector<char> resume_data;
 
 		// to support the deprecated use case of reading the resume data into
 		// resume_data field and getting a reject alert, any parse failure is
@@ -378,6 +407,11 @@ TORRENT_VERSION_NAMESPACE_3
 		error_code internal_resume_data_error;
 #endif // TORRENT_ABI_VERSION
 
+		// If this torrent is an infohash only SSL torrent, specify the root
+		// certificate here.
+		// If a peer does not have a matching certificate during metadata
+		// exchange it will be rejected and the download will not proceed.
+		std::string root_certificate;
 	};
 
 TORRENT_VERSION_NAMESPACE_3_END

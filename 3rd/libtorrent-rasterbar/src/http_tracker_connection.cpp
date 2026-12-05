@@ -25,12 +25,12 @@ see LICENSE file.
 #include <algorithm>
 #include <cstdio> // for snprintf
 #include <cinttypes> // for PRId64 et.al.
+#include <limits>
 
-#include "libtorrent/aux_/tracker_manager.hpp"
 #include "libtorrent/aux_/http_tracker_connection.hpp"
 #include "libtorrent/aux_/http_connection.hpp"
 #include "libtorrent/aux_/escape_string.hpp"
-#include "libtorrent/io.hpp"
+#include "libtorrent/aux_/io_bytes.hpp"
 #include "libtorrent/socket.hpp"
 #include "libtorrent/aux_/string_util.hpp" // for is_i2p_url
 #include "libtorrent/aux_/session_settings.hpp"
@@ -39,7 +39,17 @@ see LICENSE file.
 #include "libtorrent/aux_/parse_url.hpp"
 #include "libtorrent/aux_/array.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
+
+	namespace {
+
+		bool valid_compact_peer_list(int const len, int const entry_size)
+		{
+			TORRENT_ASSERT(entry_size > 0);
+			return len >= 0 && len % entry_size == 0;
+		}
+
+	}
 
 	http_tracker_connection::http_tracker_connection(
 		io_context& ios
@@ -98,7 +108,7 @@ namespace libtorrent {
 		}
 
 		url += "info_hash=";
-		url += escape_string({tracker_req().info_hash.data(), 20});
+		url += lt::escape_string({tracker_req().info_hash.data(), 20});
 
 		if (!(tracker_req().kind & tracker_request::scrape_request))
 		{
@@ -117,7 +127,7 @@ namespace libtorrent {
 				"&numwant=%d"
 				"&compact=1"
 				"&no_peer_id=1"
-				, escape_string({tracker_req().pid.data(), 20}).c_str()
+				, lt::escape_string({tracker_req().pid.data(), 20}).c_str()
 				// the i2p tracker seems to verify that the port is not 0,
 				// even though it ignores it otherwise
 				, tracker_req().listen_port
@@ -143,7 +153,7 @@ namespace libtorrent {
 			if (!tracker_req().trackerid.empty())
 			{
 				url += "&trackerid=";
-				url += escape_string(tracker_req().trackerid);
+				url += lt::escape_string(tracker_req().trackerid);
 			}
 
 #if TORRENT_USE_I2P
@@ -167,7 +177,7 @@ namespace libtorrent {
 				std::string const& announce_ip = settings.get_str(settings_pack::announce_ip);
 				if (!announce_ip.empty())
 				{
-					url += "&ip=" + escape_string(announce_ip);
+					url += "&ip=" + lt::escape_string(announce_ip);
 				}
 			}
 		}
@@ -178,7 +188,7 @@ namespace libtorrent {
 			{
 				std::string const ip = v4.to_string();
 				url += "&ipv4=";
-				url += escape_string(ip);
+				url += lt::escape_string(ip);
 			}
 		}
 		if (!tracker_req().ipv6.empty() && !i2p)
@@ -187,7 +197,7 @@ namespace libtorrent {
 			{
 				std::string const ip = v6.to_string();
 				url += "&ipv6=";
-				url += escape_string(ip);
+				url += lt::escape_string(ip);
 			}
 		}
 
@@ -201,9 +211,9 @@ namespace libtorrent {
 		}
 
 		using namespace std::placeholders;
-		m_tracker_connection = std::make_shared<http_connection>(m_ioc, m_man.host_resolver()
+		m_tracker_connection = std::make_shared<aux::http_connection>(m_ioc, m_man.host_resolver()
 			, std::bind(&http_tracker_connection::on_response, shared_from_this(), _1, _2, _3)
-			, true, settings.get_int(settings_pack::max_http_recv_buffer_size)
+			, settings.get_int(settings_pack::max_http_recv_buffer_size)
 			, std::bind(&http_tracker_connection::on_connect, shared_from_this(), _1)
 			, std::bind(&http_tracker_connection::on_filter, shared_from_this(), _1, _2)
 			, std::bind(&http_tracker_connection::on_filter_hostname, shared_from_this(), _1, _2)
@@ -279,7 +289,7 @@ namespace libtorrent {
 	}
 
 	// endpoints is an in-out parameter
-	void http_tracker_connection::on_filter(http_connection& c
+	void http_tracker_connection::on_filter(aux::http_connection& c
 		, std::vector<tcp::endpoint>& endpoints)
 	{
 		// filter all endpoints we cannot reach from this listen socket, which may
@@ -320,8 +330,12 @@ namespace libtorrent {
 
 			// this is mitigation for Server Side request forgery. Any tracker
 			// announce to localhost need to look like a standard BitTorrent
-			// announce
-			if (path.substr(0, 9) != "/announce")
+			// announce. Anything after "/announce" (and before the query
+			// string or fragment) that could introduce a path separator, like
+			// "/../", a backslash or a percent-encoding, could make the server
+			// resolve it to a different path
+			if (path.substr(0, 9) != "/announce"
+				|| path.find_first_of("/\\%", 9) < path.find_first_of("?#"))
 			{
 				for (auto i = endpoints.begin(); i != endpoints.end();)
 				{
@@ -363,7 +377,7 @@ namespace libtorrent {
 	}
 
 	// returns true if the hostname is allowed
-	bool http_tracker_connection::on_filter_hostname(http_connection&
+	bool http_tracker_connection::on_filter_hostname(aux::http_connection&
 		, string_view hostname)
 	{
 		aux::session_settings const& settings = m_man.settings();
@@ -371,7 +385,7 @@ namespace libtorrent {
 		return !is_idna(hostname);
 	}
 
-	void http_tracker_connection::on_connect(http_connection& c)
+	void http_tracker_connection::on_connect(aux::http_connection& c)
 	{
 		error_code ec;
 		tcp::endpoint ep = c.socket().remote_endpoint(ec);
@@ -379,7 +393,7 @@ namespace libtorrent {
 	}
 
 	void http_tracker_connection::on_response(error_code const& ec
-		, http_parser const& parser, span<char const> data)
+		, aux::http_parser const& parser, span<char const> data)
 	{
 		// keep this alive
 		std::shared_ptr<http_tracker_connection> me(shared_from_this());
@@ -412,12 +426,16 @@ namespace libtorrent {
 		std::shared_ptr<request_callback> cb = requester();
 		if (!cb)
 		{
+			m_req_pending = false;
 			close();
 			return;
 		}
 
 		tracker_response resp = parse_tracker_response(data, ecode
 			, tracker_req().kind, tracker_req().info_hash);
+
+		resp.interval = std::max(resp.interval
+				, seconds32{m_man.settings().get_int(settings_pack::min_announce_interval)});
 
 		if (!resp.warning_message.empty())
 			cb->tracker_warning(tracker_req(), resp.warning_message);
@@ -430,6 +448,12 @@ namespace libtorrent {
 			close();
 			return;
 		}
+
+		// the response is about to be reported below; mark it as no longer
+		// pending first, so a fail() already posted (e.g. by
+		// tracker_manager::abort_all_requests() racing this response) finds
+		// nothing left to report when it runs.
+		m_req_pending = false;
 
 		// do slightly different things for scrape requests
 		if (tracker_req().kind & tracker_request::scrape_request)
@@ -481,7 +505,7 @@ namespace libtorrent {
 			ec = errors::invalid_tracker_response;
 			return false;
 		}
-		ret.hostname = i.string_value().to_string();
+		ret.hostname = i.string_value();
 
 		// extract port
 		i = info.dict_find_int("port");
@@ -490,7 +514,14 @@ namespace libtorrent {
 			ec = errors::invalid_tracker_response;
 			return false;
 		}
-		ret.port = std::uint16_t(i.int_value());
+
+		auto const port = i.int_value();
+		if (port < 0 || port > std::numeric_limits<std::uint16_t>::max())
+		{
+			ec = errors::invalid_tracker_response;
+			return false;
+		}
+		ret.port = std::uint16_t(port);
 
 		return true;
 	}
@@ -512,25 +543,31 @@ namespace libtorrent {
 		}
 
 		// if no interval is specified, default to 30 minutes
-		resp.interval = seconds32{e.dict_find_int_value("interval", 1800)};
-		resp.min_interval = seconds32{e.dict_find_int_value("min interval", 30)};
+		// the intervals are 32 bit second counts that are added to the current
+		// time. Limit them to a week, to not overflow
+		resp.interval = seconds32{std::clamp(e.dict_find_int_value("interval", 1800),
+			std::int64_t(0),
+			std::int64_t(7 * 24 * 60 * 60))};
+		resp.min_interval = seconds32{std::clamp(e.dict_find_int_value("min interval", 30),
+			std::int64_t(0),
+			std::int64_t(7 * 24 * 60 * 60))};
 
 		bdecode_node const tracker_id = e.dict_find_string("tracker id");
 		if (tracker_id)
-			resp.trackerid = tracker_id.string_value().to_string();
+			resp.trackerid = tracker_id.string_value();
 
 		// parse the response
 		bdecode_node const failure = e.dict_find_string("failure reason");
 		if (failure)
 		{
-			resp.failure_reason = failure.string_value().to_string();
+			resp.failure_reason = failure.string_value();
 			ec = errors::tracker_failure;
 			return resp;
 		}
 
 		bdecode_node const warning = e.dict_find_string("warning message");
 		if (warning)
-			resp.warning_message = warning.string_value().to_string();
+			resp.warning_message = warning.string_value();
 
 		if (flags & tracker_request::scrape_request)
 		{
@@ -571,9 +608,13 @@ namespace libtorrent {
 #if TORRENT_USE_I2P
 			if (flags & tracker_request::i2p)
 			{
+				if (!valid_compact_peer_list(len, 32))
+				{
+					ec = errors::invalid_peers_entry;
+					return resp;
+				}
 				for (int i = 0; i < len; i += 32)
 				{
-					if (len - i < 32) break;
 					i2p_peer_entry p;
 					std::memcpy(p.destination.data(), peers + i, 32);
 					resp.i2p_peers.push_back(p);
@@ -582,11 +623,14 @@ namespace libtorrent {
 			else
 #endif
 			{
+				if (!valid_compact_peer_list(len, 6))
+				{
+					ec = errors::invalid_peers_entry;
+					return resp;
+				}
 				resp.peers4.reserve(std::size_t(len / 6));
 				for (int i = 0; i < len; i += 6)
 				{
-					if (len - i < 6) break;
-
 					ipv4_peer_entry p;
 					p.ip = aux::read_v4_address(peers).to_bytes();
 					p.port = aux::read_uint16(peers);
@@ -624,11 +668,14 @@ namespace libtorrent {
 		{
 			char const* peers = ipv6_peers.string_ptr();
 			int const len = ipv6_peers.string_length();
+			if (!valid_compact_peer_list(len, 18))
+			{
+				ec = errors::invalid_peers_entry;
+				return resp;
+			}
 			resp.peers6.reserve(std::size_t(len / 18));
 			for (int i = 0; i < len; i += 18)
 			{
-				if (len - i < 18) break;
-
 				ipv6_peer_entry p;
 				p.ip = aux::read_v6_address(peers).to_bytes();
 				p.port = aux::read_uint16(peers);

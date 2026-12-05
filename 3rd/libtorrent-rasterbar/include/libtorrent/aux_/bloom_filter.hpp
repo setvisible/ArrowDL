@@ -16,7 +16,7 @@ see LICENSE file.
 #include <cmath> // for log()
 #include <cstdint>
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	TORRENT_EXTRA_EXPORT void set_bits(std::uint8_t const* k, std::uint8_t* bits, int len);
 	TORRENT_EXTRA_EXPORT bool has_bits(std::uint8_t const* k, std::uint8_t const* bits, int len);
@@ -43,7 +43,7 @@ namespace libtorrent {
 		{
 			int const c = (std::min)(count_zero_bits(bits, N), (N * 8) - 1);
 			int const m = N * 8;
-			return std::log(c / float(m)) / (2.f * std::log(1.f - 1.f/m));
+			return std::log(float(c) / float(m)) / (2.f * std::log(1.f - 1.f/m));
 		}
 
 		bloom_filter() { clear(); }

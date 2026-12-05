@@ -37,10 +37,6 @@ see LICENSE file.
 #define _GNU_SOURCE
 #endif
 
-#ifndef _XOPEN_SOURCE
-#define _XOPEN_SOURCE 600
-#endif
-
 #include <unistd.h>
 #include <sys/uio.h>
 #include <fcntl.h>
@@ -55,7 +51,7 @@ see LICENSE file.
 #include "libtorrent/assert.hpp"
 #include "libtorrent/time.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 #ifdef TORRENT_WINDOWS
 	using handle_type = HANDLE;
@@ -65,10 +61,11 @@ namespace libtorrent {
 	const handle_type invalid_handle = -1;
 #endif
 
-namespace aux {
+	TORRENT_EXTRA_EXPORT int pwrite_all(
+		handle_type handle, span<char const> buf, std::int64_t file_offset, error_code& ec);
 
-	int pwrite_all(handle_type handle
-		, span<char const> buf
+	int pwritev_all(handle_type handle
+		, span<span<char const> const> bufs
 		, std::int64_t file_offset
 		, error_code& ec);
 
@@ -77,6 +74,12 @@ namespace aux {
 		, std::int64_t file_offset
 		, error_code& ec);
 
+	int preadv_all(
+		handle_type handle, span<span<char> const> bufs, std::int64_t file_offset, error_code& ec);
+
+	void advise_dont_need(handle_type handle, std::int64_t offset, std::int64_t len);
+	void sync_file(handle_type handle, std::int64_t offset, std::int64_t len);
+
 	struct TORRENT_EXTRA_EXPORT file_handle
 	{
 		file_handle(): m_fd(invalid_handle) {}
@@ -84,12 +87,18 @@ namespace aux {
 		file_handle(file_handle const& rhs) = delete;
 		file_handle& operator=(file_handle const& rhs) = delete;
 
-		file_handle(file_handle&& rhs) : m_fd(rhs.m_fd) { rhs.m_fd = invalid_handle; }
-		file_handle& operator=(file_handle&& rhs) &;
+		file_handle(file_handle&& rhs) noexcept : m_fd(rhs.m_fd) { rhs.m_fd = invalid_handle; }
+		file_handle& operator=(file_handle&& rhs) & noexcept;
 
 		~file_handle();
 
 		std::int64_t get_size() const;
+
+#ifndef TORRENT_WINDOWS
+		void set_size(std::int64_t size);
+#endif
+
+		bool has_memory_map() const { return false; }
 
 		handle_type fd() const { return m_fd; }
 	private:
@@ -100,7 +109,6 @@ namespace aux {
 #endif
 	};
 
-} // namespace aux
 }
 
 #endif // TORRENT_FILE_HPP_INCLUDED

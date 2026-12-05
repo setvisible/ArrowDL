@@ -15,6 +15,7 @@ see LICENSE file.
 #include "libtorrent/config.hpp"
 #include "libtorrent/assert.hpp"
 #include "libtorrent/settings_pack.hpp"
+#include "libtorrent/string_view.hpp"
 #include "libtorrent/aux_/session_impl.hpp"
 #include "libtorrent/aux_/array.hpp"
 #include "libtorrent/aux_/session_settings.hpp"
@@ -37,11 +38,6 @@ namespace {
 		if (i != c.end() && i->first == v.first) i->second = std::move(v.second);
 		else c.emplace(i, std::move(v));
 	}
-
-	// return the string, unless it's null, in which case the empty string is
-	// returned
-	char const* ensure_string(char const* str)
-	{ return str == nullptr ? "" : str; }
 }
 
 namespace libtorrent {
@@ -52,7 +48,7 @@ namespace libtorrent {
 		char const* name;
 		// if present, this function is called when the setting is changed
 		void (aux::session_impl::*fun)();
-		char const *default_value;
+		std::string const default_value;
 	};
 
 	struct int_setting_entry_t
@@ -82,11 +78,11 @@ namespace libtorrent {
 #define DEPRECATED2_SET(name, default_value, fun) { #name, fun, default_value }
 #elif TORRENT_ABI_VERSION == 2
 #define DEPRECATED_SET(name, default_value, fun) { "", nullptr, 0 }
-#define DEPRECATED_SET_STR(name, default_value, fun) { "", nullptr, nullptr }
+#define DEPRECATED_SET_STR(name, default_value, fun) { "", nullptr, ""}
 #define DEPRECATED2_SET(name, default_value, fun) { #name, fun, default_value }
 #else
 #define DEPRECATED_SET(name, default_value, fun) { "", nullptr, 0 }
-#define DEPRECATED_SET_STR(name, default_value, fun) { "", nullptr, nullptr }
+#define DEPRECATED_SET_STR(name, default_value, fun) { "", nullptr, ""}
 #define DEPRECATED2_SET(name, default_value, fun) { "", nullptr, 0 }
 #endif
 
@@ -109,25 +105,29 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 #define CONSTEXPR_SETTINGS
 #endif
 
-	namespace {
+namespace {
 
+	// the documentation generation parser requires one line per setting
+	// clang-format off
 	using aux::session_impl;
 
-	CONSTEXPR_SETTINGS
+	// std::string is not a literal, so this can't be constexpr
 	aux::array<str_setting_entry_t, settings_pack::num_string_settings> const str_settings
 	({{
 		SET(user_agent, "libtorrent/" LIBTORRENT_VERSION, &session_impl::update_user_agent),
-		SET(announce_ip, nullptr, nullptr),
-		DEPRECATED_SET_STR(mmap_cache, nullptr, nullptr),
-		SET(handshake_client_version, nullptr, nullptr),
+		SET(announce_ip, "", nullptr),
+		DEPRECATED_SET_STR(mmap_cache, "", nullptr),
+		SET(handshake_client_version, "", nullptr),
 		SET(outgoing_interfaces, "", &session_impl::update_outgoing_interfaces),
 		SET(listen_interfaces, "0.0.0.0:6881,[::]:6881", &session_impl::update_listen_interfaces),
 		SET(proxy_hostname, "", &session_impl::update_proxy),
 		SET(proxy_username, "", &session_impl::update_proxy),
 		SET(proxy_password, "", &session_impl::update_proxy),
 		SET(i2p_hostname, "", &session_impl::update_i2p_bridge),
-		SET(peer_fingerprint, "-LT20B0-", nullptr),
-		SET(dht_bootstrap_nodes, "dht.libtorrent.org:25401", &session_impl::update_dht_bootstrap_nodes)
+		SET(peer_fingerprint, "-LT2130-", nullptr),
+		SET(dht_bootstrap_nodes, "dht.libtorrent.org:25401", &session_impl::update_dht_bootstrap_nodes),
+		SET(natpmp_gateway, "", nullptr),
+		SET(webtorrent_stun_server, "stun.l.google.com:19302", nullptr)
 	}});
 
 	CONSTEXPR_SETTINGS
@@ -150,8 +150,8 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 		SET(close_redundant_connections, true, nullptr),
 		SET(prioritize_partial_pieces, false, nullptr),
 		SET(rate_limit_ip_overhead, true, nullptr),
-		SET(announce_to_all_trackers, false, nullptr),
 		SET(announce_to_all_tiers, false, nullptr),
+		SET(announce_to_all_trackers, false, nullptr),
 		SET(prefer_udp_trackers, true, nullptr),
 		DEPRECATED_SET(strict_super_seeding, false, nullptr),
 		DEPRECATED_SET(lock_disk_cache, false, nullptr),
@@ -217,6 +217,10 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 		SET(allow_idna, false, nullptr),
 		SET(enable_set_file_valid_data, false, nullptr),
 		SET(socks5_udp_send_local_ep, false, nullptr),
+		SET(proxy_send_host_in_connect, false, nullptr),
+		SET(disk_disable_copy_on_write, false, nullptr),
+		SET(allow_multiple_connections_per_pid, false, nullptr),
+		SET(apply_filter_to_dht, true, nullptr),
 	}});
 
 	CONSTEXPR_SETTINGS
@@ -230,7 +234,7 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 		SET(request_timeout, 60, nullptr),
 		SET(request_queue_time, 3, nullptr),
 		SET(max_allowed_in_request_queue, 2000, nullptr),
-		SET(max_out_request_queue, 500, nullptr),
+		SET(max_out_request_queue, 1500, nullptr),
 		SET(whole_pieces_threshold, 20, nullptr),
 		SET(peer_timeout, 120, nullptr),
 		SET(urlseed_timeout, 20, nullptr),
@@ -248,7 +252,7 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 		SET(initial_picker_threshold, 4, nullptr),
 		SET(allowed_fast_set_size, 5, nullptr),
 		SET(suggest_mode, settings_pack::no_piece_suggestions, nullptr),
-		SET(max_queued_disk_bytes, 1024 * 1024, nullptr),
+		SET(max_queued_disk_bytes, 100 * 1024 * 1024, nullptr),
 		SET(handshake_timeout, 10, nullptr),
 		SET(send_buffer_low_watermark, 10 * 1024, nullptr),
 		SET(send_buffer_watermark, 500 * 1024, nullptr),
@@ -262,7 +266,7 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 		SET(disk_io_read_mode, settings_pack::enable_os_cache, nullptr),
 		SET(outgoing_port, 0, nullptr),
 		SET(num_outgoing_ports, 0, nullptr),
-		SET(peer_dscp, 0x04, &session_impl::update_peer_dscp),
+		SET(peer_dscp, 0x01, &session_impl::update_peer_dscp),
 		SET(active_downloads, 3, &session_impl::trigger_auto_manage),
 		SET(active_seeds, 5, &session_impl::trigger_auto_manage),
 		SET(active_checking, 1, &session_impl::trigger_auto_manage),
@@ -323,7 +327,7 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 		SET(listen_queue_size, 5, nullptr),
 		SET(torrent_connect_boost, 30, nullptr),
 		SET(alert_queue_size, 2000, &session_impl::update_alert_queue_size),
-		SET(max_metadata_size, 3 * 1024 * 10240, nullptr),
+		SET(max_metadata_size, 30 * 1024 * 1024, nullptr),
 		SET(hashing_threads, 1, &session_impl::update_disk_threads),
 		SET(checking_mem_usage, 256, nullptr),
 		SET(predictive_piece_announce, 0, nullptr),
@@ -374,20 +378,27 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 		SET(dht_max_infohashes_sample_count, 20, nullptr),
 		SET(max_piece_count, 0x200000, nullptr),
 		SET(metadata_token_limit, 2500000, nullptr),
-		SET(disk_write_mode, settings_pack::mmap_write_mode_t::auto_mmap_write, nullptr),
+		SET(disk_write_mode, settings_pack::mmap_write_mode_t::always_mmap_write, nullptr),
 		SET(mmap_file_size_cutoff, 40, nullptr),
 		SET(i2p_inbound_quantity, 3, nullptr),
 		SET(i2p_outbound_quantity, 3, nullptr),
 		SET(i2p_inbound_length, 3, nullptr),
 		SET(i2p_outbound_length, 3, nullptr),
-		SET(announce_port, 0, nullptr)
+		SET(announce_port, 0, nullptr),
+		SET(i2p_inbound_length_variance, 0, nullptr),
+		SET(i2p_outbound_length_variance, 0, nullptr),
+		SET(natpmp_lease_duration, 3600, nullptr),
+		SET(min_websocket_announce_interval, 1 * 60, nullptr),
+		SET(webtorrent_connection_timeout, 2 * 60, nullptr),
+		SET(max_webtorrent_offers, 10, nullptr)
 	}});
+	// clang-format on
 
 #undef SET
 #undef DEPRECATED_SET
 #undef CONSTEXPR_SETTINGS
 
-	} // anonymous namespace
+} // anonymous namespace
 
 	int setting_by_name(string_view const key)
 	{
@@ -434,9 +445,7 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 
 		for (int i = 0; i < settings.dict_size(); ++i)
 		{
-			string_view key;
-			bdecode_node val;
-			std::tie(key, val) = settings.dict_at(i);
+			auto const [key, val] = settings.dict_at(i);
 			switch (val.type())
 			{
 				case bdecode_node::dict_t:
@@ -465,7 +474,7 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 				for (int k = 0; k < str_settings.end_index(); ++k)
 				{
 					if (key != str_settings[k].name) continue;
-					pack.set_str(settings_pack::string_type_base + k, val.string_value().to_string());
+					pack.set_str(settings_pack::string_type_base + k, std::string(val.string_value()));
 					break;
 				}
 				break;
@@ -485,7 +494,7 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 			for (std::uint16_t i = 0; i < settings_pack::num_string_settings; ++i)
 			{
 				std::uint16_t const n = i | settings_pack::string_type_base;
-				if (ensure_string(str_settings[i].default_value) == s.get_str(n)) continue;
+				if (str_settings[i].default_value == s.get_str(n)) continue;
 				ret.set_str(n, s.get_str(n));
 			}
 
@@ -544,7 +553,7 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 	{
 		for (int i = 0; i < settings_pack::num_string_settings; ++i)
 		{
-			if (str_settings[i].default_value == nullptr) continue;
+			if (str_settings[i].default_value.empty()) continue;
 			s.set_str(settings_pack::string_type_base | i, str_settings[i].default_value);
 			TORRENT_ASSERT(s.get_str(settings_pack::string_type_base + i) == str_settings[i].default_value);
 		}
@@ -568,7 +577,7 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 		// TODO: it would be nice to reserve() these vectors up front
 		for (int i = 0; i < settings_pack::num_string_settings; ++i)
 		{
-			if (str_settings[i].default_value == nullptr) continue;
+			if (str_settings[i].default_value.empty()) continue;
 			ret.set_str(settings_pack::string_type_base + i, str_settings[i].default_value);
 		}
 
@@ -758,12 +767,7 @@ constexpr int DISK_WRITE_MODE = settings_pack::enable_os_cache;
 				, &compare_first<std::string>);
 		if (i != m_strings.end() && i->first == name) return i->second;
 
-		if (str_settings[name & index_mask].default_value == nullptr)
-			return empty;
-
-		static std::string tmp;
-		tmp = str_settings[name & index_mask].default_value;
-		return tmp;
+		return str_settings[name & index_mask].default_value;
 	}
 
 	int settings_pack::get_int(int name) const

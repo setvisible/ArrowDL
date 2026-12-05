@@ -12,17 +12,26 @@ see LICENSE file.
 
 #include "libtorrent/config.hpp"
 #include "libtorrent/aux_/string_util.hpp"
-#include "libtorrent/random.hpp"
+#include "libtorrent/aux_/random.hpp"
 #include "libtorrent/error_code.hpp"
 #include "libtorrent/aux_/parse_url.hpp"
 #include "libtorrent/address.hpp"
 #include "libtorrent/assert.hpp"
 
-#include <cstdlib> // for malloc
-#include <cstring> // for strlen
 #include <algorithm> // for search
+#include <charconv> // for from_chars
+#include <utility> // for move
 
-namespace libtorrent {
+namespace libtorrent::aux {
+
+	std::optional<int> parse_decimal(string_view const str)
+	{
+		int ret = 0;
+		auto const r = std::from_chars(str.data(), str.data() + str.size(), ret);
+		if (r.ec != std::errc{})
+			return std::nullopt;
+		return ret;
+	}
 
 	// We need well defined results that don't depend on locale
 	std::array<char, 4 + std::numeric_limits<std::int64_t>::digits10>
@@ -38,7 +47,7 @@ namespace libtorrent {
 			? std::numeric_limits<std::uint64_t>::max() - std::uint64_t(n) + 1
 			: std::uint64_t(n);
 		do {
-			*--p = '0' + un % 10;
+			*--p = char('0' + un % 10);
 			un /= 10;
 		} while (un);
 		if (n < 0) *--p = '-';
@@ -63,21 +72,15 @@ namespace libtorrent {
 
 	char to_lower(char c)
 	{
-		return (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
+		return (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
 	}
 
-	bool string_begins_no_case(char const* s1, char const* s2)
+	bool string_begins_no_case(string_view s1, string_view s2)
 	{
-		TORRENT_ASSERT(s1 != nullptr);
-		TORRENT_ASSERT(s2 != nullptr);
-
-		while (*s1 != 0)
-		{
-			if (to_lower(*s1) != to_lower(*s2)) return false;
-			++s1;
-			++s2;
-		}
-		return true;
+		if (s2.size() < s1.size()) return false;
+		return std::equal(s1.begin(), s1.end(), s2.begin()
+			, [](char const c1, char const c2)
+			{ return to_lower(c1) == to_lower(c2); });
 	}
 
 	bool string_equal_no_case(string_view s1, string_view s2)
@@ -197,7 +200,7 @@ namespace libtorrent {
 			string_view port;
 			if (element.front() == '[')
 			{
-				auto const pos = find_first_of(element, ']', 0);
+				auto const pos = element.find_first_of(']', 0);
 				if (pos == string_view::npos
 					|| pos+1 >= element.size()
 					|| element[pos+1] != ':')
@@ -206,15 +209,15 @@ namespace libtorrent {
 					continue;
 				}
 
-				iface.device = strip_string(element.substr(1, pos - 1)).to_string();
+				iface.device = strip_string(element.substr(1, pos - 1));
 
 				port = strip_string(element.substr(pos + 2));
 			}
 			else
 			{
 				// consume device name
-				auto const pos = find_first_of(element, ':', 0);
-				iface.device = strip_string(element.substr(0, pos)).to_string();
+				auto const pos = element.find_first_of(':', 0);
+				iface.device = strip_string(element.substr(0, pos));
 				if (pos == string_view::npos)
 				{
 					err.emplace_back(element);
@@ -234,12 +237,13 @@ namespace libtorrent {
 				continue;
 			}
 
-			iface.port = std::atoi(port_str.c_str());
-			if (iface.port < 0 || iface.port > 65535)
+			auto const port_num = parse_decimal(port_str);
+			if (!port_num || *port_num < 0 || *port_num > 65535)
 			{
 				err.emplace_back(element);
 				continue;
 			}
+			iface.port = *port_num;
 
 			port.remove_prefix(port_str.size());
 			port = strip_string(port);
@@ -286,20 +290,26 @@ namespace libtorrent {
 
 			if (colon != std::string::npos && colon > start)
 			{
-				int port = std::atoi(in.substr(colon + 1, end - colon - 1).c_str());
+				auto const port =
+					parse_decimal(strip_string(string_view(in).substr(colon + 1, end - colon - 1)));
+				if (!port)
+				{
+					start = end + 1;
+					continue;
+				}
 
 				// skip trailing spaces
 				std::string::size_type soft_end = colon;
 				while (soft_end > start
-					&& is_space(in[soft_end-1]))
+					&& is_space(in[soft_end - 1]))
 					--soft_end;
 
 				// in case this is an IPv6 address, strip off the square brackets
-				// to make it more easily parseable into an ip::address
+				// to make it more easily parsable into an ip::address
 				if (in[start] == '[') ++start;
 				if (soft_end > start && in[soft_end-1] == ']') --soft_end;
 
-				out.emplace_back(in.substr(start, soft_end - start), port);
+				out.emplace_back(in.substr(start, soft_end - start), *port);
 			}
 
 			start = end + 1;
@@ -367,22 +377,79 @@ namespace libtorrent {
 		return {last.substr(0, pos), last.substr(pos + found_sep)};
 	}
 
-	void ltrim(std::string& s)
+	string_view ltrim(string_view s)
 	{
 		while (!s.empty() && is_space(s.front()))
-			s.erase(s.begin());
+			s.remove_prefix(1);
+		return s;
+	}
+
+	namespace {
+		std::string format_host_authority(std::string host, int const port)
+		{
+			bool const has_port = port > 0;
+
+			if (!host.empty() && host.front() == '[' && host.back() == ']')
+			{
+				if (has_port)
+				{
+					host += ":";
+					host += to_string(port).data();
+				}
+				return host;
+			}
+
+			if (host.find(':') != std::string::npos)
+			{
+				host = "[" + host;
+				host += ']';
+			}
+
+			if (has_port)
+			{
+				host += ":";
+				host += to_string(port).data();
+			}
+			return host;
+		}
+	}
+
+	std::string format_host_for_connect(std::string host, unsigned short const port)
+	{
+		// Handle edge case: if no port specified, return host as-is
+		if (port == 0) return host;
+
+		return format_host_authority(std::move(host), port);
+	}
+
+	std::string format_host_header(std::string host, int const port, int const default_port)
+	{
+		return format_host_authority(
+			std::move(host), (port <= 0 || port == default_port) ? 0 : port);
 	}
 
 #if TORRENT_USE_I2P
 
-	bool is_i2p_url(std::string const& url)
+	bool is_i2p_url(string_view url)
 	{
 		using std::ignore;
 		std::string hostname;
 		error_code ec;
 		std::tie(ignore, ignore, hostname, ignore, ignore)
 			= parse_url_components(url, ec);
-		return string_ends_with(hostname, ".i2p");
+		// an IPv6 literal with a zone ID can be crafted to end in ".i2p", a
+		// colon can never appear in an i2p hostname
+		return hostname.find(':') == std::string::npos && string_ends_with(hostname, ".i2p");
+	}
+
+	bool is_valid_i2p_name(string_view const name)
+	{
+		// the union of the i2p hostname alphabet and the i2p base64 alphabet.
+		// Anything else, like whitespace or newlines, could inject arguments or
+		// commands into the SAM protocol
+		return !name.empty() && std::all_of(name.begin(), name.end(), [](char const c) {
+			return is_alpha(c) || is_digit(c) || c == '.' || c == '-' || c == '~' || c == '=';
+		});
 	}
 
 #endif

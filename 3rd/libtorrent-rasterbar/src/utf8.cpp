@@ -14,14 +14,11 @@ see LICENSE file.
 #include "libtorrent/config.hpp"
 
 #include <iterator>
+#include <stdexcept>
 #include "libtorrent/aux_/utf8.hpp"
 #include "libtorrent/assert.hpp"
-#include "libtorrent/error_code.hpp"
-#include "libtorrent/aux_/throw.hpp"
-#include "libtorrent/aux_/numeric_cast.hpp"
 
-
-namespace libtorrent {
+namespace libtorrent::aux {
 
 namespace {
 	// return the number of bytes in the UTF-8 sequence starting with this
@@ -96,11 +93,11 @@ namespace {
 		if (sequence_len == 0)
 			return std::make_pair(-1, 1);
 
-		if (sequence_len > 4)
-			return std::make_pair(-1, sequence_len);
-
 		if (sequence_len > int(str.size()))
 			return std::make_pair(-1, static_cast<int>(str.size()));
+
+		if (sequence_len > 4)
+			return std::make_pair(-1, sequence_len);
 
 		std::int32_t ch = 0;
 		// first byte
@@ -152,5 +149,36 @@ namespace {
 			return std::make_pair(-1, sequence_len);
 
 		return std::make_pair(static_cast<std::int32_t>(ch), sequence_len);
+	}
+
+	// Converts ISO-8859-1 (aka latin1) input to UTF-8
+	std::string latin1_utf8(span<char const> s)
+	{
+		std::string ret;
+		for (char const c : s)
+		{
+			std::int32_t const cp = static_cast<unsigned char>(c);
+			append_utf8_codepoint(ret, cp);
+		}
+		return ret;
+	}
+
+	// Converts UTF-8 input to ISO-8859-1 (aka latin1)
+	// Throws an invalid_argument exception if it finds an unrepresentable character.
+	std::string utf8_latin1(std::string_view sv)
+	{
+		std::string out;
+		while (!sv.empty())
+		{
+			auto const [cp, len] = parse_utf8_codepoint(sv);
+
+			if (cp == -1 || cp > 0xff)
+				throw std::invalid_argument("code point out of latin1 range: " + std::to_string(cp));
+
+			sv = sv.substr(std::size_t(len));
+
+			out.push_back(char(static_cast<unsigned char>(cp)));
+		}
+		return out;
 	}
 }

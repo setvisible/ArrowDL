@@ -29,7 +29,7 @@ see LICENSE file.
 #include <libtorrent/session_status.hpp>
 #include "libtorrent/bencode.hpp"
 #include "libtorrent/hasher.hpp"
-#include "libtorrent/random.hpp"
+#include "libtorrent/aux_/random.hpp"
 #include <libtorrent/assert.hpp>
 #include <libtorrent/aux_/time.hpp>
 #include "libtorrent/aux_/throw.hpp"
@@ -37,6 +37,7 @@ see LICENSE file.
 #include "libtorrent/alert_types.hpp" // for dht_lookup
 #include "libtorrent/performance_counters.hpp" // for counters
 #include "libtorrent/aux_/ip_helpers.hpp" // for is_v4
+#include "libtorrent/ip_filter.hpp"
 
 #include "libtorrent/kademlia/node.hpp"
 #include "libtorrent/kademlia/dht_observer.hpp"
@@ -53,7 +54,7 @@ see LICENSE file.
 
 using namespace std::placeholders;
 
-namespace libtorrent { namespace dht {
+namespace libtorrent::dht {
 
 namespace {
 
@@ -211,6 +212,11 @@ void node::bootstrap(std::vector<udp::endpoint> const& nodes
 
 	for (auto const& n : nodes)
 	{
+		// these come from persisted dht_state (or session config), so, unlike
+		// nodes discovered via traverse(), they have not been filtered yet
+		if (r->filtered(n))
+			continue;
+
 #ifndef TORRENT_DISABLE_LOGGING
 		++count;
 #endif
@@ -321,7 +327,7 @@ void node::incoming(aux::listen_socket_handle const& s, msg const& m)
 				{
 					m_observer->log(dht_logger::node, "INCOMING ERROR: (%" PRId64 ") %s"
 						, err.list_int_value_at(0)
-						, err.list_string_value_at(1).to_string().c_str());
+						, std::string(err.list_string_value_at(1)).c_str());
 				}
 				else
 				{
@@ -342,7 +348,7 @@ namespace {
 		, node& node, int const listen_port, sha1_hash const& ih, announce_flags_t const flags)
 	{
 #ifndef TORRENT_DISABLE_LOGGING
-		auto logger = node.observer();
+		auto* logger = node.observer();
 		if (logger != nullptr && logger->should_log(dht_logger::node))
 		{
 			logger->log(dht_logger::node, "sending announce_peer [ ih: %s "
@@ -391,7 +397,7 @@ void node::add_router_node(udp::endpoint const& router)
 	if (m_observer != nullptr && m_observer->should_log(dht_logger::node))
 	{
 		m_observer->log(dht_logger::node, "adding router node: %s"
-			, print_endpoint(router).c_str());
+			, aux::print_endpoint(router).c_str());
 	}
 #endif
 	m_table.add_router_node(router);
@@ -400,6 +406,14 @@ void node::add_router_node(udp::endpoint const& router)
 void node::add_node(udp::endpoint const& node)
 {
 	if (!native_address(node)) return;
+
+	if (m_observer != nullptr && m_settings.get_bool(settings_pack::apply_filter_to_dht))
+	{
+		ip_filter const* filter = m_observer->get_dht_ip_filter();
+		if (filter && filter->access(node.address()) == ip_filter::blocked)
+			return;
+	}
+
 	// ping the node, and if we get a reply, it
 	// will be added to the routing table
 	send_single_refresh(node, m_table.num_active_buckets());
@@ -566,7 +580,7 @@ void node::sample_infohashes(udp::endpoint const& ep, sha1_hash const& target
 	if (m_observer != nullptr && m_observer->should_log(dht_logger::node))
 	{
 		m_observer->log(dht_logger::node, "starting sample_infohashes for [ node: %s, target: %s ]"
-			, print_endpoint(ep).c_str(), aux::to_hex(target).c_str());
+			, aux::print_endpoint(ep).c_str(), aux::to_hex(target).c_str());
 	}
 #endif
 
@@ -738,7 +752,7 @@ void node::status(session_status& s)
 
 	m_table.status(s);
 	s.dht_total_allocations += m_rpc.num_allocated_observers();
-	for (auto& r : m_running_requests)
+	for (auto const& r : m_running_requests)
 	{
 		s.active_requests.emplace_back();
 		dht_lookup& lookup = s.active_requests.back();
@@ -773,7 +787,7 @@ void node::incoming_request(msg const& m, entry& e)
 {
 	e = entry(entry::dictionary_t);
 	e["y"] = "r";
-	e["t"] = m.message.dict_find_string_value("t").to_string();
+	e["t"] = m.message.dict_find_string_value("t");
 
 	static key_desc_t const top_desc[] = {
 		{"q", bdecode_node::string_t, 0, 0},
@@ -790,7 +804,7 @@ void node::incoming_request(msg const& m, entry& e)
 		return;
 	}
 
-	e["ip"] = endpoint_to_bytes(m.addr);
+	e["ip"] = aux::endpoint_to_bytes(m.addr);
 
 	bdecode_node const arg_ent = top_level[2];
 	bool const read_only = top_level[1] && top_level[1].int_value() != 0;
@@ -951,12 +965,20 @@ void node::incoming_request(msg const& m, entry& e)
 		static key_desc_t const msg_desc[] = {
 			{"token", bdecode_node::string_t, 0, 0},
 			{"v", bdecode_node::none_t, 0, 0},
-			{"seq", bdecode_node::int_t, 0, key_desc_t::optional},
+			// a malformed mutable field must not turn the message into an
+			// immutable put, nor silently disable the CAS check
+			{"seq", bdecode_node::int_t, 0, key_desc_t::optional | key_desc_t::reject_invalid},
 			// public key
-			{"k", bdecode_node::string_t, public_key::len, key_desc_t::optional},
-			{"sig", bdecode_node::string_t, signature::len, key_desc_t::optional},
-			{"cas", bdecode_node::int_t, 0, key_desc_t::optional},
-			{"salt", bdecode_node::string_t, 0, key_desc_t::optional},
+			{"k",
+				bdecode_node::string_t,
+				public_key::len,
+				key_desc_t::optional | key_desc_t::reject_invalid},
+			{"sig",
+				bdecode_node::string_t,
+				signature::len,
+				key_desc_t::optional | key_desc_t::reject_invalid},
+			{"cas", bdecode_node::int_t, 0, key_desc_t::optional | key_desc_t::reject_invalid},
+			{"salt", bdecode_node::string_t, 0, key_desc_t::optional | key_desc_t::reject_invalid},
 		};
 
 		// attempt to parse the message
@@ -976,6 +998,16 @@ void node::incoming_request(msg const& m, entry& e)
 
 		// is this a mutable put?
 		bool const mutable_put = (msg_keys[2] && msg_keys[3] && msg_keys[4]);
+
+		// a message carrying only some of the mutable fields is neither a
+		// valid mutable nor immutable put. Treating it as immutable would
+		// silently drop the key and signature
+		if (!mutable_put && (msg_keys[2] || msg_keys[3] || msg_keys[4]))
+		{
+			m_counters.inc_stats_counter(counters::dht_invalid_put);
+			incoming_error(e, "incomplete mutable put");
+			return;
+		}
 
 		// public key (only set if it's a mutable put)
 		char const* pub_key = nullptr;
@@ -1004,15 +1036,14 @@ void node::incoming_request(msg const& m, entry& e)
 			return;
 		}
 
-		sha1_hash const target = pub_key
-			? item_target_id(salt, public_key(pub_key))
-			: item_target_id(buf);
+		sha1_hash const target =
+			mutable_put ? item_target_id(salt, public_key(pub_key)) : item_target_id(buf);
 
-//		std::fprintf(stderr, "%s PUT target: %s salt: %s key: %s\n"
-//			, mutable_put ? "mutable":"immutable"
-//			, aux::to_hex(target).c_str()
-//			, salt.second > 0 ? std::string(salt.first, salt.second).c_str() : ""
-//			, pk ? aux::to_hex(pk).c_str() : "");
+		//		std::fprintf(stderr, "%s PUT target: %s salt: %s key: %s\n"
+		//			, mutable_put ? "mutable":"immutable"
+		//			, aux::to_hex(target).c_str()
+		//			, salt.second > 0 ? std::string(salt.first, salt.second).c_str() : ""
+		//			, pk ? aux::to_hex(pk).c_str() : "");
 
 		// verify the write-token. tokens are only valid to write to
 		// specific target hashes. it must match the one we got a "get" for
@@ -1202,7 +1233,7 @@ void node::write_nodes_entries(sha1_hash const& info_hash
 		bdecode_node wanted = want.list_at(i);
 		if (wanted.type() != bdecode_node::string_t)
 			continue;
-		node* wanted_node = m_get_foreign_node(info_hash, wanted.string_value().to_string());
+		node* wanted_node = m_get_foreign_node(info_hash, wanted.string_value());
 		if (!wanted_node) continue;
 		std::vector<node_entry> const n = wanted_node->m_table.find_node(info_hash, {});
 		r[wanted_node->protocol_nodes_key()] = write_nodes_entry(n);
@@ -1229,4 +1260,4 @@ node::protocol_descriptor const& node::map_protocol_to_descriptor(udp const prot
 	return *iter;
 }
 
-} } // namespace libtorrent::dht
+} // namespace libtorrent::dht
