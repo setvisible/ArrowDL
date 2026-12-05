@@ -312,6 +312,10 @@ target_compile_definitions(LibTorrent
     TORRENT_USE_OPENSSL    # OpenSSL::SSL
     TORRENT_USE_LIBCRYPTO  # OpenSSL::Crypto
     OPENSSL_NO_SSL2
+    OPENSSL_NO_SSL3
+    OPENSSL_NO_TLS1
+    OPENSSL_NO_TLS1_1
+    OPENSSL_NO_DTLS1
 
     # 2) GnuTLS (instead of OpenSSL)
     # TORRENT_USE_GNUTLS  # No! dont use GnuTLS
