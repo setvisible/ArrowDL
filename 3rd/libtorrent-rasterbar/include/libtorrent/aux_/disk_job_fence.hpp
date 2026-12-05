@@ -35,7 +35,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #define TORRENT_DISK_JOB_FENCE_HPP_INCLUDE
 
 #include "libtorrent/config.hpp"
-#include "libtorrent/tailqueue.hpp"
+#include "libtorrent/aux_/tailqueue.hpp"
 
 #include <atomic>
 #include <mutex>

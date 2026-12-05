@@ -38,10 +38,10 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/bdecode.hpp"
 #include "libtorrent/write_resume_data.hpp"
 #include "libtorrent/add_torrent_params.hpp"
-#include "libtorrent/socket_io.hpp" // for write_*_endpoint()
+#include "libtorrent/aux_/socket_io.hpp" // for write_*_endpoint()
 #include "libtorrent/torrent_info.hpp"
 #include "libtorrent/aux_/numeric_cast.hpp"
-#include "libtorrent/torrent.hpp" // for default_piece_priority
+#include "libtorrent/aux_/torrent.hpp" // for default_piece_priority
 #include "libtorrent/aux_/numeric_cast.hpp" // for clamp
 #include "libtorrent/aux_/merkle.hpp" // for merkle_
 

@@ -42,8 +42,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <memory>
 #include <map>
 
-#include "libtorrent/udp_socket.hpp"
-#include "libtorrent/tracker_manager.hpp"
+#include "libtorrent/aux_/udp_socket.hpp"
+#include "libtorrent/aux_/tracker_manager.hpp"
 #include "libtorrent/config.hpp"
 #include "libtorrent/span.hpp"
 #include "libtorrent/string_view.hpp"

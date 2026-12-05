@@ -34,7 +34,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "libtorrent/config.hpp"
 #include "libtorrent/announce_entry.hpp"
-#include "libtorrent/string_util.hpp" // for is_space
+#include "libtorrent/aux_/string_util.hpp" // for is_space
 #include "libtorrent/aux_/time.hpp"
 #include "libtorrent/aux_/session_settings.hpp"
 #include "libtorrent/aux_/listen_socket_handle.hpp"

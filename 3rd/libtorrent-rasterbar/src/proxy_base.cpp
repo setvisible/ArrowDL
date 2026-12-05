@@ -30,7 +30,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 */
 
-#include "libtorrent/proxy_base.hpp"
+#include "libtorrent/aux_/proxy_base.hpp"
 
 namespace libtorrent {
 

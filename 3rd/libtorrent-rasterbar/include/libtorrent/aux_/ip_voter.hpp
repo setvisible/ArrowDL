@@ -37,7 +37,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <vector>
 #include "libtorrent/address.hpp"
-#include "libtorrent/bloom_filter.hpp"
+#include "libtorrent/aux_/bloom_filter.hpp"
 #include "libtorrent/time.hpp" // for time_point
 #include "libtorrent/aux_/session_interface.hpp" // for ip_source_t
 

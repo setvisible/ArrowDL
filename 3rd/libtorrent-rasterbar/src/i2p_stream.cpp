@@ -41,11 +41,11 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/aux_/proxy_settings.hpp"
 #include "libtorrent/assert.hpp"
 #include "libtorrent/error_code.hpp"
-#include "libtorrent/string_util.hpp"
+#include "libtorrent/aux_/string_util.hpp"
 #include "libtorrent/settings_pack.hpp"
 #include "libtorrent/random.hpp"
 #include "libtorrent/hex.hpp" // for to_hex
-#include "libtorrent/debug.hpp"
+#include "libtorrent/aux_/debug.hpp"
 
 #include <cstring>
 

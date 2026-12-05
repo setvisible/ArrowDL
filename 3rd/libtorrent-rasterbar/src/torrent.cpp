@@ -64,20 +64,20 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <cstdio> // for snprintf
 #include <functional>
 
-#include "libtorrent/torrent.hpp"
+#include "libtorrent/aux_/torrent.hpp"
 #include "libtorrent/torrent_handle.hpp"
 #include "libtorrent/announce_entry.hpp"
 #include "libtorrent/torrent_info.hpp"
-#include "libtorrent/tracker_manager.hpp"
-#include "libtorrent/parse_url.hpp"
+#include "libtorrent/aux_/tracker_manager.hpp"
+#include "libtorrent/aux_/parse_url.hpp"
 #include "libtorrent/bencode.hpp"
 #include "libtorrent/hasher.hpp"
 #include "libtorrent/entry.hpp"
-#include "libtorrent/peer.hpp"
-#include "libtorrent/peer_connection.hpp"
-#include "libtorrent/bt_peer_connection.hpp"
-#include "libtorrent/web_peer_connection.hpp"
-#include "libtorrent/http_seed_connection.hpp"
+#include "libtorrent/aux_/peer.hpp"
+#include "libtorrent/aux_/peer_connection.hpp"
+#include "libtorrent/aux_/bt_peer_connection.hpp"
+#include "libtorrent/aux_/web_peer_connection.hpp"
+#include "libtorrent/aux_/http_seed_connection.hpp"
 #include "libtorrent/peer_connection_handle.hpp"
 #include "libtorrent/peer_id.hpp"
 #include "libtorrent/identify_client.hpp"
@@ -88,16 +88,16 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/assert.hpp"
 #include "libtorrent/kademlia/dht_tracker.hpp"
 #include "libtorrent/peer_info.hpp"
-#include "libtorrent/http_connection.hpp"
+#include "libtorrent/aux_/http_connection.hpp"
 #include "libtorrent/random.hpp"
 #include "libtorrent/peer_class.hpp" // for peer_class
-#include "libtorrent/socket_io.hpp" // for read_*_endpoint
+#include "libtorrent/aux_/socket_io.hpp" // for read_*_endpoint
 #include "libtorrent/ip_filter.hpp"
-#include "libtorrent/request_blocks.hpp"
+#include "libtorrent/aux_/request_blocks.hpp"
 #include "libtorrent/performance_counters.hpp" // for counters
 #include "libtorrent/aux_/resolver_interface.hpp"
 #include "libtorrent/aux_/alloca.hpp"
-#include "libtorrent/resolve_links.hpp"
+#include "libtorrent/aux_/resolve_links.hpp"
 #include "libtorrent/aux_/file_progress.hpp"
 #include "libtorrent/aux_/has_block.hpp"
 #include "libtorrent/aux_/alert_manager.hpp"
@@ -112,11 +112,11 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/aux_/path.hpp"
 #include "libtorrent/aux_/generate_peer_id.hpp"
 #include "libtorrent/aux_/announce_entry.hpp"
-#include "libtorrent/ssl.hpp"
+#include "libtorrent/aux_/ssl.hpp"
 #include "libtorrent/aux_/apply_pad_files.hpp"
 
 #ifdef TORRENT_SSL_PEERS
-#include "libtorrent/ssl_stream.hpp"
+#include "libtorrent/aux_/ssl_stream.hpp"
 #endif // TORRENT_SSL_PEERS
 
 #ifndef TORRENT_DISABLE_LOGGING

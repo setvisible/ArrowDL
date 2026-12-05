@@ -49,7 +49,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "libtorrent/random.hpp"
 #include "libtorrent/aux_/alloca.hpp"
-#include "libtorrent/pe_crypto.hpp"
+#include "libtorrent/aux_/pe_crypto.hpp"
 #include "libtorrent/hasher.hpp"
 
 namespace libtorrent {

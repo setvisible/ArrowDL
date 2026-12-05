@@ -36,13 +36,13 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <functional>
 
-#include "libtorrent/proxy_base.hpp"
+#include "libtorrent/aux_/proxy_base.hpp"
 #include "libtorrent/address.hpp"
 #include "libtorrent/aux_/ip_helpers.hpp" // for is_ip_address
 #include "libtorrent/assert.hpp"
-#include "libtorrent/debug.hpp"
-#include "libtorrent/string_util.hpp" // for to_string
-#include "libtorrent/socket_io.hpp"
+#include "libtorrent/aux_/debug.hpp"
+#include "libtorrent/aux_/string_util.hpp" // for to_string
+#include "libtorrent/aux_/socket_io.hpp"
 
 namespace libtorrent {
 

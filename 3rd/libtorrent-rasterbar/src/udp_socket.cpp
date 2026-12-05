@@ -36,13 +36,13 @@ POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include "libtorrent/config.hpp"
-#include "libtorrent/udp_socket.hpp"
-#include "libtorrent/socket_io.hpp"
+#include "libtorrent/aux_/udp_socket.hpp"
+#include "libtorrent/aux_/socket_io.hpp"
 #include "libtorrent/settings_pack.hpp"
 #include "libtorrent/error.hpp"
 #include "libtorrent/time.hpp"
-#include "libtorrent/debug.hpp"
-#include "libtorrent/deadline_timer.hpp"
+#include "libtorrent/aux_/debug.hpp"
+#include "libtorrent/aux_/deadline_timer.hpp"
 #include "libtorrent/aux_/numeric_cast.hpp"
 #include "libtorrent/aux_/ip_helpers.hpp" // for is_v4
 #include "libtorrent/aux_/alert_manager.hpp"

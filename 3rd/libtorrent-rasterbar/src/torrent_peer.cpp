@@ -32,12 +32,12 @@ POSSIBILITY OF SUCH DAMAGE.
 
 */
 
-#include "libtorrent/torrent_peer.hpp"
+#include "libtorrent/aux_/torrent_peer.hpp"
 #include "libtorrent/assert.hpp"
-#include "libtorrent/string_util.hpp"
-#include "libtorrent/peer_connection.hpp"
-#include "libtorrent/crc32c.hpp"
-#include "libtorrent/ip_voter.hpp"
+#include "libtorrent/aux_/string_util.hpp"
+#include "libtorrent/aux_/peer_connection.hpp"
+#include "libtorrent/aux_/crc32c.hpp"
+#include "libtorrent/aux_/ip_voter.hpp"
 #include "libtorrent/io.hpp" // for write_uint16
 #include "libtorrent/aux_/ip_helpers.hpp"
 

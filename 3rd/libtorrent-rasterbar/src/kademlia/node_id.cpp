@@ -40,7 +40,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/aux_/ip_helpers.hpp" // for is_local et.al
 #include "libtorrent/random.hpp" // for random
 #include "libtorrent/hasher.hpp" // for hasher
-#include "libtorrent/crc32c.hpp" // for crc32c
+#include "libtorrent/aux_/crc32c.hpp" // for crc32c
 
 namespace libtorrent { namespace dht {
 

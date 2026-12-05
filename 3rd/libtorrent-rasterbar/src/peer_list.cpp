@@ -37,21 +37,21 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <functional>
 
-#include "libtorrent/peer_connection.hpp"
-#include "libtorrent/web_peer_connection.hpp"
-#include "libtorrent/peer_list.hpp"
+#include "libtorrent/aux_/peer_connection.hpp"
+#include "libtorrent/aux_/web_peer_connection.hpp"
+#include "libtorrent/aux_/peer_list.hpp"
 #include "libtorrent/socket.hpp"
 #include "libtorrent/aux_/socket_type.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
 #include "libtorrent/time.hpp"
 #include "libtorrent/aux_/session_interface.hpp"
-#include "libtorrent/piece_picker.hpp"
+#include "libtorrent/aux_/piece_picker.hpp"
 #include "libtorrent/peer_info.hpp"
 #include "libtorrent/random.hpp"
 #include "libtorrent/extensions.hpp"
 #include "libtorrent/ip_filter.hpp"
-#include "libtorrent/torrent_peer_allocator.hpp"
-#include "libtorrent/ip_voter.hpp" // for external_ip
+#include "libtorrent/aux_/torrent_peer_allocator.hpp"
+#include "libtorrent/aux_/ip_voter.hpp" // for external_ip
 #include "libtorrent/aux_/ip_helpers.hpp" // for is_v6
 
 #if TORRENT_USE_ASSERTS

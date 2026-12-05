@@ -45,10 +45,10 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <libtorrent/aux_/listen_socket_handle.hpp>
 #include <libtorrent/socket.hpp>
-#include <libtorrent/deadline_timer.hpp>
+#include <libtorrent/aux_/deadline_timer.hpp>
 #include <libtorrent/span.hpp>
 #include <libtorrent/io_context.hpp>
-#include <libtorrent/udp_socket.hpp>
+#include <libtorrent/aux_/udp_socket.hpp>
 #include <libtorrent/entry.hpp>
 
 namespace libtorrent {

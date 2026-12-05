@@ -43,22 +43,22 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <cstdio> // for snprintf
 #include <cinttypes> // for PRId64 et.al.
 
-#include "libtorrent/web_peer_connection.hpp"
+#include "libtorrent/aux_/web_peer_connection.hpp"
 #include "libtorrent/session.hpp"
 #include "libtorrent/entry.hpp"
 #include "libtorrent/bencode.hpp"
 #include "libtorrent/alert_types.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
 #include "libtorrent/io.hpp"
-#include "libtorrent/parse_url.hpp"
+#include "libtorrent/aux_/parse_url.hpp"
 #include "libtorrent/peer_info.hpp"
 #include "libtorrent/aux_/session_interface.hpp"
 #include "libtorrent/aux_/alert_manager.hpp" // for alert_manager
 #include "libtorrent/aux_/escape_string.hpp" // for escape_path
 #include "libtorrent/hex.hpp" // for is_hex
 #include "libtorrent/random.hpp"
-#include "libtorrent/torrent.hpp"
-#include "libtorrent/http_parser.hpp"
+#include "libtorrent/aux_/torrent.hpp"
+#include "libtorrent/aux_/http_parser.hpp"
 
 namespace libtorrent {
 

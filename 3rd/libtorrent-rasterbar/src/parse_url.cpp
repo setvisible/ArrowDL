@@ -33,8 +33,8 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <algorithm>
 
-#include "libtorrent/parse_url.hpp"
-#include "libtorrent/string_util.hpp"
+#include "libtorrent/aux_/parse_url.hpp"
+#include "libtorrent/aux_/string_util.hpp"
 #include "libtorrent/string_view.hpp"
 
 namespace libtorrent {

@@ -43,8 +43,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <vector>
 #include <functional>
 
-#include "libtorrent/proxy_base.hpp"
-#include "libtorrent/string_util.hpp"
+#include "libtorrent/aux_/proxy_base.hpp"
+#include "libtorrent/aux_/string_util.hpp"
 #include "libtorrent/aux_/vector.hpp"
 #include "libtorrent/aux_/proxy_settings.hpp"
 #include "libtorrent/aux_/noexcept_movable.hpp"
@@ -53,7 +53,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/settings_pack.hpp"
 #include "libtorrent/random.hpp"
 #include "libtorrent/hex.hpp" // for to_hex
-#include "libtorrent/debug.hpp"
+#include "libtorrent/aux_/debug.hpp"
 
 namespace libtorrent {
 

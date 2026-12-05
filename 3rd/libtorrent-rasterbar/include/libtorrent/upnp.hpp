@@ -39,17 +39,17 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "libtorrent/socket.hpp"
 #include "libtorrent/error_code.hpp"
-#include "libtorrent/deadline_timer.hpp"
-#include "libtorrent/enum_net.hpp"
+#include "libtorrent/aux_/deadline_timer.hpp"
+#include "libtorrent/aux_/enum_net.hpp"
 #include "libtorrent/aux_/resolver.hpp"
-#include "libtorrent/debug.hpp"
-#include "libtorrent/string_util.hpp"
+#include "libtorrent/aux_/debug.hpp"
+#include "libtorrent/aux_/string_util.hpp"
 #include "libtorrent/aux_/portmap.hpp"
 #include "libtorrent/aux_/vector.hpp"
 #include "libtorrent/aux_/listen_socket_handle.hpp"
 #include "libtorrent/aux_/noexcept_movable.hpp"
 #include "libtorrent/aux_/session_settings.hpp"
-#include "libtorrent/ssl.hpp"
+#include "libtorrent/aux_/ssl.hpp"
 
 #include <memory>
 #include <functional>

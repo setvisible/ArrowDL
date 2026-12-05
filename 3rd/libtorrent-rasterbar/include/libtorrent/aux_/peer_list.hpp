@@ -41,17 +41,17 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <algorithm>
 
 #include "libtorrent/fwd.hpp"
-#include "libtorrent/string_util.hpp" // for allocate_string_copy
-#include "libtorrent/request_blocks.hpp" // for source_rank
+#include "libtorrent/aux_/string_util.hpp" // for allocate_string_copy
+#include "libtorrent/aux_/request_blocks.hpp" // for source_rank
 
-#include "libtorrent/torrent_peer.hpp"
-#include "libtorrent/piece_picker.hpp"
+#include "libtorrent/aux_/torrent_peer.hpp"
+#include "libtorrent/aux_/piece_picker.hpp"
 #include "libtorrent/socket.hpp"
 #include "libtorrent/address.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
-#include "libtorrent/ip_voter.hpp"
+#include "libtorrent/aux_/ip_voter.hpp"
 #include "libtorrent/config.hpp"
-#include "libtorrent/debug.hpp"
+#include "libtorrent/aux_/debug.hpp"
 #include "libtorrent/peer_connection_interface.hpp"
 #include "libtorrent/aux_/deque.hpp"
 #include "libtorrent/peer_info.hpp" // for peer_source_flags_t

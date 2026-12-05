@@ -38,7 +38,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <algorithm>
 
 #include "libtorrent/bitfield.hpp"
-#include "libtorrent/sliding_average.hpp"
+#include "libtorrent/aux_/sliding_average.hpp"
 #include "libtorrent/aux_/vector.hpp"
 
 namespace libtorrent { namespace aux {

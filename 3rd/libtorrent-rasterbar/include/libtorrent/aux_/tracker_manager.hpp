@@ -55,18 +55,18 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/fwd.hpp"
 #include "libtorrent/address.hpp"
 #include "libtorrent/peer_id.hpp"
-#include "libtorrent/peer.hpp" // peer_entry
-#include "libtorrent/deadline_timer.hpp"
-#include "libtorrent/union_endpoint.hpp"
+#include "libtorrent/aux_/peer.hpp" // peer_entry
+#include "libtorrent/aux_/deadline_timer.hpp"
+#include "libtorrent/aux_/union_endpoint.hpp"
 #include "libtorrent/io_context.hpp"
 #include "libtorrent/span.hpp"
 #include "libtorrent/time.hpp"
-#include "libtorrent/debug.hpp"
+#include "libtorrent/aux_/debug.hpp"
 #include "libtorrent/error_code.hpp"
 #include "libtorrent/aux_/listen_socket_handle.hpp"
-#include "libtorrent/udp_socket.hpp"
+#include "libtorrent/aux_/udp_socket.hpp"
 #include "libtorrent/aux_/session_settings.hpp"
-#include "libtorrent/ssl.hpp"
+#include "libtorrent/aux_/ssl.hpp"
 #include "libtorrent/string_view.hpp"
 
 namespace libtorrent {

@@ -46,7 +46,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/span.hpp"
 #include "libtorrent/string_view.hpp"
 #include "libtorrent/time.hpp" // for seconds32
-#include "libtorrent/optional.hpp"
+#include "libtorrent/aux_/optional.hpp"
 #include "libtorrent/aux_/strview_less.hpp"
 
 namespace libtorrent {

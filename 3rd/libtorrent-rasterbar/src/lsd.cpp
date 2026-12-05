@@ -37,15 +37,15 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <functional>
 #include <cstdio> // for vsnprintf
 
-#include "libtorrent/lsd.hpp"
+#include "libtorrent/aux_/lsd.hpp"
 #include "libtorrent/time.hpp"
 #include "libtorrent/random.hpp"
-#include "libtorrent/http_parser.hpp"
-#include "libtorrent/socket_io.hpp" // for print_address
-#include "libtorrent/debug.hpp"
+#include "libtorrent/aux_/http_parser.hpp"
+#include "libtorrent/aux_/socket_io.hpp" // for print_address
+#include "libtorrent/aux_/debug.hpp"
 #include "libtorrent/hex.hpp" // to_hex, from_hex
 #include "libtorrent/aux_/numeric_cast.hpp"
-#include "libtorrent/enum_net.hpp"
+#include "libtorrent/aux_/enum_net.hpp"
 #include "libtorrent/aux_/scope_end.hpp"
 
 #include "libtorrent/aux_/disable_warnings_push.hpp"

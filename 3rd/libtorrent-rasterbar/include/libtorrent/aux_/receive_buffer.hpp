@@ -37,7 +37,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "libtorrent/aux_/buffer.hpp"
 #include "libtorrent/disk_buffer_holder.hpp"
-#include "libtorrent/sliding_average.hpp"
+#include "libtorrent/aux_/sliding_average.hpp"
 #include "libtorrent/aux_/numeric_cast.hpp"
 
 #include <climits>

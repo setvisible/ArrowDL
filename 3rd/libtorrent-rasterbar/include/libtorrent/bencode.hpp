@@ -61,7 +61,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/entry.hpp"
 #include "libtorrent/assert.hpp"
 #include "libtorrent/io.hpp" // for write_string
-#include "libtorrent/string_util.hpp" // for is_digit
+#include "libtorrent/aux_/string_util.hpp" // for is_digit
 
 namespace libtorrent {
 

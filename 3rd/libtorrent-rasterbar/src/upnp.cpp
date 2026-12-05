@@ -40,16 +40,16 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "libtorrent/config.hpp"
 #include "libtorrent/socket.hpp"
-#include "libtorrent/socket_io.hpp"
+#include "libtorrent/aux_/socket_io.hpp"
 #include "libtorrent/upnp.hpp"
 #include "libtorrent/io.hpp"
-#include "libtorrent/parse_url.hpp"
-#include "libtorrent/xml_parse.hpp"
+#include "libtorrent/aux_/parse_url.hpp"
+#include "libtorrent/aux_/xml_parse.hpp"
 #include "libtorrent/random.hpp"
 #include "libtorrent/aux_/time.hpp" // for aux::time_now()
 #include "libtorrent/aux_/escape_string.hpp" // for convert_from_native
-#include "libtorrent/http_connection.hpp"
-#include "libtorrent/ssl.hpp"
+#include "libtorrent/aux_/http_connection.hpp"
+#include "libtorrent/aux_/ssl.hpp"
 #include "libtorrent/aux_/scope_end.hpp"
 
 #if defined TORRENT_ASIO_DEBUGGING

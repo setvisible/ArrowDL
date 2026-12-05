@@ -31,7 +31,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 */
 
-#include "libtorrent/peer_class_set.hpp"
+#include "libtorrent/aux_/peer_class_set.hpp"
 
 #include <algorithm> // for find
 

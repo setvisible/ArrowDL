@@ -42,7 +42,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/aux_/vector.hpp"
 #include "libtorrent/aux_/export.hpp"
 #include "libtorrent/span.hpp"
-#include "libtorrent/optional.hpp"
+#include "libtorrent/aux_/optional.hpp"
 #include "libtorrent/bitfield.hpp"
 #if TORRENT_USE_INVARIANT_CHECKS
 #include "libtorrent/aux_/invariant_check.hpp"

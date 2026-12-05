@@ -49,11 +49,11 @@ POSSIBILITY OF SUCH DAMAGE.
 #endif
 
 #include "libtorrent/assert.hpp"
-#include "libtorrent/parse_url.hpp"
+#include "libtorrent/aux_/parse_url.hpp"
 
-#include "libtorrent/utf8.hpp"
+#include "libtorrent/aux_/utf8.hpp"
 #include "libtorrent/aux_/escape_string.hpp"
-#include "libtorrent/string_util.hpp" // for to_string
+#include "libtorrent/aux_/string_util.hpp" // for to_string
 #include "libtorrent/aux_/array.hpp"
 #include "libtorrent/aux_/byteswap.hpp"
 

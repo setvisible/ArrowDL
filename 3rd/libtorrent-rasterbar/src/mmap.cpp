@@ -41,7 +41,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/aux_/throw.hpp"
 #include "libtorrent/aux_/path.hpp"
 #include "libtorrent/error_code.hpp"
-#include "libtorrent/file.hpp" // for file_handle
+#include "libtorrent/aux_/file.hpp" // for file_handle
 
 #include <cstdint>
 

@@ -45,10 +45,10 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <set>
 #include <string>
 
-#include <libtorrent/socket_io.hpp>
+#include <libtorrent/aux_/socket_io.hpp>
 #include <libtorrent/aux_/time.hpp>
 #include <libtorrent/config.hpp>
-#include <libtorrent/bloom_filter.hpp>
+#include <libtorrent/aux_/bloom_filter.hpp>
 #include <libtorrent/random.hpp>
 #include <libtorrent/aux_/vector.hpp>
 #include <libtorrent/aux_/numeric_cast.hpp>

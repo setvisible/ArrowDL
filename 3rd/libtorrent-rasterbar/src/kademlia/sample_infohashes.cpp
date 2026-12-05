@@ -38,7 +38,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <libtorrent/kademlia/io.hpp>
 #include <libtorrent/performance_counters.hpp>
 #include <libtorrent/aux_/numeric_cast.hpp>
-#include <libtorrent/socket_io.hpp>
+#include <libtorrent/aux_/socket_io.hpp>
 
 namespace libtorrent { namespace dht
 {

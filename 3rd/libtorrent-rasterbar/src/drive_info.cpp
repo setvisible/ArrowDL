@@ -89,7 +89,7 @@ boost::optional<std::string> read_file(char const* dev_name, char const* path)
 #include "libtorrent/aux_/path.hpp"
 #include "libtorrent/aux_/win_file_handle.hpp"
 
-#include "libtorrent/optional.hpp"
+#include "libtorrent/aux_/optional.hpp"
 
 #endif
 

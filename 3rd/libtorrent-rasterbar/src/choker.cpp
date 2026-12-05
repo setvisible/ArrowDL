@@ -34,11 +34,11 @@ POSSIBILITY OF SUCH DAMAGE.
 
 */
 
-#include "libtorrent/choker.hpp"
-#include "libtorrent/peer_connection.hpp"
+#include "libtorrent/aux_/choker.hpp"
+#include "libtorrent/aux_/peer_connection.hpp"
 #include "libtorrent/aux_/session_settings.hpp"
 #include "libtorrent/aux_/time.hpp"
-#include "libtorrent/torrent.hpp"
+#include "libtorrent/aux_/torrent.hpp"
 
 #include <functional>
 

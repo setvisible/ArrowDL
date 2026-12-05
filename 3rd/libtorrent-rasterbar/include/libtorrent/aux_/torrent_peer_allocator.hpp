@@ -34,7 +34,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #define TORRENT_PEER_ALLOCATOR_HPP_INCLUDED
 
 #include "libtorrent/config.hpp"
-#include "libtorrent/torrent_peer.hpp"
+#include "libtorrent/aux_/torrent_peer.hpp"
 #include "libtorrent/aux_/pool.hpp"
 
 namespace libtorrent {

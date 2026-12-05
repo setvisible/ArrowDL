@@ -33,8 +33,8 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <cstring>
 
-#include "libtorrent/xml_parse.hpp"
-#include "libtorrent/string_util.hpp"
+#include "libtorrent/aux_/xml_parse.hpp"
+#include "libtorrent/aux_/string_util.hpp"
 
 namespace libtorrent {
 

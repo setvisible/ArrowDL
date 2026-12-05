@@ -31,7 +31,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 */
 
-#include "libtorrent/stat.hpp"
+#include "libtorrent/aux_/stat.hpp"
 
 namespace libtorrent {
 

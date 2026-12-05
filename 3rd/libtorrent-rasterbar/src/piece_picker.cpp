@@ -44,7 +44,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <functional>
 #include <tuple>
 
-#include "libtorrent/piece_picker.hpp"
+#include "libtorrent/aux_/piece_picker.hpp"
 #include "libtorrent/bitfield.hpp"
 #include "libtorrent/random.hpp"
 #include "libtorrent/aux_/alloca.hpp"

@@ -38,7 +38,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/kademlia/node_id.hpp"
 #include "libtorrent/socket.hpp"
 #include "libtorrent/address.hpp"
-#include "libtorrent/union_endpoint.hpp"
+#include "libtorrent/aux_/union_endpoint.hpp"
 #include "libtorrent/time.hpp" // for time_point
 #include "libtorrent/aux_/time.hpp" // for time_now
 

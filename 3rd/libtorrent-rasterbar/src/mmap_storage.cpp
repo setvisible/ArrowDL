@@ -54,14 +54,14 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "libtorrent/aux_/disable_warnings_pop.hpp"
 
-#include "libtorrent/mmap_storage.hpp"
-#include "libtorrent/torrent.hpp"
+#include "libtorrent/aux_/mmap_storage.hpp"
+#include "libtorrent/aux_/torrent.hpp"
 #include "libtorrent/aux_/path.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
 #include "libtorrent/aux_/session_impl.hpp"
 #include "libtorrent/aux_/file_view_pool.hpp"
 #include "libtorrent/aux_/drive_info.hpp"
-#include "libtorrent/stat_cache.hpp"
+#include "libtorrent/aux_/stat_cache.hpp"
 #include "libtorrent/hex.hpp" // to_hex
 #include "libtorrent/aux_/scope_end.hpp"
 

@@ -40,7 +40,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/peer_id.hpp"
 #include "libtorrent/operations.hpp"
 #include "libtorrent/alert_types.hpp"
-#include "libtorrent/peer_connection.hpp" // for connection_type
+#include "libtorrent/aux_/peer_connection.hpp" // for connection_type
 #include "libtorrent/error_code.hpp"
 
 namespace libtorrent {

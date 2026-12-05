@@ -40,7 +40,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "libtorrent/disk_interface.hpp" // for open_file_state
 #include "libtorrent/aux_/open_mode.hpp"
-#include "libtorrent/file.hpp" // for file_handle
+#include "libtorrent/aux_/file.hpp" // for file_handle
 
 #if TORRENT_HAVE_MAP_VIEW_OF_FILE
 

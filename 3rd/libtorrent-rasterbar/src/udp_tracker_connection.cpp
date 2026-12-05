@@ -38,8 +38,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <functional>
 #include <tuple>
 
-#include "libtorrent/parse_url.hpp"
-#include "libtorrent/udp_tracker_connection.hpp"
+#include "libtorrent/aux_/parse_url.hpp"
+#include "libtorrent/aux_/udp_tracker_connection.hpp"
 #include "libtorrent/hex.hpp"
 #include "libtorrent/random.hpp"
 #include "libtorrent/aux_/session_settings.hpp"
@@ -48,7 +48,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/aux_/time.hpp"
 #include "libtorrent/aux_/io.hpp"
 #include "libtorrent/aux_/ip_helpers.hpp" // for is_v6
-#include "libtorrent/peer.hpp"
+#include "libtorrent/aux_/peer.hpp"
 #include "libtorrent/error_code.hpp"
 
 #ifndef TORRENT_DISABLE_LOGGING

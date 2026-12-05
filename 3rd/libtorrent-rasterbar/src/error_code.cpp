@@ -35,7 +35,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "libtorrent/config.hpp"
 #include "libtorrent/error_code.hpp"
-#include "libtorrent/string_util.hpp" // for to_string()
+#include "libtorrent/aux_/string_util.hpp" // for to_string()
 
 #include <sstream>
 

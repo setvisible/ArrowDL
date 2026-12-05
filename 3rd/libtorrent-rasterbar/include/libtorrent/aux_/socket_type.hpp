@@ -38,17 +38,17 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/config.hpp"
 #include "libtorrent/socket.hpp"
 #include "libtorrent/socks5_stream.hpp"
-#include "libtorrent/http_stream.hpp"
+#include "libtorrent/aux_/http_stream.hpp"
 #include "libtorrent/i2p_stream.hpp"
 #include "libtorrent/aux_/utp_stream.hpp"
 #include "libtorrent/aux_/polymorphic_socket.hpp"
 #include "libtorrent/socket_type.hpp"
 
 #if TORRENT_USE_SSL
-#include "libtorrent/ssl_stream.hpp"
+#include "libtorrent/aux_/ssl_stream.hpp"
 #endif
 
-#include "libtorrent/debug.hpp"
+#include "libtorrent/aux_/debug.hpp"
 
 namespace libtorrent {
 namespace aux {

@@ -40,8 +40,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <cstdint>
 
 #include "libtorrent/config.hpp"
-#include "libtorrent/web_connection_base.hpp"
-#include "libtorrent/piece_block_progress.hpp"
+#include "libtorrent/aux_/web_connection_base.hpp"
+#include "libtorrent/aux_/piece_block_progress.hpp"
 
 namespace libtorrent {
 
