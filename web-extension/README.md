@@ -26,4 +26,4 @@ __Organisation__
     Contains several scripts and files that install/uninstall the launcher.
 
 
-(*)  for Chrome, Edge, Firefox, WaterFox, Thunderbird
+(*)  for Brave, Chrome, Edge, Firefox, WaterFox, Thunderbird

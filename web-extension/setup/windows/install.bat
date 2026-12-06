@@ -35,6 +35,12 @@ ECHO Key: HKCU\Software\Google\Chrome\NativeMessagingHosts\com.arrowdl.extension
 REG ADD "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.arrowdl.extension" /ve /t REG_SZ /d "%INSTALL_PATH%\launcher-manifest-chrome.json" /f
 
 ECHO. 
+ECHO Writting to Brave Registry...
+ECHO ---------------------------------
+ECHO Key: HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.arrowdl.extension
+REG ADD "HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.arrowdl.extension" /ve /t REG_SZ /d "%INSTALL_PATH%\launcher-manifest-chrome.json" /f
+
+ECHO.
 ECHO Writting to Firefox Registry...
 ECHO ---------------------------------
 ECHO Key: HKCU\SOFTWARE\Mozilla\NativeMessagingHosts\com.arrowdl.extension
