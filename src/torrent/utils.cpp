@@ -128,15 +128,6 @@ TorrentInitialMetaInfo TorrentUtils::toTorrentInitialMetaInfo(
                             toString(extra_header.first),
                             toString(extra_header.second)));
         }
-        switch (web_seed.type) {
-        case lt::web_seed_entry::url_seed:
-            w.type = TorrentWebSeedMetaInfo::Type::UrlSeed;
-            break;
-        case lt::web_seed_entry::http_seed:
-        default:
-            w.type = TorrentWebSeedMetaInfo::Type::HttpSeed;
-            break;
-        }
         m.webSeeds.append(w);
     }
     return m;
@@ -250,9 +241,6 @@ TorrentHandleInfo TorrentUtils::toTorrentHandleInfo(const lt::torrent_handle &ha
     // ***************
     // Seeds
     // ***************
-    for (auto webSeed : handle.http_seeds()) {
-        t.httpSeeds.append(toString(webSeed));
-    }
     for (auto webSeed : handle.url_seeds()) {
         t.urlSeeds.append(toString(webSeed));
     }
@@ -338,10 +326,6 @@ TorrentMetaInfo TorrentUtils::toTorrentMetaInfo(const lt::add_torrent_params &pa
     m.seedsInSwarm          = params.num_complete;
     m.peersInSwarm          = params.num_incomplete;
     m.downloadsInSwarm      = params.num_downloaded;
-
-    for (auto http_seed : params.http_seeds) { // todo unify http et url
-        m.httpSeeds.append(toString(http_seed));
-    }
 
     for (auto url_seed : params.url_seeds) {
         m.urlSeeds.append(toString(url_seed));

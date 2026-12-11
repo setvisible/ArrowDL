@@ -1069,11 +1069,7 @@ void TorrentContext::addSeed(Torrent *torrent, const TorrentWebSeedMetaInfo &see
     qDebug_1 << Q_FUNC_INFO;
     auto handle = find(torrent);
     if (handle.is_valid()) {
-        if (seed.type == TorrentWebSeedMetaInfo::Type::UrlSeed) {
-            handle.add_url_seed(seed.url.toStdString());
-        } else {
-            handle.add_http_seed(seed.url.toStdString());
-        }
+        handle.add_url_seed(seed.url.toStdString());
     }
 }
 
@@ -1082,11 +1078,7 @@ void TorrentContext::removeSeed(Torrent *torrent, const TorrentWebSeedMetaInfo &
     qDebug_1 << Q_FUNC_INFO;
     auto handle = find(torrent);
     if (handle.is_valid()) {
-        if (seed.type == TorrentWebSeedMetaInfo::Type::UrlSeed) {
-            handle.remove_url_seed(seed.url.toStdString());
-        } else {
-            handle.remove_http_seed(seed.url.toStdString());
-        }
+        handle.remove_url_seed(seed.url.toStdString());
     }
 }
 
@@ -1100,11 +1092,6 @@ void TorrentContext::removeAllSeeds(Torrent *torrent)
         auto url_seeds = handle.url_seeds();
         for (i = url_seeds.begin(), end = (url_seeds.end()); i != end; ++i) {
             handle.remove_url_seed(*i);
-        }
-
-        auto http_seeds = handle.http_seeds();
-        for (i = http_seeds.begin(), end = (http_seeds.end()); i != end; ++i) {
-            handle.remove_http_seed(*i);
         }
     }
 }
