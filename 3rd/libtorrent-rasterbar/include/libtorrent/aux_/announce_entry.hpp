@@ -1,35 +1,12 @@
 /*
 
-Copyright (c) 2016, 2018, Alden Torres
 Copyright (c) 2017-2018, Steven Siloti
-Copyright (c) 2020, Arvid Norberg
+Copyright (c) 2020, Alden Torres
+Copyright (c) 2020, 2022, Arvid Norberg
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_AUX_ANNOUNCE_ENTRY_HPP_INCLUDED
@@ -45,13 +22,18 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/aux_/array.hpp"
 #include "libtorrent/info_hash.hpp"
 
+#include "libtorrent/aux_/disable_warnings_push.hpp"
+#include <boost/intrusive/list.hpp>
+#include "libtorrent/aux_/disable_warnings_pop.hpp"
+
 #include <string>
 #include <cstdint>
 #include <vector>
 
 namespace libtorrent {
-	struct torrent;
 namespace aux {
+
+	struct torrent;
 
 	struct TORRENT_EXTRA_EXPORT announce_infohash
 	{
@@ -172,7 +154,12 @@ namespace aux {
 		announce_entry();
 		~announce_entry();
 		announce_entry(announce_entry const&);
+		announce_entry(announce_entry&&);
 		announce_entry& operator=(announce_entry const&) &;
+		announce_entry& operator=(announce_entry&&) &;
+
+		// next and prev pointers for the list of
+		boost::intrusive::list_member_hook<> list_hook;
 
 		// tracker URL as it appeared in the torrent file
 		std::string url;
@@ -185,6 +172,10 @@ namespace aux {
 		// each local listen socket (endpoint) will announce to the tracker. This
 		// list contains state per endpoint.
 		std::vector<announce_endpoint> endpoints;
+
+		// last time we ran "refresh_endpoint_list()" on this tracker entry,
+		// this was the version of listen sockets in the session.
+		std::uint32_t listen_socket_version = 0;
 
 		// the tier this tracker belongs to
 		std::uint8_t tier = 0;
@@ -200,6 +191,11 @@ namespace aux {
 		// from this tracker.
 		bool verified:1;
 
+#if TORRENT_USE_I2P
+		// does this tracker have the `.i2p` TLD?
+		bool i2p:1;
+#endif
+
 		// reset announce counters and clears the started sent flag.
 		// The announce_entry will look like we've never talked to
 		// the tracker.
@@ -207,6 +203,7 @@ namespace aux {
 
 		// internal
 		announce_endpoint* find_endpoint(aux::listen_socket_handle const& s);
+		announce_endpoint const* find_endpoint(aux::listen_socket_handle const& s) const;
 	};
 
 }

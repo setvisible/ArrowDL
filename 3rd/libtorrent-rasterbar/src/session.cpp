@@ -1,36 +1,13 @@
 /*
 
 Copyright (c) 2003, Magnus Jonsson
-Copyright (c) 2003, 2006, 2008-2020, 2022, Arvid Norberg
-Copyright (c) 2016, Alden Torres
+Copyright (c) 2003, 2006, 2008-2022, Arvid Norberg
+Copyright (c) 2016, 2021, Alden Torres
 Copyright (c) 2017, 2020, Steven Siloti
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/config.hpp"
@@ -42,35 +19,10 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/disk_interface.hpp"
 #include "libtorrent/mmap_disk_io.hpp"
 #include "libtorrent/posix_disk_io.hpp"
-#include "libtorrent/platform_util.hpp"
+#include "libtorrent/pread_disk_io.hpp"
+#include "libtorrent/aux_/platform_util.hpp"
 
 namespace libtorrent {
-
-#ifndef TORRENT_DISABLE_EXTENSIONS
-	// declared in extensions.hpp
-	// remove this once C++17 is required
-	constexpr feature_flags_t plugin::optimistic_unchoke_feature;
-	constexpr feature_flags_t plugin::tick_feature;
-	constexpr feature_flags_t plugin::dht_request_feature;
-	constexpr feature_flags_t plugin::alert_feature;
-	constexpr feature_flags_t plugin::unknown_torrent_feature;
-#endif
-
-namespace aux {
-	constexpr torrent_list_index_t session_interface::torrent_state_updates;
-	constexpr torrent_list_index_t session_interface::torrent_want_tick;
-	constexpr torrent_list_index_t session_interface::torrent_want_peers_download;
-	constexpr torrent_list_index_t session_interface::torrent_want_peers_finished;
-	constexpr torrent_list_index_t session_interface::torrent_want_scrape;
-	constexpr torrent_list_index_t session_interface::torrent_downloading_auto_managed;
-	constexpr torrent_list_index_t session_interface::torrent_seeding_auto_managed;
-	constexpr torrent_list_index_t session_interface::torrent_checking_auto_managed;
-}
-
-#ifndef TORRENT_DISABLE_EXTENSIONS
-constexpr add_peer_flags_t torrent_plugin::first_time;
-constexpr add_peer_flags_t torrent_plugin::filtered;
-#endif
 
 namespace {
 
@@ -78,14 +30,14 @@ namespace {
 	void wait_for_asio_handlers()
 	{
 		int counter = 0;
-		while (log_async())
+		while (aux::log_async())
 		{
 			std::this_thread::sleep_for(milliseconds(300));
 			++counter;
 			std::printf("\x1b[2J\x1b[0;0H\x1b[33m==== Waiting to shut down: %d ==== \x1b[0m\n\n"
 				, counter);
 		}
-		async_dec_threads();
+		aux::async_dec_threads();
 
 		std::fprintf(stderr, "\n\nEXPECTS NO MORE ASYNC OPS\n\n\n");
 	}
@@ -306,6 +258,7 @@ namespace {
 #endif
 #endif
 
+		// TODO: start() should just use flags out of the session_params object,
 		m_impl = std::make_shared<aux::session_impl>(std::ref(*ios)
 			, std::move(params.settings)
 			, std::move(params.disk_io_constructor)
@@ -341,7 +294,7 @@ namespace {
 			auto s = m_io_service;
 			m_thread = std::make_shared<std::thread>([=]
 			{
-				set_thread_name("libtorrent-network-thread");
+				aux::set_thread_name("libtorrent-network-thread");
 				s->run();
 			});
 		}
@@ -367,14 +320,15 @@ namespace {
 
 	session::session(session_params const& params)
 	{
-		start({}, session_params(params), nullptr);
+		start(params.flags, session_params(params), nullptr);
 	}
 
 	session::session(session_params&& params)
 	{
-		start({}, std::move(params), nullptr);
+		start(params.flags, std::move(params), nullptr);
 	}
 
+#if TORRENT_ABI_VERSION < 4
 	session::session(session_params const& params, session_flags_t const flags)
 	{
 		start(flags, session_params(params), nullptr);
@@ -384,23 +338,25 @@ namespace {
 	{
 		start(flags, std::move(params), nullptr);
 	}
+#endif
 
 	session::session()
 	{
 		session_params params;
-		start({}, std::move(params), nullptr);
+		start(params.flags, std::move(params), nullptr);
 	}
 
 	session::session(session_params&& params, io_context& ios)
 	{
-		start({}, std::move(params), &ios);
+		start(params.flags, std::move(params), &ios);
 	}
 
 	session::session(session_params const& params, io_context& ios)
 	{
-		start({}, session_params(params), &ios);
+		start(params.flags, session_params(params), &ios);
 	}
 
+#if TORRENT_ABI_VERSION < 4
 	session::session(session_params&& params, io_context& ios, session_flags_t const flags)
 	{
 		start(flags, std::move(params), &ios);
@@ -410,7 +366,7 @@ namespace {
 	{
 		start(flags, session_params(params), &ios);
 	}
-
+#endif
 
 #if TORRENT_ABI_VERSION <= 2
 	session::session(settings_pack&& pack, session_flags_t const flags)
@@ -507,7 +463,7 @@ namespace {
 		// stop calling the alert notify function now, to avoid it thinking the
 		// session is still alive
 		m_impl->alerts().set_notify_function({});
-		return session_proxy(m_io_service, m_thread, m_impl);
+		return {m_io_service, m_thread, m_impl};
 	}
 
 	session_proxy::session_proxy() = default;
@@ -536,10 +492,11 @@ namespace {
 	TORRENT_EXPORT std::unique_ptr<disk_interface> default_disk_io_constructor(
 		io_context& ios, settings_interface const& sett, counters& cnt)
 	{
-#if TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE
-		// TODO: In C++17. use if constexpr instead
+#if TORRENT_HAVE_PREAD || defined TORRENT_WINDOWS
+		return pread_disk_io_constructor(ios, sett, cnt);
+#elif TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE
 #include "libtorrent/aux_/disable_deprecation_warnings_push.hpp"
-		if (sizeof(void*) == 8)
+		if constexpr (sizeof(void*) == 8)
 			return mmap_disk_io_constructor(ios, sett, cnt);
 		else
 			return posix_disk_io_constructor(ios, sett, cnt);

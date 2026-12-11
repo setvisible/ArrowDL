@@ -1,34 +1,11 @@
 /*
 
-Copyright (c) 2007, 2009-2010, 2013-2020, Arvid Norberg
-Copyright (c) 2016, Alden Torres
+Copyright (c) 2007, 2009-2010, 2014-2021, Arvid Norberg
+Copyright (c) 2020-2021, Alden Torres
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_SOCKS5_STREAM_HPP_INCLUDED
@@ -36,13 +13,13 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <functional>
 
-#include "libtorrent/proxy_base.hpp"
+#include "libtorrent/aux_/proxy_base.hpp"
 #include "libtorrent/address.hpp"
 #include "libtorrent/aux_/ip_helpers.hpp" // for is_ip_address
 #include "libtorrent/assert.hpp"
-#include "libtorrent/debug.hpp"
-#include "libtorrent/string_util.hpp" // for to_string
-#include "libtorrent/socket_io.hpp"
+#include "libtorrent/aux_/debug.hpp"
+#include "libtorrent/aux_/string_util.hpp" // for to_string
+#include "libtorrent/aux_/socket_io.hpp"
 
 namespace libtorrent {
 
@@ -93,7 +70,7 @@ inline boost::system::error_category& get_socks_category()
 { return socks_category(); }
 #endif
 
-class socks5_stream : public proxy_base
+class socks5_stream : public aux::proxy_base
 {
 public:
 
@@ -123,6 +100,8 @@ public:
 	{
 		m_user = user;
 		m_password = password;
+		if (m_user.size() > 255) m_user.resize(255);
+		if (m_password.size() > 255) m_password.resize(255);
 	}
 
 	void set_dst_name(std::string const& host)
@@ -171,7 +150,7 @@ public:
 		// 4. send SOCKS command message
 
 		ADD_OUTSTANDING_ASYNC("socks5_stream::name_lookup");
-		m_resolver.async_resolve(m_hostname, to_string(m_port).data(), wrap_allocator(
+		m_resolver.async_resolve(m_hostname, aux::to_string(m_port).data(), aux::wrap_allocator(
 			[this](error_code const& ec, tcp::resolver::results_type ips, Handler hn) {
 				name_lookup(ec, std::move(ips), std::move(hn));
 			}, std::move(handler)));
@@ -197,7 +176,7 @@ private:
 		// TODO: we could bind the socket here, since we know what the
 		// target endpoint is of the proxy
 		ADD_OUTSTANDING_ASYNC("socks5_stream::connected");
-		m_sock.async_connect(i->endpoint(), wrap_allocator(
+		m_sock.async_connect(i->endpoint(), aux::wrap_allocator(
 			[this](error_code const& ec, Handler hn)
 			{ connected(ec, std::move(hn)); }, std::move(h)));
 	}
@@ -227,7 +206,7 @@ private:
 				write_uint8(2, p); // username/password
 			}
 			ADD_OUTSTANDING_ASYNC("socks5_stream::handshake1");
-			async_write(m_sock, boost::asio::buffer(m_buffer), wrap_allocator(
+			async_write(m_sock, boost::asio::buffer(m_buffer), aux::wrap_allocator(
 				[this](error_code const& ec, std::size_t, Handler hn) {
 					handshake1(ec, std::move(hn));
 				}, std::move(h)));
@@ -250,7 +229,7 @@ private:
 
 		ADD_OUTSTANDING_ASYNC("socks5_stream::handshake2");
 		m_buffer.resize(2);
-		async_read(m_sock, boost::asio::buffer(m_buffer), wrap_allocator(
+		async_read(m_sock, boost::asio::buffer(m_buffer), aux::wrap_allocator(
 			[this](error_code const& ec, std::size_t, Handler hn) {
 				handshake2(ec, std::move(hn));
 			}, std::move(h)));
@@ -268,7 +247,7 @@ private:
 		int version = read_uint8(p);
 		int method = read_uint8(p);
 
-		if (version < m_version)
+		if (version != m_version)
 		{
 			std::move(h)(error_code(socks_error::unsupported_version));
 			return;
@@ -298,7 +277,7 @@ private:
 			write_string(m_password, p);
 
 			ADD_OUTSTANDING_ASYNC("socks5_stream::handshake3");
-			async_write(m_sock, boost::asio::buffer(m_buffer), wrap_allocator(
+			async_write(m_sock, boost::asio::buffer(m_buffer), aux::wrap_allocator(
 				[this](error_code const& ec, std::size_t const, Handler hn) {
 					handshake3(ec, std::move(hn));
 				}, std::move(h)));
@@ -318,7 +297,7 @@ private:
 
 		ADD_OUTSTANDING_ASYNC("socks5_stream::handshake4");
 		m_buffer.resize(2);
-		async_read(m_sock, boost::asio::buffer(m_buffer), wrap_allocator(
+		async_read(m_sock, boost::asio::buffer(m_buffer), aux::wrap_allocator(
 			[this](error_code const& ec, std::size_t, Handler hn) {
 				handshake4(ec, std::move(hn));
 			}, std::move(h)));
@@ -378,7 +357,12 @@ private:
 			else
 			{
 				// we either need a hostname or a valid endpoint
-				TORRENT_ASSERT(m_remote_endpoint.address() != address());
+				// MUST prevent malformed buf writes, endpoint corruption
+				if (m_remote_endpoint.address() == address())
+				{
+					std::move(h)(boost::asio::error::invalid_argument);
+					return;
+				}
 
 				write_uint8(aux::is_v4(m_remote_endpoint) ? 1 : 4, p); // address type
 				write_address(m_remote_endpoint.address(), p);
@@ -410,7 +394,7 @@ private:
 		}
 
 		ADD_OUTSTANDING_ASYNC("socks5_stream::connect1");
-		async_write(m_sock, boost::asio::buffer(m_buffer), wrap_allocator(
+		async_write(m_sock, boost::asio::buffer(m_buffer), aux::wrap_allocator(
 			[this](error_code const& ec, std::size_t, Handler hn) {
 				connect1(ec, std::move(hn));
 			}, std::move(h)));
@@ -428,7 +412,7 @@ private:
 			m_buffer.resize(8);
 
 		ADD_OUTSTANDING_ASYNC("socks5_stream::connect2");
-		async_read(m_sock, boost::asio::buffer(m_buffer), wrap_allocator(
+		async_read(m_sock, boost::asio::buffer(m_buffer), aux::wrap_allocator(
 			[this](error_code const& ec, std::size_t, Handler hn) {
 				connect2(ec, std::move(hn));
 			}, std::move(h)));
@@ -448,7 +432,7 @@ private:
 
 		if (m_version == 5)
 		{
-			if (version < m_version)
+			if (version != m_version)
 			{
 				std::move(h)(error_code(socks_error::unsupported_version));
 				return;
@@ -472,35 +456,46 @@ private:
 			p += 1; // reserved
 			int const atyp = read_uint8(p);
 			// read the proxy IP it was bound to (this is variable length depending
-			// on address type)
+			// on address type). connect1 already read 4 bytes assuming IPv4.
+			std::size_t extra_bytes = 0;
 			if (atyp == 1)
 			{
-				std::vector<char>().swap(m_buffer);
-				std::move(h)(e);
-				return;
+				// IPv4, nothing more to read
 			}
-			std::size_t extra_bytes = 0;
-			if (atyp == 4)
+			else if (atyp == 4)
 			{
 				// IPv6
 				extra_bytes = 12;
 			}
 			else if (atyp == 3)
 			{
-				// hostname with length prefix
-				extra_bytes = read_uint8(p) - 3;
+				// hostname with length prefix; need length - 3 more bytes
+				int const host_len = read_uint8(p);
+				if (host_len < 3)
+				{
+					std::move(h)(error_code(socks_error::general_failure));
+					return;
+				}
+				extra_bytes = std::size_t(host_len - 3);
 			}
 			else
 			{
 				std::move(h)(error_code(boost::asio::error::address_family_not_supported));
 				return;
 			}
+
+			if (extra_bytes == 0)
+			{
+				std::vector<char>().swap(m_buffer);
+				std::move(h)(e);
+				return;
+			}
+
 			m_buffer.resize(m_buffer.size() + extra_bytes);
 
 			ADD_OUTSTANDING_ASYNC("socks5_stream::connect3");
-			TORRENT_ASSERT(extra_bytes > 0);
 			async_read(m_sock, boost::asio::buffer(&m_buffer[m_buffer.size() - extra_bytes], extra_bytes)
-				, wrap_allocator([this](error_code const& ec, std::size_t, Handler hn) {
+				, aux::wrap_allocator([this](error_code const& ec, std::size_t, Handler hn) {
 					connect3(ec, std::move(hn));
 				}, std::move(h)));
 		}

@@ -2,7 +2,7 @@
 // system_context.hpp
 // ~~~~~~~~~~~~~~~~~~
 //
-// Copyright (c) 2003-2021 Christopher M. Kohlhoff (chris at kohlhoff dot com)
+// Copyright (c) 2003-2026 Christopher M. Kohlhoff (chris at kohlhoff dot com)
 //
 // Distributed under the Boost Software License, Version 1.0. (See accompanying
 // file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
@@ -25,6 +25,7 @@
 
 namespace boost {
 namespace asio {
+BOOST_ASIO_INLINE_NAMESPACE_BEGIN
 
 template <typename Blocking, typename Relationship, typename Allocator>
 class basic_system_executor;
@@ -44,13 +45,13 @@ public:
   BOOST_ASIO_DECL ~system_context();
 
   /// Obtain an executor for the context.
-  executor_type get_executor() BOOST_ASIO_NOEXCEPT;
+  executor_type get_executor() noexcept;
 
   /// Signal all threads in the system thread pool to stop.
   BOOST_ASIO_DECL void stop();
 
   /// Determine whether the system thread pool has been stopped.
-  BOOST_ASIO_DECL bool stopped() const BOOST_ASIO_NOEXCEPT;
+  BOOST_ASIO_DECL bool stopped() const noexcept;
 
   /// Join all threads in the system thread pool.
   BOOST_ASIO_DECL void join();
@@ -73,12 +74,13 @@ private:
   detail::scheduler& scheduler_;
 
   // The threads in the system thread pool.
-  detail::thread_group threads_;
+  detail::thread_group<std::allocator<void>> threads_;
 
   // The number of threads in the pool.
   std::size_t num_threads_;
 };
 
+BOOST_ASIO_INLINE_NAMESPACE_END
 } // namespace asio
 } // namespace boost
 

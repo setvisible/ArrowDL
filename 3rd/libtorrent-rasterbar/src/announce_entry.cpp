@@ -1,40 +1,17 @@
 /*
 
-Copyright (c) 2015-2021, Arvid Norberg
-Copyright (c) 2016-2017, 2020, Alden Torres
+Copyright (c) 2015-2022, Arvid Norberg
+Copyright (c) 2017, 2020, Alden Torres
 Copyright (c) 2017-2018, Steven Siloti
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/config.hpp"
 #include "libtorrent/announce_entry.hpp"
-#include "libtorrent/string_util.hpp" // for is_space
+#include "libtorrent/aux_/string_util.hpp" // for is_space
 #include "libtorrent/aux_/time.hpp"
 #include "libtorrent/aux_/session_settings.hpp"
 #include "libtorrent/aux_/listen_socket_handle.hpp"
@@ -61,7 +38,7 @@ TORRENT_VERSION_NAMESPACE_2
 	{}
 
 	announce_entry::announce_entry(string_view u)
-		: url(u.to_string())
+		: url(u)
 		, source(0)
 		, verified(false)
 #if TORRENT_ABI_VERSION == 1
@@ -164,7 +141,7 @@ TORRENT_VERSION_NAMESPACE_2
 
 	void announce_entry::trim()
 	{
-		while (!url.empty() && is_space(url[0]))
+		while (!url.empty() && aux::is_space(url[0]))
 			url.erase(url.begin());
 	}
 #endif
@@ -203,9 +180,12 @@ namespace aux {
 	}
 
 	announce_entry::announce_entry(string_view u)
-		: url(u.to_string())
+		: url(u)
 		, source(0)
 		, verified(false)
+#if TORRENT_USE_I2P
+		, i2p(is_i2p_url(u))
+#endif
 	{}
 
 	announce_entry::announce_entry(lt::announce_entry const& ae)
@@ -215,6 +195,9 @@ namespace aux {
 		, fail_limit(ae.fail_limit)
 		, source(ae.source)
 		, verified(false)
+#if TORRENT_USE_I2P
+		, i2p(is_i2p_url(ae.url))
+#endif
 	{
 		if (source == 0) source = lt::announce_entry::source_client;
 	}
@@ -222,11 +205,16 @@ namespace aux {
 	announce_entry::announce_entry()
 		: source(0)
 		, verified(false)
+#if TORRENT_USE_I2P
+		, i2p(false)
+#endif
 	{}
 
 	announce_entry::~announce_entry() = default;
 	announce_entry::announce_entry(announce_entry const&) = default;
+	announce_entry::announce_entry(announce_entry&&) = default;
 	announce_entry& announce_entry::operator=(announce_entry const&) & = default;
+	announce_entry& announce_entry::operator=(announce_entry&&) & = default;
 
 	void announce_infohash::reset()
 	{
@@ -279,6 +267,14 @@ namespace aux {
 	}
 
 	announce_endpoint* announce_entry::find_endpoint(aux::listen_socket_handle const& s)
+	{
+		auto aep = std::find_if(endpoints.begin(), endpoints.end()
+			, [&](aux::announce_endpoint const& a) { return a.socket == s; });
+		if (aep != endpoints.end()) return &*aep;
+		else return nullptr;
+	}
+
+	announce_endpoint const* announce_entry::find_endpoint(aux::listen_socket_handle const& s) const
 	{
 		auto aep = std::find_if(endpoints.begin(), endpoints.end()
 			, [&](aux::announce_endpoint const& a) { return a.socket == s; });

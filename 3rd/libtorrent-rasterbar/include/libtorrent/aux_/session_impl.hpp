@@ -2,38 +2,15 @@
 
 Copyright (c) 2006-2022, Arvid Norberg
 Copyright (c) 2014-2019, Steven Siloti
-Copyright (c) 2015-2020, Alden Torres
+Copyright (c) 2015-2022, Alden Torres
 Copyright (c) 2015, Thomas
 Copyright (c) 2016-2017, Pavel Pimenov
 Copyright (c) 2020, Paul-Louis Ageneau
 Copyright (c) 2023, Joris Carrier
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_SESSION_IMPL_HPP_INCLUDED
@@ -44,8 +21,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/aux_/session_interface.hpp"
 #include "libtorrent/aux_/session_udp_sockets.hpp"
 #include "libtorrent/aux_/socket_type.hpp"
-#include "libtorrent/torrent_peer.hpp"
-#include "libtorrent/torrent_peer_allocator.hpp"
+#include "libtorrent/aux_/torrent_peer.hpp"
+#include "libtorrent/aux_/torrent_peer_allocator.hpp"
 #include "libtorrent/performance_counters.hpp" // for counters
 #include "libtorrent/aux_/allocating_handler.hpp"
 #include "libtorrent/aux_/time.hpp"
@@ -53,31 +30,31 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/session_params.hpp" // for disk_io_constructor_type
 
 #ifdef TORRENT_SSL_PEERS
-#include "libtorrent/ssl_stream.hpp"
+#include "libtorrent/aux_/ssl_stream.hpp"
 #endif
 
 #include "libtorrent/session.hpp" // for user_load_function_t
-#include "libtorrent/ip_voter.hpp"
+#include "libtorrent/aux_/ip_voter.hpp"
 #include "libtorrent/entry.hpp"
 #include "libtorrent/socket.hpp"
 #include "libtorrent/peer_id.hpp"
-#include "libtorrent/tracker_manager.hpp"
-#include "libtorrent/debug.hpp"
-#include "libtorrent/piece_block_progress.hpp"
+#include "libtorrent/aux_/tracker_manager.hpp"
+#include "libtorrent/aux_/debug.hpp"
+#include "libtorrent/aux_/piece_block_progress.hpp"
 #include "libtorrent/ip_filter.hpp"
 #include "libtorrent/aux_/ip_notifier.hpp"
 #include "libtorrent/session_status.hpp"
 #include "libtorrent/add_torrent_params.hpp"
-#include "libtorrent/stat.hpp"
+#include "libtorrent/aux_/stat.hpp"
 #include "libtorrent/aux_/bandwidth_manager.hpp"
-#include "libtorrent/udp_socket.hpp"
+#include "libtorrent/aux_/udp_socket.hpp"
 #include "libtorrent/assert.hpp"
 #include "libtorrent/aux_/alert_manager.hpp" // for alert_manager
-#include "libtorrent/deadline_timer.hpp"
-#include "libtorrent/socket_io.hpp" // for print_address
+#include "libtorrent/aux_/deadline_timer.hpp"
+#include "libtorrent/aux_/socket_io.hpp" // for print_address
 #include "libtorrent/address.hpp"
 #include "libtorrent/aux_/utp_socket_manager.hpp"
-#include "libtorrent/bloom_filter.hpp"
+#include "libtorrent/aux_/bloom_filter.hpp"
 #include "libtorrent/peer_class.hpp"
 #include "libtorrent/peer_class_type_filter.hpp"
 #include "libtorrent/kademlia/dht_observer.hpp"
@@ -94,10 +71,6 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #if TORRENT_ABI_VERSION == 1
 #include "libtorrent/session_settings.hpp"
-#endif
-
-#if TORRENT_COMPLETE_TYPES_REQUIRED
-#include "libtorrent/peer_connection.hpp"
 #endif
 
 #include <algorithm>
@@ -119,9 +92,9 @@ TORRENT_VERSION_NAMESPACE_3_END
 	struct upnp;
 	struct natpmp;
 	struct lsd;
-	struct torrent;
 	struct alert;
 	struct torrent_handle;
+	struct peer_connection;
 
 namespace dht {
 
@@ -134,6 +107,7 @@ namespace aux {
 
 	struct session_impl;
 	struct session_settings;
+	struct torrent;
 
 #ifndef TORRENT_DISABLE_LOGGING
 	struct tracker_logger;
@@ -164,20 +138,20 @@ namespace aux {
 	struct TORRENT_EXTRA_EXPORT listen_socket_t : utp_socket_interface
 	{
 		// we accept incoming connections on this interface
-		static constexpr listen_socket_flags_t accept_incoming = 0_bit;
+		static inline constexpr listen_socket_flags_t accept_incoming = 0_bit;
 
 		// this interface was specified to be just the local network. If this flag
 		// is not set, this interface is assumed to have a path to the internet
 		// (i.e. have a gateway configured)
-		static constexpr listen_socket_flags_t local_network = 1_bit;
+		static inline constexpr listen_socket_flags_t local_network = 1_bit;
 
 		// this interface was expanded from the user requesting to
 		// listen on an unspecified address (either IPv4 or IPv6)
-		static constexpr listen_socket_flags_t was_expanded = 2_bit;
+		static inline constexpr listen_socket_flags_t was_expanded = 2_bit;
 
 		// there's a proxy configured, and this is the only one interface
 		// representing that one proxy
-		static constexpr listen_socket_flags_t proxy = 3_bit;
+		static inline constexpr listen_socket_flags_t proxy = 3_bit;
 
 		listen_socket_t() = default;
 
@@ -191,6 +165,10 @@ namespace aux {
 		listen_socket_t& operator=(listen_socket_t const&) = delete;
 		listen_socket_t& operator=(listen_socket_t&&) = delete;
 
+		// unlike this object's address, never reused by a later, unrelated
+		// listen_socket_t once this one is destroyed.
+		std::uint32_t const id = next_id();
+
 		udp::endpoint get_local_endpoint() override
 		{
 			error_code ec;
@@ -200,7 +178,7 @@ namespace aux {
 
 		// returns true if this listen socket/interface can reach and be reached
 		// by the given address. This is useful to know whether it should be
-		// annoucned to a tracker (given the tracker's IP) or whether it should
+		// announced to a tracker (given the tracker's IP) or whether it should
 		// have a SOCKS5 UDP tunnel set up (given the IP of the socks proxy)
 		bool can_route(address const&) const;
 
@@ -279,6 +257,15 @@ namespace aux {
 		// set to true when we receive an incoming connection from this listen
 		// socket
 		bool incoming_connection = false;
+
+	private:
+		// non-atomic is fine: listen_socket_t is only ever constructed on
+		// the network thread.
+		static std::uint32_t next_id()
+		{
+			static std::uint32_t next = 0;
+			return ++next;
+		}
 	};
 
 		struct TORRENT_EXTRA_EXPORT listen_endpoint_t
@@ -319,7 +306,7 @@ namespace aux {
 		TORRENT_EXTRA_EXPORT void interface_to_endpoints(
 			listen_interface_t const& iface
 			, listen_socket_flags_t flags
-			, span<ip_interface const> const ifs
+			, span<ip_interface const> ifs
 			, std::vector<listen_endpoint_t>& eps);
 
 		// expand [::] to all IPv6 interfaces for BEP 45 compliance
@@ -374,6 +361,15 @@ namespace aux {
 
 			void call_abort()
 			{
+				// at this point we cannot call the notify function anymore, since the
+				// session will become invalid. We clear the notify function on the
+				// user's thread, since it will destruct the callback function object,
+				// which might hold objects belonging to the user.
+				// Most notably, this is important for the python binding, since the
+				// callback function object needs to hold the GIL.
+				// This is safe because alert_manager has an internal mutex
+				m_alerts.set_notify_function({});
+
 				auto ptr = shared_from_this();
 				dispatch(m_io_context, make_handler([ptr] { ptr->abort(); }
 					, m_abort_handler_storage, *this));
@@ -412,7 +408,6 @@ namespace aux {
 
 			void on_ip_change(error_code const& ec);
 			void reopen_listen_sockets(bool map_ports = true);
-			void reopen_outgoing_sockets();
 			void reopen_network_sockets(reopen_network_flags_t options);
 
 			torrent_peer_allocator_interface& get_peer_allocator() override
@@ -474,6 +469,10 @@ namespace aux {
 			void validate_setting(int const int_name, int const min, int const max);
 			void validate_settings();
 #endif
+			// clamps settings whose value must be restricted to a valid range
+			// for other code to be able to rely on that invariant, regardless
+			// of whether asserts or logging are enabled in this build
+			void sanitize_settings();
 			void apply_settings_pack(std::shared_ptr<settings_pack> pack) override;
 			void apply_settings_pack_impl(settings_pack const& pack);
 			session_settings const& settings() const override { return m_settings; }
@@ -581,7 +580,7 @@ namespace aux {
 			bool ignore_unchoke_slots_set(peer_class_set const& set) const override;
 			int copy_pertinent_channels(peer_class_set const& set
 				, int channel, bandwidth_channel** dst, int m) override;
-			int use_quota_overhead(peer_class_set& set, int amount_down, int amount_up) override;
+			std::uint8_t use_quota_overhead(peer_class_set& set, int amount_down, int amount_up) override;
 			bool use_quota_overhead(bandwidth_channel* ch, int amount);
 
 			peer_class_t create_peer_class(char const* name);
@@ -611,7 +610,7 @@ namespace aux {
 			add_torrent_impl(add_torrent_params&& p, error_code& ec);
 			std::tuple<std::shared_ptr<torrent>, info_hash_t, bool>
 			add_torrent_impl(add_torrent_params const& p, error_code& ec) = delete;
-			void async_add_torrent(add_torrent_params* params);
+			void async_add_torrent(std::unique_ptr<add_torrent_params> params);
 
 			void remove_torrent(torrent_handle const& h, remove_flags_t options) override;
 			void remove_torrent_impl(std::shared_ptr<torrent> tptr, remove_flags_t options) override;
@@ -628,7 +627,22 @@ namespace aux {
 			std::vector<torrent_handle> get_torrents() const;
 
 			void pop_alerts(std::vector<alert*>* alerts);
-			alert* wait_for_alert(time_duration max_wait);
+			bool wait_for_alert(time_duration max_wait);
+
+#if TORRENT_ABI_VERSION < 4
+			// a placeholder alert returned by the legacy session_handle::wait_for_alert
+			// signature when an alert is pending. The pointer to the head of the
+			// alert queue can't be returned because the queue may grow and reallocate
+			// concurrently, invalidating the pointer.
+			struct legacy_dummy_alert : alert
+			{
+				int type() const noexcept override { return -1; }
+				char const* what() const noexcept override { return "dummy"; }
+				std::string message() const override { return {}; }
+				alert_category_t category() const noexcept override { return {}; }
+			};
+			legacy_dummy_alert m_legacy_dummy_alert;
+#endif
 
 #if TORRENT_ABI_VERSION == 1
 			TORRENT_DEPRECATED void pop_alerts();
@@ -694,12 +708,13 @@ namespace aux {
 			std::uint16_t ssl_listen_port(listen_socket_t* sock) const;
 
 			// used by the DHT tracker, returns a UDP listen port
-			int get_listen_port(transport ssl, aux::listen_socket_handle const& s) override;
+			int get_listen_port(transport ssl, aux::listen_socket_handle const& s) const override;
 			// used by peer connections, returns a TCP listen port
 			// or zero if no matching listen socket is found
-			int listen_port(transport ssl, address const& local_addr) override;
+			int listen_port(transport ssl, address const& local_addr) const override;
 
-			void for_each_listen_socket(std::function<void(aux::listen_socket_handle const&)> f) override
+			std::uint32_t listen_socket_version() const override { return m_listen_socket_version; }
+			void for_each_listen_socket(std::function<void(aux::listen_socket_handle const&)> f) const override
 			{
 				for (auto& s : m_listen_sockets)
 				{
@@ -713,9 +728,10 @@ namespace aux {
 			void abort() noexcept;
 			void abort_stage2() noexcept;
 
-			torrent_handle find_torrent_handle(sha1_hash const& info_hash);
+			torrent_handle find_torrent_handle(info_hash_t const& info_hash);
 
 			void announce_lsd(sha1_hash const& ih, int port) override;
+			void prioritize_lsd(std::weak_ptr<torrent> t) override;
 
 #if TORRENT_ABI_VERSION <= 2
 			void save_state(entry* e, save_state_flags_t flags) const;
@@ -729,17 +745,20 @@ namespace aux {
 			proxy_settings proxy() const override;
 
 #ifndef TORRENT_DISABLE_DHT
-			bool is_dht_running() const { return (m_dht.get() != nullptr); }
+			bool is_dht_running() const { return (m_dht != nullptr); }
 			int external_udp_port(address const& local_address) const override;
 #endif
 
 #if TORRENT_USE_I2P
+			i2p_connection& i2p_conn() override { return m_i2p_conn; }
 			char const* i2p_session() const override { return m_i2p_conn.session_id(); }
 			std::string const& local_i2p_endpoint() const override { return m_i2p_conn.local_endpoint(); }
 
 			void on_i2p_open(error_code const& ec);
 			void open_new_incoming_i2p_connection();
 			void on_i2p_accept(error_code const& e);
+			void schedule_i2p_reconnect();
+			void on_i2p_reconnect_timer(error_code const& ec);
 #endif
 
 			void start_ip_notifier();
@@ -785,11 +804,12 @@ namespace aux {
 
 			bool on_dht_request(string_view query
 				, dht::msg const& request, entry& response) override;
+			ip_filter const* get_dht_ip_filter() const override;
 
 			void set_external_address(tcp::endpoint const& local_endpoint
 				, address const& ip
 				, ip_source_t source_type, address const& source) override;
-			external_ip external_address() const override;
+			aux::external_ip external_address() const override;
 
 			// used when posting synchronous function
 			// calls to session_impl and torrent objects
@@ -799,9 +819,8 @@ namespace aux {
 			// implements session_interface
 			tcp::endpoint bind_outgoing_socket(socket_type& s
 				, address const& remote_address, error_code& ec) const override;
-			bool verify_incoming_interface(address const& addr);
-			bool verify_bound_address(address const& addr, bool utp
-				, error_code& ec) override;
+			bool verify_incoming_interface(address const& addr) const;
+			bool verify_bound_address(address const& addr, bool utp) override;
 
 			bool has_lsd() const override;
 
@@ -858,6 +877,7 @@ namespace aux {
 
 			void update_socket_buffer_size();
 			void update_dht_announce_interval();
+			void update_lsd_announce_interval();
 			void update_download_rate();
 			void update_upload_rate();
 			void update_connections_limit();
@@ -1037,9 +1057,23 @@ namespace aux {
 			// we might need more than one listen socket
 			std::vector<std::shared_ptr<listen_socket_t>> m_listen_sockets;
 
+			// avoids a netlink round-trip in verify_bound_address() on every
+			// peer connection; only as fresh as the last reopen_listen_sockets().
+			std::vector<ip_interface> m_cached_interfaces;
+
+			// increment every time we change which sockets we're listening on
+			std::uint32_t m_listen_socket_version = 0;
+
 #if TORRENT_USE_I2P
 			i2p_connection m_i2p_conn;
-			boost::optional<socket_type> m_i2p_listen_socket;
+			std::optional<socket_type> m_i2p_listen_socket;
+
+			// Timer for I2P reconnection attempts
+			deadline_timer m_i2p_reconnect_timer;
+
+			// Exponential backoff state for I2P reconnection
+			seconds32 m_i2p_reconnect_delay{1};
+			bool m_i2p_reconnecting = false;
 #endif
 
 #if TORRENT_USE_SSL
@@ -1225,7 +1259,8 @@ namespace aux {
 				send_udp_packet(sock.get_ptr(), ep, p, ec, flags);
 			}
 
-			void on_udp_writeable(std::weak_ptr<session_udp_socket> s, error_code const& ec);
+			void on_udp_writeable(
+				std::weak_ptr<listen_socket_t> ls, transport ssl, error_code const& ec);
 
 			void on_udp_packet(std::weak_ptr<session_udp_socket> s
 				, std::weak_ptr<listen_socket_t> ls
@@ -1267,6 +1302,20 @@ namespace aux {
 			// within the LSD announce interval (which defaults to
 			// 5 minutes)
 			std::size_t m_next_lsd_torrent;
+
+			// torrents have recently been added to the session should be
+			// announced to LSD as soon as possible. Such torrents are
+			// put in this queue and get announced the next time the
+			// timer fires, instead of the next one in the round-robin
+			// sequence.
+			std::deque<std::weak_ptr<torrent>> m_lsd_torrents;
+
+			// the number of torrents there were when
+			// update_lsd_announce_interval() was last called.
+			// if the number of torrents changes significantly
+			// compared to this number, the LSD announce interval
+			// is updated again.
+			int m_lsd_interval_update_torrents = 0;
 
 #ifndef TORRENT_DISABLE_DHT
 			// torrents are announced on the DHT in a
@@ -1386,6 +1435,17 @@ namespace aux {
 			bool should_log() const override;
 			void debug_log(const char* fmt, ...) const noexcept override TORRENT_FORMAT(2,3);
 			session_interface& m_ses;
+
+#if TORRENT_USE_RTC
+			void generate_rtc_offers(int /*count*/
+				, std::function<void(error_code const&, std::vector<aux::rtc_offer>)> handler) override
+			{
+				handler(boost::asio::error::operation_not_supported, {});
+			}
+			void on_rtc_offer(aux::rtc_offer const&) override {}
+			void on_rtc_answer(aux::rtc_answer const&) override {}
+#endif
+
 		private:
 			// explicitly disallow assignment, to silence msvc warning
 			tracker_logger& operator=(tracker_logger const&);

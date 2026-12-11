@@ -3,36 +3,13 @@
 Copyright (c) 2003-2009, 2011, 2013-2022, Arvid Norberg
 Copyright (c) 2003, Daniel Wallin
 Copyright (c) 2016, Vladimir Golovnev
-Copyright (c) 2017, Alden Torres
+Copyright (c) 2017, 2020-2021, Alden Torres
 Copyright (c) 2017, 2019, Steven Siloti
 Copyright (c) 2018, d-komarov
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/config.hpp"
@@ -48,26 +25,27 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <set>
 #include <functional>
 #include <cstdio>
+#include <optional>
 
 #include "libtorrent/aux_/disable_warnings_push.hpp"
-#include <boost/optional.hpp>
 
 #include "libtorrent/aux_/disable_warnings_pop.hpp"
 
-#include "libtorrent/mmap_storage.hpp"
-#include "libtorrent/torrent.hpp"
+#include "libtorrent/aux_/mmap_storage.hpp"
+#include "libtorrent/aux_/torrent.hpp"
 #include "libtorrent/aux_/path.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
 #include "libtorrent/aux_/session_impl.hpp"
 #include "libtorrent/aux_/file_view_pool.hpp"
 #include "libtorrent/aux_/drive_info.hpp"
-#include "libtorrent/stat_cache.hpp"
+#include "libtorrent/aux_/stat_cache.hpp"
+#include "libtorrent/aux_/readwrite.hpp"
 #include "libtorrent/hex.hpp" // to_hex
 #include "libtorrent/aux_/scope_end.hpp"
 
 #if TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 namespace {
 
@@ -80,10 +58,10 @@ error_code translate_error(std::error_code const& err, bool const write)
 	{
 #ifdef TORRENT_WINDOWS
 		if (err == std::error_code(sig::seh_errors::in_page_error))
-			return error_code(boost::system::errc::no_space_on_device, generic_category());
+			return {boost::system::errc::no_space_on_device, generic_category()};
 #else
 		if (err == std::error_code(sig::errors::bus))
-			return error_code(boost::system::errc::no_space_on_device, generic_category());
+			return {boost::system::errc::no_space_on_device, generic_category()};
 #endif
 	}
 
@@ -91,40 +69,44 @@ error_code translate_error(std::error_code const& err, bool const write)
 
 #ifdef TORRENT_WINDOWS
 	if (err == std::error_code(sig::seh_errors::in_page_error))
-		return error_code(boost::system::errc::io_error, generic_category());
+		return {boost::system::errc::io_error, generic_category()};
 #else
 	if (err == std::error_code(sig::errors::bus))
-		return error_code(boost::system::errc::io_error, generic_category());
+		return {boost::system::errc::io_error, generic_category()};
 #endif
 
 	return err;
 #else
 
-	return error_code(boost::system::errc::io_error, generic_category());
+	return {boost::system::errc::io_error, generic_category()};
 
 #endif
 }
 } // namespace
 
 
-	mmap_storage::mmap_storage(storage_params const& params
-		, aux::file_view_pool& pool)
-		: m_files(params.files)
-		, m_file_priority(params.priorities)
-		, m_save_path(complete(params.path))
-		, m_part_file_name("." + aux::to_hex(params.info_hash) + ".parts")
-		, m_pool(pool)
-		, m_allocate_files(params.mode == storage_mode_allocate)
-	{
-		if (params.mapped_files) m_mapped_files = std::make_unique<file_storage>(*params.mapped_files);
-
-		TORRENT_ASSERT(files().num_files() > 0);
+mmap_storage::mmap_storage(
+	storage_params const& params, aux::file_view_pool& pool, bool const disable_hash_checks)
+	: m_files(params.files)
+	, m_renamed_files(params.renamed_files)
+	, m_file_priority(params.priorities)
+	, m_save_path(complete(params.path))
+	, m_part_file_dir(params.part_file_dir)
+	, m_part_file_name("." + aux::to_hex(params.info_hash) + ".parts")
+	, m_pool(pool)
+	, m_allocate_files(params.mode == storage_mode_allocate)
+	, m_v1(params.v1)
+	, m_v2(params.v2)
+	, m_disable_hash_checks(disable_hash_checks)
+{
+	TORRENT_ASSERT(files().num_files() > 0);
+	TORRENT_ASSERT(m_v1 || m_v2);
 
 #if TORRENT_HAVE_MAP_VIEW_OF_FILE
 		m_file_open_unmap_lock.reset(new std::mutex[files().num_files()]
 			, [](std::mutex* o) { delete[] o; });
 #endif
-	}
+}
 
 	mmap_storage::~mmap_storage()
 	{
@@ -136,12 +118,43 @@ error_code translate_error(std::error_code const& err, bool const write)
 		m_pool.release(storage_index());
 	}
 
+	filenames mmap_storage::names() const
+	{
+		return {m_files, m_renamed_files};
+	}
+
+	// these forward to the precomputed_block_hashes data structure, adding the
+	// storage's knowledge of the per-piece v2 block count.
+	void mmap_storage::store_precomputed_v2(
+		piece_index_t const piece, int const block, sha256_hash const& h)
+	{
+		m_precomputed_v2.store(piece, block, files().blocks_in_piece2(piece), h);
+	}
+
+	aux::vector<sha256_hash> mmap_storage::take_precomputed_v2(piece_index_t const piece)
+	{
+		return m_precomputed_v2.take(piece);
+	}
+
+	std::optional<sha256_hash> mmap_storage::take_precomputed_v2_block(
+		piece_index_t const piece, int const block)
+	{
+		return m_precomputed_v2.take_block(piece, block);
+	}
+
+	void mmap_storage::drop_precomputed_v2(piece_index_t const piece)
+	{
+		m_precomputed_v2.drop(piece);
+	}
+
 	void mmap_storage::need_partfile()
 	{
+		std::lock_guard<std::mutex> l(m_part_file_mutex);
 		if (m_part_file) return;
 
 		m_part_file = std::make_unique<part_file>(
-			m_save_path, m_part_file_name
+			m_part_file_dir.empty() ? m_save_path : combine_path(m_save_path, m_part_file_dir)
+			, m_part_file_name
 			, files().num_pieces(), files().piece_length());
 	}
 
@@ -154,8 +167,8 @@ error_code translate_error(std::error_code const& err, bool const write)
 		if (prio.size() > m_file_priority.size())
 			m_file_priority.resize(prio.size(), default_priority);
 
-		file_storage const& fs = files();
-		for (file_index_t i(0); i < prio.end_index(); ++i)
+		filenames const fs = names();
+		for (file_index_t i : prio.range())
 		{
 			// pad files always have priority 0.
 			if (fs.pad_file_at(i)) continue;
@@ -221,6 +234,16 @@ error_code translate_error(std::error_code const& err, bool const write)
 						ec.ec = err.code();
 						return;
 					}
+					catch (std::exception const& e)
+					{
+						TORRENT_UNUSED(e);
+						// this is not expected
+						TORRENT_ASSERT_FAIL_VAL(e.what());
+						ec.file(i);
+						ec.operation = operation_t::partfile_write;
+						ec.ec = error_code(boost::system::errc::io_error, generic_category());
+						return;
+					}
 				}
 			}
 			else if (old_prio != dont_download && new_prio == dont_download)
@@ -254,7 +277,7 @@ error_code translate_error(std::error_code const& err, bool const write)
 						return;
 					}
 					// remove the file
-					std::string p = fs.file_path(i, m_save_path);
+					std::string const p = fs.file_path(i, m_save_path);
 					delete_one_file(p, ec.ec);
 					if (ec)
 					{
@@ -304,6 +327,10 @@ error_code translate_error(std::error_code const& err, bool const write)
 	{
 		m_stat_cache.reserve(files().num_files());
 
+		// a check follows, which must hash what is on disk now, not v2 block
+		// hashes left over from when the pieces were downloaded
+		m_precomputed_v2.clear();
+
 		auto const di = aux::get_drive_info(m_save_path);
 		if (di == aux::drive_info::remote)
 		{
@@ -323,13 +350,13 @@ error_code translate_error(std::error_code const& err, bool const write)
 			m_file_created.resize(files().num_files(), false);
 		}
 
-		file_storage const& fs = files();
+		filenames const fs = names();
 		status_t ret{};
 		// if some files have priority 0, we need to check if they exist on the
 		// filesystem, in which case we won't use a partfile for them.
 		// this is to be backwards compatible with previous versions of
 		// libtorrent, when part files were not supported.
-		for (file_index_t i(0); i < m_file_priority.end_index(); ++i)
+		for (file_index_t i : m_file_priority.range())
 		{
 			if (m_file_priority[i] != dont_download || fs.pad_file_at(i))
 				continue;
@@ -340,7 +367,7 @@ error_code translate_error(std::error_code const& err, bool const write)
 			{
 				use_partfile(i, false);
 				if (size > fs.file_size(i))
-					ret = ret | status_t::oversized_file;
+					ret |= disk_status::oversized_file;
 			}
 			else
 			{
@@ -356,7 +383,7 @@ error_code translate_error(std::error_code const& err, bool const write)
 			, [&sett, this](file_index_t const file_index, storage_error& e)
 			{ open_file(sett, file_index, aux::open_mode::write, e); }
 			, aux::create_symlink
-			, [&ret](file_index_t, std::int64_t) { ret = ret | status_t::oversized_file; }
+			, [&ret](file_index_t, std::int64_t) { ret |= disk_status::oversized_file; }
 			, ec);
 
 		// close files that were opened in write mode
@@ -368,13 +395,15 @@ error_code translate_error(std::error_code const& err, bool const write)
 	{
 		m_stat_cache.reserve(files().num_files());
 
-		if (aux::has_any_file(files(), m_save_path, m_stat_cache, ec))
+		if (aux::has_any_file(names(), m_save_path, m_stat_cache, ec))
 			return true;
 
 		if (ec) return false;
 
 		file_status s;
-		stat_file(combine_path(m_save_path, m_part_file_name), &s, ec.ec);
+		stat_file(combine_path(
+			m_part_file_dir.empty() ? m_save_path : combine_path(m_save_path, m_part_file_dir)
+			, m_part_file_name), &s, ec.ec);
 		if (!ec) return true;
 
 		// the part file not existing is expected
@@ -392,71 +421,10 @@ error_code translate_error(std::error_code const& err, bool const write)
 	void mmap_storage::rename_file(file_index_t const index, std::string const& new_filename
 		, storage_error& ec)
 	{
-		if (index < file_index_t(0) || index >= files().end_file()) return;
-		std::string const old_name = files().file_path(index, m_save_path);
+		TORRENT_ASSERT(index >= file_index_t(0));
+		TORRENT_ASSERT(index < files().end_file());
 		m_pool.release(storage_index(), index);
-
-		// if the old file doesn't exist, just succeed and change the filename
-		// that will be created. This shortcut is important because the
-		// destination directory may not exist yet, which would cause a failure
-		// even though we're not moving a file (yet). It's better for it to
-		// fail later when we try to write to the file the first time, because
-		// the user then will have had a chance to make the destination directory
-		// valid.
-		if (exists(old_name, ec.ec))
-		{
-			std::string new_path;
-			if (is_complete(new_filename)) new_path = new_filename;
-			else new_path = combine_path(m_save_path, new_filename);
-			std::string new_dir = parent_path(new_path);
-
-			// create any missing directories that the new filename
-			// lands in
-			create_directories(new_dir, ec.ec);
-			if (ec.ec)
-			{
-				ec.file(index);
-				ec.operation = operation_t::mkdir;
-				return;
-			}
-
-			rename(old_name, new_path, ec.ec);
-
-			// if old_name doesn't exist, that's not an error
-			// here. Once we start writing to the file, it will
-			// be written to the new filename
-			if (ec.ec == boost::system::errc::no_such_file_or_directory)
-				ec.ec.clear();
-
-			if (ec)
-			{
-				ec.ec.clear();
-				aux::copy_file(old_name, new_path, ec);
-
-				if (ec)
-				{
-					ec.file(index);
-					return;
-				}
-
-				error_code ignore;
-				remove(old_name, ignore);
-			}
-		}
-		else if (ec.ec)
-		{
-			// if exists fails, report that error
-			ec.file(index);
-			ec.operation = operation_t::file_stat;
-			return;
-		}
-
-		// if old path doesn't exist, just rename the file
-		// in our file_storage, so that when it is created
-		// it will get the new name
-		if (!m_mapped_files)
-		{ m_mapped_files = std::make_unique<file_storage>(files()); }
-		m_mapped_files->rename_file(index, new_filename);
+		aux::rename_file(files(), m_renamed_files, index, new_filename, m_save_path, ec);
 	}
 
 	void mmap_storage::release_files(storage_error&)
@@ -483,16 +451,27 @@ error_code translate_error(std::error_code const& err, bool const write)
 		// if there's a part file open, make sure to destruct it to have it
 		// release the underlying part file. Otherwise we may not be able to
 		// delete it
-		if (m_part_file) m_part_file.reset();
+		{
+			std::lock_guard<std::mutex> l(m_part_file_mutex);
+			m_part_file.reset();
+		}
 
-		aux::delete_files(files(), m_save_path, m_part_file_name, options, ec);
+		std::string part_file = combine_path(
+			m_part_file_dir.empty() ? m_save_path : combine_path(m_save_path, m_part_file_dir)
+			, m_part_file_name);
+
+		aux::delete_files(names()
+			, m_save_path
+			, part_file
+			, options
+			, ec);
 	}
 
 	bool mmap_storage::verify_resume_data(add_torrent_params const& rd
 		, aux::vector<std::string, file_index_t> const& links
 		, storage_error& ec)
 	{
-		return aux::verify_resume_data(rd, links, files()
+		return aux::verify_resume_data(rd, links, names()
 			, m_file_priority, m_stat_cache, m_save_path, ec);
 	}
 
@@ -505,10 +484,26 @@ error_code translate_error(std::error_code const& err, bool const write)
 		auto move_partfile = [&](std::string const& new_save_path, error_code& e)
 		{
 			if (!m_part_file) return;
-			m_part_file->move_partfile(new_save_path, e);
+			std::string new_part_file_dir;
+			if (!m_part_file_dir.empty())
+			{
+				new_part_file_dir = combine_path(new_save_path, m_part_file_dir);
+				create_directories(new_part_file_dir, e);
+				if (e) return;
+			}
+			else
+			{
+				new_part_file_dir = new_save_path;
+			}
+			m_part_file->move_partfile(new_part_file_dir, e);
 		};
-		std::tie(ret, m_save_path) = aux::move_storage(files(), m_save_path, std::move(save_path)
-			, std::move(move_partfile), flags, ec);
+		std::tie(ret, m_save_path) = aux::move_storage(
+			names()
+			, m_save_path
+			, std::move(save_path)
+			, std::move(move_partfile)
+			, flags
+			, ec);
 
 		// clear the stat cache in case the new location has new files
 		m_stat_cache.clear();
@@ -524,7 +519,7 @@ error_code translate_error(std::error_code const& err, bool const write)
 		, storage_error& error)
 	{
 #ifdef TORRENT_SIMULATE_SLOW_READ
-		std::this_thread::sleep_for(milliseconds(rand() % 2000));
+		std::this_thread::sleep_for(milliseconds(100));
 #endif
 		return readwrite(files(), buffer, piece, offset, error
 			, [this, mode, flags, &sett](file_index_t const file_index
@@ -599,25 +594,33 @@ error_code translate_error(std::error_code const& err, bool const write)
 				ec.ec = translate_error(err.code(), false);
 				return -1;
 			}
+			catch (std::exception const& e)
+			{
+				TORRENT_UNUSED(e);
+				// this is not expected
+				TORRENT_ASSERT_FAIL_VAL(e.what());
+				ec.ec = error_code(boost::system::errc::io_error, generic_category());
+				return -1;
+			}
 
 			return static_cast<int>(ret);
 		});
 	}
 
 	int mmap_storage::write(settings_interface const& sett
-		, span<char> buffer
+		, span<char const> buffer
 		, piece_index_t const piece, int const offset
 		, aux::open_mode_t const mode
 		, disk_job_flags_t const flags
 		, storage_error& error)
 	{
 #ifdef TORRENT_SIMULATE_SLOW_WRITE
-		std::this_thread::sleep_for(milliseconds(rand() % 800));
+		std::this_thread::sleep_for(milliseconds(100));
 #endif
 		return readwrite(files(), buffer, piece, offset, error
 			, [this, mode, flags, &sett](file_index_t const file_index
 				, std::int64_t const file_offset
-				, span<char> buf, storage_error& ec)
+				, span<char const> buf, storage_error& ec)
 		{
 			if (files().pad_file_at(file_index))
 			{
@@ -665,31 +668,69 @@ error_code translate_error(std::error_code const& err, bool const write)
 			int ret = 0;
 			span<byte> file_range = handle->range().subspan(static_cast<std::ptrdiff_t>(file_offset));
 
+			auto const copy = [&] {
+				sig::try_signal([&] {
+					std::memcpy(const_cast<char*>(file_range.data()),
+						buf.data(),
+						static_cast<std::size_t>(buf.size()));
+				});
+			};
+
 			try
 			{
 				TORRENT_ASSERT(file_range.size() >= buf.size());
 
-				sig::try_signal([&]{
-					std::memcpy(const_cast<char*>(file_range.data()), buf.data(), static_cast<std::size_t>(buf.size()));
-					});
-
-				file_range = file_range.subspan(buf.size());
-				ret += static_cast<int>(buf.size());
+#if TORRENT_HAVE_MMAP
+				try
+				{
+					copy();
+				}
+				catch (std::system_error const& err)
+				{
+					// m_file_created saves us from checking the file size on
+					// every open, so a file that was deleted or truncated since
+					// we created it is shorter than the mapping. Recover by
+					// resizing it. Retry even if it already had the right size,
+					// since another thread may have resized it concurrently. A
+					// genuine I/O error will fault again.
+					if (err.code() != std::error_code(sig::errors::bus))
+						throw;
+					handle->extend_to_mapping();
+					copy();
+				}
+#else
+				copy();
+#endif
 
 				if (flags & disk_interface::volatile_read)
 					handle->dont_need(file_range.first(buf.size()));
 				if (flags & disk_interface::flush_piece)
 					handle->page_out(file_range.first(buf.size()));
+
+				ret = static_cast<int>(buf.size());
 			}
 			catch (std::system_error const& err)
 			{
 				ec.ec = translate_error(err.code(), true);
 				return -1;
 			}
-
-#if TORRENT_HAVE_MAP_VIEW_OF_FILE
-			m_pool.record_file_write(storage_index(), file_index, ret);
+#if TORRENT_HAVE_MMAP
+			catch (storage_error const& se)
+			{
+				ec.ec = se.ec;
+				ec.operation = se.operation;
+				return -1;
+			}
 #endif
+			catch (std::exception const& e)
+			{
+				TORRENT_UNUSED(e);
+				// this is not expected
+				TORRENT_ASSERT_FAIL_VAL(e.what());
+				ec.file(file_index);
+				ec.ec = error_code(boost::system::errc::io_error, generic_category());
+				return -1;
+			}
 
 			return ret;
 		});
@@ -703,16 +744,16 @@ error_code translate_error(std::error_code const& err, bool const write)
 		, storage_error& error)
 	{
 #ifdef TORRENT_SIMULATE_SLOW_READ
-		std::this_thread::sleep_for(milliseconds(rand() % 2000));
+		std::this_thread::sleep_for(milliseconds(100));
 #endif
 
-		char dummy;
+		char dummy = 0;
 		std::vector<char> scratch;
 
-		return readwrite(files(), {&dummy, len}, piece, offset, error
+		return readwrite(files(), span<char const>{&dummy, len}, piece, offset, error
 			, [this, mode, flags, &ph, &sett, &scratch](file_index_t const file_index
 				, std::int64_t const file_offset
-				, span<char> const buf, storage_error& ec)
+				, span<char const> const buf, storage_error& ec)
 		{
 			if (files().pad_file_at(file_index))
 				return aux::hash_zeroes(ph, buf.size());
@@ -754,14 +795,32 @@ error_code translate_error(std::error_code const& err, bool const write)
 				file_range = file_range.subspan(std::ptrdiff_t(file_offset)
 					, std::min(buf.size(), std::ptrdiff_t(file_range.size() - file_offset)));
 
-				sig::try_signal([&]{
-					ph.update({const_cast<char const*>(file_range.data()), file_range.size()});
-				});
-				ret += static_cast<int>(file_range.size());
-				if (flags & disk_interface::volatile_read)
-					handle->dont_need(file_range);
-				if (flags & disk_interface::flush_piece)
-					handle->page_out(file_range);
+				try
+				{
+					sig::try_signal([&]{
+						ph.update({const_cast<char const*>(file_range.data()), file_range.size()});
+					});
+					ret += static_cast<int>(file_range.size());
+					if (flags & disk_interface::volatile_read)
+						handle->dont_need(file_range);
+					if (flags & disk_interface::flush_piece)
+						handle->page_out(file_range);
+				}
+				catch (std::system_error const& err)
+				{
+					ec.ec = translate_error(err.code(), false);
+					ec.operation = operation_t::file_read;
+					return -1;
+				}
+				catch (std::exception const& e)
+				{
+					TORRENT_UNUSED(e);
+					// this is not expected
+					TORRENT_ASSERT_FAIL_VAL(e.what());
+					ec.ec = error_code(boost::system::errc::io_error, generic_category());
+					ec.operation = operation_t::file_read;
+					return -1;
+				}
 			}
 
 			return ret;
@@ -775,6 +834,9 @@ error_code translate_error(std::error_code const& err, bool const write)
 		, disk_job_flags_t const flags
 		, storage_error& error)
 	{
+#ifdef TORRENT_SIMULATE_SLOW_READ
+		std::this_thread::sleep_for(milliseconds(100));
+#endif
 		std::int64_t const start_offset = static_cast<int>(piece) * std::int64_t(files().piece_length()) + offset;
 		file_index_t const file_index = files().file_index_at_offset(start_offset);
 		std::int64_t const file_offset = start_offset - files().file_offset(file_index);
@@ -827,11 +889,31 @@ error_code translate_error(std::error_code const& err, bool const write)
 		}
 		file_range = file_range.subspan(std::ptrdiff_t(file_offset));
 		file_range = file_range.first(std::min(std::ptrdiff_t(len), file_range.size()));
-		ph.update(file_range);
-		if (flags & disk_interface::volatile_read)
-			handle->dont_need(file_range);
-		if (flags & disk_interface::flush_piece)
-			handle->page_out(file_range);
+		try
+		{
+			sig::try_signal([&]{
+				ph.update(file_range);
+			});
+			if (flags & disk_interface::volatile_read)
+				handle->dont_need(file_range);
+			if (flags & disk_interface::flush_piece)
+				handle->page_out(file_range);
+		}
+		catch (std::system_error const& err)
+		{
+			error.ec = translate_error(err.code(), false);
+			error.operation = operation_t::file_read;
+			return -1;
+		}
+		catch (std::exception const& e)
+		{
+			TORRENT_UNUSED(e);
+			// this is not expected
+			TORRENT_ASSERT_FAIL_VAL(e.what());
+			error.ec = error_code(boost::system::errc::io_error, generic_category());
+			error.operation = operation_t::file_read;
+			return -1;
+		}
 
 		return static_cast<int>(file_range.size());
 	}
@@ -903,8 +985,11 @@ error_code translate_error(std::error_code const& err, bool const write)
 		if (sett.get_bool(settings_pack::no_atime_storage))
 			mode |= aux::open_mode::no_atime;
 
-		if (files().file_size(file) / default_block_size
-			<= sett.get_int(settings_pack::mmap_file_size_cutoff))
+		if (sett.get_bool(settings_pack::disk_disable_copy_on_write))
+			mode |= aux::open_mode::no_cow;
+
+		if (files().file_size(file)
+			< std::int64_t(sett.get_int(settings_pack::mmap_file_size_cutoff)) * default_block_size)
 			mode |= aux::open_mode::no_mmap;
 
 		// if we have a cache already, don't store the data twice by leaving it in the OS cache as well
@@ -917,7 +1002,7 @@ error_code translate_error(std::error_code const& err, bool const write)
 
 		try {
 			return m_pool.open_file(storage_index(), m_save_path, file
-				, files(), mode
+				, names(), mode
 #if TORRENT_HAVE_MAP_VIEW_OF_FILE
 				, std::shared_ptr<std::mutex>(m_file_open_unmap_lock
 					, &m_file_open_unmap_lock.get()[int(file)])
@@ -936,10 +1021,11 @@ error_code translate_error(std::error_code const& err, bool const write)
 	bool mmap_storage::tick()
 	{
 		error_code ec;
+		std::lock_guard<std::mutex> l(m_part_file_mutex);
 		if (m_part_file) m_part_file->flush_metadata(ec);
 
 		return false;
 	}
-} // namespace libtorrent
+} // namespace libtorrent::aux
 
 #endif // TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE

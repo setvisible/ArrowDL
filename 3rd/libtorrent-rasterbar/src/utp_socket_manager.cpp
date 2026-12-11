@@ -1,54 +1,30 @@
 /*
 
-Copyright (c) 2010-2021, Arvid Norberg
-Copyright (c) 2016-2019, Alden Torres
+Copyright (c) 2010, 2012-2022, Arvid Norberg
+Copyright (c) 2016-2021, Alden Torres
 Copyright (c) 2017, Andrei Kurushin
 Copyright (c) 2017, Steven Siloti
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/aux_/utp_stream.hpp"
-#include "libtorrent/udp_socket.hpp"
+#include "libtorrent/aux_/udp_socket.hpp"
 #include "libtorrent/aux_/utp_socket_manager.hpp"
 #include "libtorrent/aux_/instantiate_connection.hpp"
-#include "libtorrent/socket_io.hpp"
+#include "libtorrent/aux_/socket_io.hpp"
 #include "libtorrent/socket.hpp" // for TORRENT_HAS_DONT_FRAGMENT
 #include "libtorrent/aux_/ip_helpers.hpp" // for is_teredo
-#include "libtorrent/random.hpp"
+#include "libtorrent/aux_/random.hpp"
 #include "libtorrent/performance_counters.hpp"
 #include "libtorrent/aux_/time.hpp" // for aux::time_now()
 #include "libtorrent/span.hpp"
 
 // #define TORRENT_DEBUG_MTU 1135
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
 
 	utp_socket_manager::utp_socket_manager(
 		send_fun_t send_fun
@@ -207,10 +183,10 @@ namespace aux {
 			utp_stream* str = nullptr;
 #ifdef TORRENT_SSL_PEERS
 			if (is_ssl(c))
-				str = &boost::get<ssl_stream<utp_stream>>(c).next_layer();
+				str = &std::get<ssl_stream<utp_stream>>(c).next_layer();
 			else
 #endif
-				str = boost::get<utp_stream>(&c);
+				str = std::get_if<utp_stream>(&c);
 
 			TORRENT_ASSERT(str);
 			int const mtu = mtu_for_dest(ep.address());
@@ -239,16 +215,23 @@ namespace aux {
 		m_stalled_sockets.push_back(s);
 	}
 
-	void utp_socket_manager::writable()
+	void utp_socket_manager::writable(std::weak_ptr<utp_socket_interface> sock)
 	{
-		if (!m_stalled_sockets.empty())
+		if (m_stalled_sockets.empty())
+			return;
+
+		auto const iface = sock.lock();
+		m_temp_sockets.clear();
+		m_stalled_sockets.swap(m_temp_sockets);
+		for (auto const& s : m_temp_sockets)
 		{
-			m_temp_sockets.clear();
-			m_stalled_sockets.swap(m_temp_sockets);
-			for (auto const &s : m_temp_sockets)
+			// sockets on other interfaces are still blocked
+			if (s->m_sock.lock() != iface)
 			{
-				s->writable();
+				m_stalled_sockets.push_back(s);
+				continue;
 			}
+			s->writable();
 		}
 	}
 
@@ -265,7 +248,7 @@ namespace aux {
 		{
 			m_temp_sockets.clear();
 			m_drained_event.swap(m_temp_sockets);
-			for (auto const &s : m_temp_sockets)
+			for (auto const& s : m_temp_sockets)
 				s->socket_drained();
 		}
 	}
@@ -336,9 +319,8 @@ namespace aux {
 			recv_id = send_id - 1;
 		}
 		auto impl = std::make_unique<utp_socket_impl>(recv_id, send_id, str, *this);
-		auto const ret = impl.get();
+		auto* const ret = impl.get();
 		m_utp_sockets.emplace(recv_id, std::move(impl));
 		return ret;
 	}
-}
 }

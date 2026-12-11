@@ -3,31 +3,8 @@
 Copyright (c) 2020-2021, Arvid Norberg
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_MERKLE_TREE_HPP_INCLUDED
@@ -37,12 +14,12 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <map>
 #include <utility> // for pair
 #include <tuple>
+#include <optional>
 
 #include "libtorrent/sha1_hash.hpp" // for sha256_hash
 #include "libtorrent/aux_/vector.hpp"
 #include "libtorrent/aux_/export.hpp"
 #include "libtorrent/span.hpp"
-#include "libtorrent/optional.hpp"
 #include "libtorrent/bitfield.hpp"
 #if TORRENT_USE_INVARIANT_CHECKS
 #include "libtorrent/aux_/invariant_check.hpp"
@@ -90,10 +67,10 @@ struct TORRENT_EXTRA_EXPORT merkle_tree
 
 	sha256_hash root() const;
 
-	void load_tree(span<sha256_hash const> t, std::vector<bool> const& verified);
-	void load_sparse_tree(span<sha256_hash const> t, std::vector<bool> const& mask
-		, std::vector<bool> const& verified);
-	void load_verified_bits(std::vector<bool> const& verified);
+	void load_tree(span<sha256_hash const> t, bitfield const& verified);
+	void load_sparse_tree(span<sha256_hash const> t, bitfield const& mask
+		, bitfield const& verified);
+	void load_verified_bits(bitfield const& verified);
 
 	std::size_t size() const;
 	int end_index() const { return int(size()); }
@@ -105,10 +82,10 @@ struct TORRENT_EXTRA_EXPORT merkle_tree
 	sha256_hash operator[](int idx) const;
 
 	std::vector<sha256_hash> build_vector() const;
-	std::pair<std::vector<sha256_hash>, aux::vector<bool>> build_sparse_vector() const;
+	std::pair<std::vector<sha256_hash>, bitfield> build_sparse_vector() const;
 
 	// get bits indicating if each leaf hash is verified
-	std::vector<bool> verified_leafs() const;
+	bitfield verified_leafs() const;
 
 	// returns true if the entire tree is known and verified
 	bool is_complete() const;
@@ -127,7 +104,7 @@ struct TORRENT_EXTRA_EXPORT merkle_tree
 	// be valid.
 	// if the hashes are not valid, or the uncle hashes fail validation, nullopt
 	// is returned.
-	boost::optional<add_hashes_result_t> add_hashes(
+	std::optional<add_hashes_result_t> add_hashes(
 		int dest_start_idx
 		, piece_index_t::diff_type file_piece_offset
 		, span<sha256_hash const> hashes

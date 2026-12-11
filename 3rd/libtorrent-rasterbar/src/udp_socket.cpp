@@ -1,54 +1,32 @@
 /*
 
-Copyright (c) 2007-2021, Arvid Norberg
+Copyright (c) 2007-2022, Arvid Norberg
 Copyright (c) 2015, Thomas Yuan
-Copyright (c) 2016-2018, 2020, Alden Torres
+Copyright (c) 2016-2018, 2020-2021, Alden Torres
 Copyright (c) 2016, Andrei Kurushin
 Copyright (c) 2016, Steven Siloti
 Copyright (c) 2022, Andrei Borzenkov
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/config.hpp"
-#include "libtorrent/udp_socket.hpp"
-#include "libtorrent/socket_io.hpp"
+#include "libtorrent/aux_/udp_socket.hpp"
+#include "libtorrent/aux_/socket_io.hpp"
 #include "libtorrent/settings_pack.hpp"
 #include "libtorrent/error.hpp"
 #include "libtorrent/time.hpp"
-#include "libtorrent/debug.hpp"
-#include "libtorrent/deadline_timer.hpp"
+#include "libtorrent/aux_/debug.hpp"
+#include "libtorrent/aux_/deadline_timer.hpp"
 #include "libtorrent/aux_/numeric_cast.hpp"
 #include "libtorrent/aux_/ip_helpers.hpp" // for is_v4
 #include "libtorrent/aux_/alert_manager.hpp"
 #include "libtorrent/socks5_stream.hpp" // for socks_error
 #include "libtorrent/aux_/keepalive.hpp"
 #include "libtorrent/aux_/resolver_interface.hpp"
+#include "libtorrent/string_view.hpp"
 
 #include <cstdlib>
 #include <functional>
@@ -62,12 +40,12 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <mstcpip.h>
 #endif
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 using namespace std::placeholders;
 
 // used to build SOCKS messages in
-std::size_t const tmp_buffer_size = 270;
+std::size_t const tmp_buffer_size = 3 + 255 + 255;
 
 // used for SOCKS5 UDP wrapper header
 std::size_t const max_header_size = 255;
@@ -188,7 +166,7 @@ struct set_dont_frag
 udp_socket::udp_socket(io_context& ios, aux::listen_socket_handle ls)
 	: m_socket(ios)
 	, m_ioc(ios)
-	, m_buf(new receive_buffer())
+	, m_buf(std::make_unique<receive_buffer>())
 	, m_listen_socket(std::move(ls))
 	, m_bind_port(0)
 	, m_abort(true)
@@ -238,7 +216,7 @@ int udp_socket::read(span<packet> pkts, error_code& ec)
 				// if the source IP doesn't match the proxy's, ignore the packet
 				if (p.from != m_socks5_connection->target()) continue;
 				// if we failed to unwrap, silently ignore the packet
-				if (!unwrap(p)) continue;
+				if (!aux::socks5_unwrap(p)) continue;
 			}
 			else
 			{
@@ -405,11 +383,12 @@ void udp_socket::wrap(char const* hostname, int const port, span<char const> p
 // buf is an in-out parameter. It will be updated
 // return false if the packet should be ignored. It's not a valid Socks5 UDP
 // forwarded packet
-bool udp_socket::unwrap(udp_socket::packet& pack)
+bool socks5_unwrap(udp_socket::packet& pack)
 {
 	using namespace libtorrent::aux;
 
-	// the minimum socks5 header size
+	// the minimum socks5 header size for an IPv4 forwarded packet:
+	// 2 bytes RSV + 1 byte FRAG + 1 byte ATYP + 4 bytes addr + 2 bytes port
 	auto const size = aux::numeric_cast<int>(pack.data.size());
 	if (size <= 10) return false;
 
@@ -427,13 +406,16 @@ bool udp_socket::unwrap(udp_socket::packet& pack)
 	}
 	else if (atyp == 4)
 	{
-		// IPv6
+		// IPv6: 4-byte header + 16-byte address + 2-byte port = 22 bytes
+		// minimum. The size <= 10 check above is for IPv4 only.
+		if (size <= 22) return false;
 		pack.from = read_v6_endpoint<udp::endpoint>(p);
 	}
 	else
 	{
 		std::uint8_t const len = read_uint8(p);
-		if (len > pack.data.end() - p) return false;
+		// reserve 2 trailing bytes for the port that follows the hostname
+		if (len + 2 > pack.data.end() - p) return false;
 		string_view hostname(p, len);
 		p += len;
 
@@ -524,17 +506,19 @@ void udp_socket::set_proxy_settings(aux::proxy_settings const& ps
 	}
 
 	m_proxy_settings = ps;
+	if (m_proxy_settings.username.size() > 255) m_proxy_settings.username.resize(255);
+	if (m_proxy_settings.password.size() > 255) m_proxy_settings.password.resize(255);
 
 	if (m_abort) return;
 
-	if (ps.type == settings_pack::socks5
-		|| ps.type == settings_pack::socks5_pw)
+	if (m_proxy_settings.type == settings_pack::socks5
+		|| m_proxy_settings.type == settings_pack::socks5_pw)
 	{
 		// connect to socks5 server and open up the UDP tunnel
 
 		m_socks5_connection = std::make_shared<socks5>(m_ioc
 			, m_listen_socket, alerts, resolver, send_local_ep);
-		m_socks5_connection->start(ps);
+		m_socks5_connection->start(m_proxy_settings);
 	}
 }
 
@@ -1064,10 +1048,5 @@ void socks5::close()
 	m_timer.cancel();
 	m_retry_timer.cancel();
 }
-
-constexpr udp_send_flags_t udp_socket::peer_connection;
-constexpr udp_send_flags_t udp_socket::tracker_connection;
-constexpr udp_send_flags_t udp_socket::dont_queue;
-constexpr udp_send_flags_t udp_socket::dont_fragment;
 
 }

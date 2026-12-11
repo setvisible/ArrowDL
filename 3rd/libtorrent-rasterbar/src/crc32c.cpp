@@ -1,39 +1,16 @@
 /*
 
 Copyright (c) 2014-2020, Arvid Norberg
-Copyright (c) 2016, Alden Torres
+Copyright (c) 2016, 2020, Alden Torres
 Copyright (c) 2018, Pavel Pimenov
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/config.hpp"
-#include "libtorrent/crc32c.hpp"
+#include "libtorrent/aux_/crc32c.hpp"
 #include "libtorrent/aux_/cpuid.hpp"
 #include "libtorrent/aux_/byteswap.hpp"
 #include "libtorrent/aux_/disable_warnings_push.hpp"
@@ -49,7 +26,18 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <arm_acle.h>
 #endif
 
-namespace libtorrent {
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
+#endif
+
+// For documentation on GCC's asm blocks, see:
+// https://gcc.gnu.org/onlinedocs/gcc/Extended-Asm.html
+// and the input- and output operand constraints specifically, see:
+// https://gcc.gnu.org/onlinedocs/gcc/Constraints.html
+
+namespace libtorrent::aux {
 
 	std::uint32_t crc32c_32(std::uint32_t v)
 	{
@@ -61,9 +49,7 @@ namespace libtorrent {
 			// we can't use these because then we'd have to tell
 			// -msse4.2 to gcc on the command line
 //			return __builtin_ia32_crc32si(ret, v) ^ 0xffffffff;
-			asm ("crc32l\t" "(%1), %0"
-				: "=r"(ret)
-				: "r"(&v), "0"(ret));
+			asm("crc32l %1, %0" : "+r"(ret) : "r"(v));
 			return ret ^ 0xffffffff;
 #else
 			return _mm_crc32_u32(ret, v) ^ 0xffffffff;
@@ -98,9 +84,7 @@ namespace libtorrent {
 				// we can't use these because then we'd have to tell
 				// -msse4.2 to gcc on the command line
 //				ret = __builtin_ia32_crc32di(ret, buf[i]);
-				__asm__("crc32q\t" "(%1), %0"
-					: "=r"(ret)
-					: "r"(buf+i), "0"(ret));
+				__asm__("crc32q %1, %0" : "+r"(ret) : "r"(buf[i]));
 #else
 				ret = _mm_crc32_u64(ret, buf[i]);
 #endif
@@ -116,12 +100,8 @@ namespace libtorrent {
 				// -msse4.2 to gcc on the command line
 //				ret = __builtin_ia32_crc32si(ret, buf0[i*2]);
 //				ret = __builtin_ia32_crc32si(ret, buf0[i*2+1]);
-				asm ("crc32l\t" "(%1), %0"
-					: "=r"(ret)
-					: "r"(buf0+i*2), "0"(ret));
-				asm ("crc32l\t" "(%1), %0"
-					: "=r"(ret)
-					: "r"(buf0+i*2+1), "0"(ret));
+				asm("crc32l %1, %0" : "+r"(ret) : "r"(buf0[i * 2]));
+				asm("crc32l %1, %0" : "+r"(ret) : "r"(buf0[i * 2 + 1]));
 #else
 				ret = _mm_crc32_u32(ret, buf0[i*2]);
 				ret = _mm_crc32_u32(ret, buf0[i*2+1]);
@@ -149,3 +129,7 @@ namespace libtorrent {
 		return crc.checksum();
 	}
 }
+
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif

@@ -4,31 +4,8 @@ Copyright (c) 2016, 2018-2022, Arvid Norberg
 Copyright (c) 2019, Steven Siloti
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_MMAP_HPP
@@ -40,7 +17,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "libtorrent/disk_interface.hpp" // for open_file_state
 #include "libtorrent/aux_/open_mode.hpp"
-#include "libtorrent/file.hpp" // for file_handle
+#include "libtorrent/aux_/file.hpp" // for file_handle
 
 #if TORRENT_HAVE_MAP_VIEW_OF_FILE
 
@@ -70,8 +47,8 @@ namespace aux {
 		file_mapping_handle(file_mapping_handle const&) = delete;
 		file_mapping_handle& operator=(file_mapping_handle const&) = delete;
 
-		file_mapping_handle(file_mapping_handle&& fm);
-		file_mapping_handle& operator=(file_mapping_handle&& fm) &;
+		file_mapping_handle(file_mapping_handle&& fm) noexcept;
+		file_mapping_handle& operator=(file_mapping_handle&& fm) & noexcept;
 
 		HANDLE handle() const { return m_mapping; }
 		handle_type fd() const { return m_file.fd(); }
@@ -92,14 +69,17 @@ namespace aux {
 
 #if TORRENT_HAVE_MAP_VIEW_OF_FILE
 		void flush();
+#else
+		// throws storage_error
+		void extend_to_mapping();
 #endif
 
 		// non-copyable
 		file_mapping(file_mapping const&) = delete;
 		file_mapping& operator=(file_mapping const&) = delete;
 
-		file_mapping(file_mapping&& rhs);
-		file_mapping& operator=(file_mapping&& rhs) &;
+		file_mapping(file_mapping&& rhs) noexcept;
+		file_mapping& operator=(file_mapping&& rhs) & noexcept;
 		~file_mapping();
 
 		handle_type fd() const { return m_file.fd(); }

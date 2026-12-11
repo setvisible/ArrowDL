@@ -5,31 +5,8 @@ Copyright (c) 2016-2017, Alden Torres
 Copyright (c) 2019, Steven Siloti
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_PERFORMANCE_COUNTERS_HPP_INCLUDED
@@ -44,6 +21,18 @@ POSSIBILITY OF SUCH DAMAGE.
 
 namespace libtorrent {
 
+	// holds the session-wide counters and gauges backing the
+	// ``session_stats_alert`` and ``session_status`` reporting paths.
+	// One instance lives on the session and is incremented from the
+	// network thread; reads from other threads use the lock-free
+	// ``operator[]`` overload when ``ATOMIC_LLONG_LOCK_FREE`` is set,
+	// otherwise a single shared mutex guards the whole array.
+	//
+	// A reference to this object is passed to custom disk I/O
+	// implementations (see disk_interface and the disk_io_constructor
+	// passed via session_params), which update the disk related metrics
+	// through it. The specific counters and gauges are documented under
+	// the session-statistics_ section.
 	struct TORRENT_EXPORT counters
 	{
 		// internal
@@ -203,6 +192,11 @@ namespace libtorrent {
 			num_read_ops,
 			num_read_back,
 
+			file_pool_hits,
+			file_pool_misses,
+			file_pool_thread_stall,
+			file_pool_race,
+
 			disk_read_time,
 			disk_write_time,
 			disk_hash_time,
@@ -302,7 +296,7 @@ namespace libtorrent {
 			// the more efficient. The size is
 			// 1 << n, where n is the number
 			// at the end of the counter name
-
+			//
 			// 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192,
 			// 16384, 32768, 65536, 131072, 262144, 524288, 1048576
 			socket_recv_size3,
@@ -323,6 +317,36 @@ namespace libtorrent {
 			socket_recv_size18,
 			socket_recv_size19,
 			socket_recv_size20,
+
+			// histogram of disk read-job latency, measured on the network
+			// thread from when the job is queued to when its completion
+			// latency buckets in ms: 30 * n
+			// 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330, 360, 390,
+			// 420, 450, 480, 510, 540, 570, 600
+			//
+			// Only populated when built with disk-latency-stats=on builds (see
+			// the disk-latency-stats / TORRENT_DISK_LATENCY_STATS feature);
+			// always zero otherwise.
+			disk_read_latency1,
+			disk_read_latency2,
+			disk_read_latency3,
+			disk_read_latency4,
+			disk_read_latency5,
+			disk_read_latency6,
+			disk_read_latency7,
+			disk_read_latency8,
+			disk_read_latency9,
+			disk_read_latency10,
+			disk_read_latency11,
+			disk_read_latency12,
+			disk_read_latency13,
+			disk_read_latency14,
+			disk_read_latency15,
+			disk_read_latency16,
+			disk_read_latency17,
+			disk_read_latency18,
+			disk_read_latency19,
+			disk_read_latency20,
 
 			num_stats_counters
 		};
@@ -401,6 +425,8 @@ namespace libtorrent {
 			request_latency,
 
 			disk_blocks_in_use,
+			cached_blocks,
+			num_unhashed,
 			queued_disk_jobs,
 			num_running_disk_jobs,
 			num_read_jobs,
@@ -409,6 +435,7 @@ namespace libtorrent {
 			num_writing_threads,
 			num_running_threads,
 			blocked_disk_jobs,
+			file_pool_size,
 			queued_write_bytes,
 			num_unchoke_slots,
 
@@ -460,7 +487,7 @@ namespace libtorrent {
 			num_queued_tracker_announces,
 
 			num_counters,
-			num_gauges_counters = num_counters - num_stats_counters
+			num_gauges_counters = num_counters - static_cast<int>(num_stats_counters)
 		};
 #ifdef ATOMIC_LLONG_LOCK_FREE
 #define TORRENT_COUNTER_NOEXCEPT noexcept
@@ -473,10 +500,18 @@ namespace libtorrent {
 		counters(counters const&) TORRENT_COUNTER_NOEXCEPT;
 		counters& operator=(counters const&) & TORRENT_COUNTER_NOEXCEPT;
 
-		// returns the new value
+		// increments the counter or gauge ``c`` (an index into the counter
+		// array) by ``value`` and returns the new value.
 		std::int64_t inc_stats_counter(int c, std::int64_t value = 1) TORRENT_COUNTER_NOEXCEPT;
+
+		// returns the current value of counter or gauge ``i`` (an index into
+		// the counter array).
 		std::int64_t operator[](int i) const TORRENT_COUNTER_NOEXCEPT;
 
+		// overwrites the value of counter or gauge ``c`` (an index into
+		// the counter array). ``blend_stats_counter()`` adjusts the stat value
+		// toward the specified ``value``, ``ratio`` specifies the percent of
+		// the new value should be influenced by ``value``.
 		void set_value(int c, std::int64_t value) TORRENT_COUNTER_NOEXCEPT;
 		void blend_stats_counter(int c, std::int64_t value, int ratio) TORRENT_COUNTER_NOEXCEPT;
 

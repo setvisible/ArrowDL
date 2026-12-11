@@ -1,48 +1,26 @@
 /*
 
-Copyright (c) 2006-2008, 2010-2020, Arvid Norberg
-Copyright (c) 2016, 2018, Alden Torres
+Copyright (c) 2006-2008, 2010-2016, 2018, 2020-2022, Arvid Norberg
+Copyright (c) 2016, 2018, 2020-2021, Alden Torres
 Copyright (c) 2016, Steven Siloti
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include <algorithm>
+#include <cstring>
 
 #include "libtorrent/kademlia/node_id.hpp"
 #include "libtorrent/kademlia/node_entry.hpp"
 #include "libtorrent/assert.hpp"
 #include "libtorrent/aux_/ip_helpers.hpp" // for is_local et.al
-#include "libtorrent/random.hpp" // for random
+#include "libtorrent/aux_/random.hpp" // for random
 #include "libtorrent/hasher.hpp" // for hasher
-#include "libtorrent/crc32c.hpp" // for crc32c
+#include "libtorrent/aux_/crc32c.hpp" // for crc32c
 
-namespace libtorrent { namespace dht {
+namespace libtorrent::dht {
 
 // returns the distance between the two nodes
 // using the kademlia XOR-metric
@@ -117,20 +95,24 @@ node_id generate_id_impl(address const& ip_, std::uint32_t r)
 	std::uint32_t c;
 	if (num_octets == 4)
 	{
-		c = crc32c_32(*reinterpret_cast<std::uint32_t*>(ip));
+		std::uint32_t v;
+		std::memcpy(&v, ip, 4);
+		c = aux::crc32c_32(v);
 	}
 	else
 	{
 		TORRENT_ASSERT(num_octets == 8);
-		c = crc32c(reinterpret_cast<std::uint64_t*>(ip), 1);
+		std::uint64_t v;
+		std::memcpy(&v, ip, 8);
+		c = aux::crc32c(&v, 1);
 	}
 	node_id id;
 
 	id[0] = (c >> 24) & 0xff;
 	id[1] = (c >> 16) & 0xff;
-	id[2] = (((c >> 8) & 0xf8) | random(0x7)) & 0xff;
+	id[2] = (((c >> 8) & 0xf8) | aux::random(0x7)) & 0xff;
 
-	for (int i = 3; i < 19; ++i) id[i] = random(0xff) & 0xff;
+	for (int i = 3; i < 19; ++i) id[i] = aux::random(0xff) & 0xff;
 	id[19] = r & 0xff;
 
 	return id;
@@ -140,9 +122,9 @@ static std::uint32_t secret = 0;
 
 void make_id_secret(node_id& in)
 {
-	if (secret == 0) secret = random(0xfffffffe) + 1;
+	if (secret == 0) secret = aux::random(0xfffffffe) + 1;
 
-	std::uint32_t const rand = random(0xffffffff);
+	std::uint32_t const rand = aux::random(0xffffffff);
 
 	// generate the last 4 bytes as a "signature" of the previous 4 bytes. This
 	// lets us verify whether a hash came from this function or not in the future.
@@ -191,7 +173,7 @@ bool verify_id(node_id const& nid, address const& source_ip)
 
 node_id generate_id(address const& ip)
 {
-	return generate_id_impl(ip, random(0xffffffff));
+	return generate_id_impl(ip, aux::random(0xffffffff));
 }
 
 bool matching_prefix(node_id const& nid, int mask, int prefix, int offset)
@@ -201,22 +183,16 @@ bool matching_prefix(node_id const& nid, int mask, int prefix, int offset)
 	return (id[0] & mask) == prefix;
 }
 
-node_id generate_prefix_mask(int const bits)
+node_id generate_prefix_mask(int bits)
 {
 	TORRENT_ASSERT(bits >= 0);
-	TORRENT_ASSERT(bits <= 160);
+	bits = std::min(bits, 160);
 	node_id mask;
 	std::size_t b = 0;
-#if defined __GNUC__ && __GNUC__ == 12
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wstringop-overflow"
-#endif
-	for (; int(b) < bits - 7; b += 8) mask[b / 8] |= 0xff;
-#if defined __GNUC__ && __GNUC__ == 12
-#pragma GCC diagnostic pop
-#endif
+	for (; int(b) < bits - 7; b += 8)
+		mask[b / 8] |= 0xff;
 	if (bits < 160) mask[b / 8] |= (0xff << (8 - (bits & 7))) & 0xff;
 	return mask;
 }
 
-} }  // namespace libtorrent::dht
+} // namespace libtorrent::dht

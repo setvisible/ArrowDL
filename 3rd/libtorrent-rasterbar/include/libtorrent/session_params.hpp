@@ -5,31 +5,8 @@ Copyright (c) 2016-2018, Alden Torres
 Copyright (c) 2019-2020, Arvid Norberg
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_SESSION_PARAMS_HPP_INCLUDED
@@ -47,6 +24,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/session_types.hpp"
 #include "libtorrent/kademlia/dht_storage.hpp"
 #include "libtorrent/ip_filter.hpp"
+#include "libtorrent/session_types.hpp" // for session_flags_t
 
 #if TORRENT_ABI_VERSION <= 2
 #include "libtorrent/kademlia/dht_settings.hpp"
@@ -89,15 +67,47 @@ struct TORRENT_EXPORT session_params
 
 	// hidden
 	session_params(session_params const&);
-	session_params(session_params&&);
+	session_params(session_params&&) noexcept;
 	session_params& operator=(session_params const&) &;
-	session_params& operator=(session_params&&) &;
+	session_params& operator=(session_params&&) & noexcept;
 
 	// The settings to configure the session with
 	settings_pack settings;
 
+	// specifies flags affecting the session construction. E.g. they can be used
+	// to start a session in paused mode (by passing in ``session::paused``).
+	session_flags_t flags{};
+
 	// the plugins to add to the session as it is constructed
 	std::vector<std::shared_ptr<plugin>> extensions;
+
+	// DHT node ID and node addresses to bootstrap the DHT with.
+	dht::dht_state dht_state;
+
+	// function object to construct the storage object for DHT items.
+	dht::dht_storage_constructor_type dht_storage_constructor;
+
+	// function object to create the disk I/O subsystem. Defaults to
+	// default_disk_io_constructor, which is implied by leaving the field default
+	// initialized. Built-in options are:
+	//
+	// * ``mmap_disk_io_constructor``. Multi-threaded disk I/O using memory mapped files
+	// * ``posix_disk_io_constructor``. Single-threaded simple portable disk I/O
+	// * ``disabled_disk_io_constructor``. Throws away all data and reads garbage.
+	//     Useful for testing and benchmarking.
+	// * ``pread_disk_io_constructor`` (experimental). Multi-threaded disk I/O
+	//   using preadv/pwritev with a write cache.
+	//
+	disk_io_constructor_type disk_io_constructor;
+
+	// this container can be used by extensions/plugins to store settings. It's
+	// primarily here to make it convenient to save and restore state across
+	// sessions, using read_session_params() and write_session_params().
+	std::map<std::string, std::string> ext_state;
+
+	// the IP filter to use for the session. This restricts which peers are allowed
+	// to connect. As if passed to set_ip_filter().
+	libtorrent::ip_filter ip_filter;
 
 #if TORRENT_ABI_VERSION <= 2
 
@@ -109,25 +119,6 @@ struct TORRENT_EXPORT session_params
 #include "libtorrent/aux_/disable_warnings_pop.hpp"
 
 #endif
-
-	// DHT node ID and node addresses to bootstrap the DHT with.
-	dht::dht_state dht_state;
-
-	// function object to construct the storage object for DHT items.
-	dht::dht_storage_constructor_type dht_storage_constructor;
-
-	// function object to create the disk I/O subsystem. Defaults to
-	// default_disk_io_constructor.
-	disk_io_constructor_type disk_io_constructor;
-
-	// this container can be used by extensions/plugins to store settings. It's
-	// primarily here to make it convenient to save and restore state across
-	// sessions, using read_session_params() and write_session_params().
-	std::map<std::string, std::string> ext_state;
-
-	// the IP filter to use for the session. This restricts which peers are allowed
-	// to connect. As if passed to set_ip_filter().
-	libtorrent::ip_filter ip_filter;
 };
 
 TORRENT_VERSION_NAMESPACE_3_END

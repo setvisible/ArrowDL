@@ -1,4 +1,4 @@
-/* Copyright 2003-2020 Joaquin M Lopez Munoz.
+/* Copyright 2003-2025 Joaquin M Lopez Munoz.
  * Distributed under the Boost Software License, Version 1.0.
  * (See accompanying file LICENSE_1_0.txt or copy at
  * http://www.boost.org/LICENSE_1_0.txt)
@@ -15,9 +15,9 @@
 
 #include <boost/config.hpp> /* keep it first to prevent nasty warns in MSVC */
 #include <algorithm>
+#include <boost/core/noncopyable.hpp>
+#include <boost/core/allocator_access.hpp>
 #include <boost/multi_index/detail/adl_swap.hpp>
-#include <boost/multi_index/detail/allocator_traits.hpp>
-#include <boost/noncopyable.hpp>
 #include <boost/type_traits/integral_constant.hpp>
 #include <memory>
 
@@ -46,18 +46,15 @@ namespace detail{
 template<typename T,typename Allocator=std::allocator<T> >
 struct auto_space:private noncopyable
 {
-  typedef typename rebind_alloc_for<
-    Allocator,T>
-  ::type                                   allocator;
-  typedef allocator_traits<allocator>      alloc_traits;
-  typedef typename alloc_traits::pointer   pointer;
-  typedef typename alloc_traits::size_type size_type;
+  typedef allocator_rebind_t<Allocator,T>  allocator;
+  typedef allocator_pointer_t<allocator>   pointer;
+  typedef allocator_size_type_t<allocator> size_type;
 
   explicit auto_space(const Allocator& al=Allocator(),size_type n=1):
-  al_(al),n_(n),data_(n_?alloc_traits::allocate(al_,n_):pointer(0))
+  al_(al),n_(n),data_(n_?allocator_allocate(al_,n_):pointer(0))
   {}
 
-  ~auto_space(){if(n_)alloc_traits::deallocate(al_,data_,n_);}
+  ~auto_space(){if(n_)allocator_deallocate(al_,data_,n_);}
 
   Allocator get_allocator()const{return al_;}
 
@@ -68,7 +65,8 @@ struct auto_space:private noncopyable
     swap(
       x,
       boost::integral_constant<
-        bool,alloc_traits::propagate_on_container_swap::value>());
+        bool,
+        allocator_propagate_on_container_swap_t<allocator>::value>());
   }
 
   void swap(auto_space& x,boost::true_type /* swap_allocators */)

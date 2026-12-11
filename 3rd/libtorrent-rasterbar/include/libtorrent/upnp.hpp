@@ -1,37 +1,14 @@
 /*
 
-Copyright (c) 2007-2010, 2013-2020, 2022, Arvid Norberg
-Copyright (c) 2016-2017, 2020, Alden Torres
+Copyright (c) 2007-2010, 2013-2022, Arvid Norberg
+Copyright (c) 2016-2017, 2020-2021, Alden Torres
 Copyright (c) 2016, Andrei Kurushin
 Copyright (c) 2016, Pavel Pimenov
 Copyright (c) 2020, Paul-Louis Ageneau
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_UPNP_HPP
@@ -39,35 +16,38 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "libtorrent/socket.hpp"
 #include "libtorrent/error_code.hpp"
-#include "libtorrent/deadline_timer.hpp"
-#include "libtorrent/enum_net.hpp"
+#include "libtorrent/aux_/deadline_timer.hpp"
+#include "libtorrent/aux_/enum_net.hpp"
 #include "libtorrent/aux_/resolver.hpp"
-#include "libtorrent/debug.hpp"
-#include "libtorrent/string_util.hpp"
+#include "libtorrent/aux_/debug.hpp"
+#include "libtorrent/aux_/string_util.hpp"
 #include "libtorrent/aux_/portmap.hpp"
 #include "libtorrent/aux_/vector.hpp"
 #include "libtorrent/aux_/listen_socket_handle.hpp"
 #include "libtorrent/aux_/noexcept_movable.hpp"
 #include "libtorrent/aux_/session_settings.hpp"
-#include "libtorrent/ssl.hpp"
+#include "libtorrent/aux_/ssl.hpp"
 
 #include <memory>
 #include <functional>
 #include <set>
 
 namespace libtorrent {
-	struct http_connection;
-	class http_parser;
 
 namespace aux {
 
+	struct http_connection;
+	class http_parser;
+
 	struct socket_package
 	{
-		socket_package(io_context& ios) : socket(ios) {}
+		explicit socket_package(io_context& ios) : socket(ios) {}
 		udp::socket socket;
 		std::array<char, 1500> buffer;
 		udp::endpoint remote;
 	};
+
+	TORRENT_EXTRA_EXPORT bool is_upnp_xml_content_type(string_view content_type);
 }
 
 namespace upnp_errors {
@@ -130,10 +110,10 @@ struct parse_state
 	{
 		auto i = tag_stack.rbegin();
 		if (i == tag_stack.rend()) return false;
-		if (!string_equal_no_case(*i, str2)) return false;
+		if (!aux::string_equal_no_case(*i, str2)) return false;
 		++i;
 		if (i == tag_stack.rend()) return false;
-		if (!string_equal_no_case(*i, str1)) return false;
+		if (!aux::string_equal_no_case(*i, str1)) return false;
 		return true;
 	}
 };
@@ -162,7 +142,7 @@ TORRENT_EXTRA_EXPORT void find_ip_address(int type, string_view string
 // TODO: support using the windows API for UPnP operations as well
 struct TORRENT_EXTRA_EXPORT upnp final
 	: std::enable_shared_from_this<upnp>
-	, single_threaded
+	, aux::single_threaded
 {
 	upnp(io_context& ios
 		, aux::session_settings const& settings
@@ -235,17 +215,17 @@ private:
 	void connect(rootdevice& d);
 
 	void on_upnp_xml(error_code const& e
-		, libtorrent::http_parser const& p, rootdevice& d
-		, http_connection& c);
+		, aux::http_parser const& p, rootdevice& d
+		, aux::http_connection& c);
 	void on_upnp_get_ip_address_response(error_code const& e
-		, libtorrent::http_parser const& p, rootdevice& d
-		, http_connection& c);
+		, aux::http_parser const& p, rootdevice& d
+		, aux::http_connection& c);
 	void on_upnp_map_response(error_code const& e
-		, libtorrent::http_parser const& p, rootdevice& d
-		, port_mapping_t mapping, http_connection& c);
+		, aux::http_parser const& p, rootdevice& d
+		, port_mapping_t mapping, aux::http_connection& c);
 	void on_upnp_unmap_response(error_code const& e
-		, libtorrent::http_parser const& p, rootdevice& d
-		, port_mapping_t mapping, http_connection& c);
+		, aux::http_parser const& p, rootdevice& d
+		, port_mapping_t mapping, aux::http_connection& c);
 	void on_expire(error_code const& e);
 
 	void disable(error_code const& ec);
@@ -257,7 +237,7 @@ private:
 
 	void get_ip_address(rootdevice& d);
 	void delete_port_mapping(rootdevice& d, port_mapping_t i);
-	void create_port_mapping(http_connection& c, rootdevice& d, port_mapping_t i);
+	void create_port_mapping(aux::http_connection& c, rootdevice& d, port_mapping_t i);
 	void post(upnp::rootdevice const& d, char const* soap
 		, char const* soap_action);
 
@@ -304,7 +284,7 @@ private:
 		// either the WANIP namespace or the WANPPP namespace
 		std::string service_namespace;
 
-		aux::noexcept_movable<aux::vector<mapping_t, port_mapping_t>> mapping;
+		aux::vector<mapping_t, port_mapping_t> mapping;
 
 		// this is the hostname, port and path
 		// component of the url or the control_url
@@ -323,7 +303,7 @@ private:
 
 		bool disabled = false;
 
-		mutable std::shared_ptr<http_connection> upnp_connection;
+		mutable std::shared_ptr<aux::http_connection> upnp_connection;
 
 #if TORRENT_USE_ASSERTS
 		int magic = 1337;
@@ -362,17 +342,17 @@ private:
 
 	// used to resend udp packets in case
 	// they time out
-	deadline_timer m_broadcast_timer;
+	aux::deadline_timer m_broadcast_timer;
 
 	// timer used to refresh mappings
-	deadline_timer m_refresh_timer;
+	aux::deadline_timer m_refresh_timer;
 
 	// this timer fires one second after the last UPnP response. This is the
 	// point where we assume we have received most or all SSDP responses. If we
 	// are ignoring non-routers and at this point we still haven't received a
 	// response from a router UPnP device, we override the ignoring behavior and
 	// map them anyway.
-	deadline_timer m_map_timer;
+	aux::deadline_timer m_map_timer;
 
 	bool m_disabled = false;
 	bool m_closing = false;
@@ -386,7 +366,7 @@ private:
 	std::string m_device;
 
 #if TORRENT_USE_SSL
-	ssl::context m_ssl_ctx;
+	aux::ssl::context m_ssl_ctx;
 #endif
 
 	aux::listen_socket_handle m_listen_handle;

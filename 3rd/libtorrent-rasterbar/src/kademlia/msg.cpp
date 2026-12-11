@@ -2,34 +2,11 @@
 
 Copyright (c) 2015-2016, Steven Siloti
 Copyright (c) 2016, Alden Torres
-Copyright (c) 2016, 2018-2019, Arvid Norberg
+Copyright (c) 2016, 2018-2020, Arvid Norberg
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-* Redistributions of source code must retain the above copyright
-notice, this list of conditions and the following disclaimer.
-* Redistributions in binary form must reproduce the above copyright
-notice, this list of conditions and the following disclaimer in
-the documentation and/or other materials provided with the distribution.
-* Neither the name of the author nor the names of its
-contributors may be used to endorse or promote products derived
-from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/kademlia/msg.hpp"
@@ -72,36 +49,37 @@ bool verify_message_impl(bdecode_node const& message, span<key_desc_t const> des
 		//		std::fprintf(stderr, "looking for %s in %s\n", k.name, print_entry(*msg).c_str());
 
 		ret[i] = msg.dict_find(k.name);
-		// none_t means any type
-		if (ret[i] && ret[i].type() != k.type && k.type != bdecode_node::none_t)
-			ret[i].clear();
-		if (!ret[i] && (k.flags & key_desc_t::optional) == 0)
+		if (ret[i])
 		{
-			// the key was not found, and it's not an optional key
-			std::snprintf(error.data(), static_cast<std::size_t>(error.size()), "missing '%s' key", k.name);
-			return false;
-		}
+			// none_t means any type
+			bool invalid = k.type != bdecode_node::none_t && ret[i].type() != k.type;
 
-		if (k.size > 0
-			&& ret[i]
-			&& k.type == bdecode_node::string_t)
-		{
-			bool const invalid = (k.flags & key_desc_t::size_divisible)
-				? (ret[i].string_length() % k.size) != 0
-				: ret[i].string_length() != k.size;
+			if (!invalid && k.size > 0 && k.type == bdecode_node::string_t)
+			{
+				invalid = (k.flags & key_desc_t::size_divisible)
+					? (ret[i].string_length() % k.size) != 0
+					: ret[i].string_length() != k.size;
+			}
 
 			if (invalid)
 			{
-				// the string was not of the required size
-				ret[i].clear();
-				if ((k.flags & key_desc_t::optional) == 0)
+				if ((k.flags & key_desc_t::optional) == 0 || (k.flags & key_desc_t::reject_invalid))
 				{
 					std::snprintf(error.data(), static_cast<std::size_t>(error.size())
 						, "invalid value for '%s'", k.name);
 					return false;
 				}
+				// a malformed optional key is treated as absent
+				ret[i].clear();
 			}
 		}
+		else if ((k.flags & key_desc_t::optional) == 0)
+		{
+			std::snprintf(
+				error.data(), static_cast<std::size_t>(error.size()), "missing '%s' key", k.name);
+			return false;
+		}
+
 		if (k.flags & key_desc_t::parse_children)
 		{
 			TORRENT_ASSERT(k.type == bdecode_node::dict_t);

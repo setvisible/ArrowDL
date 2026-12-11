@@ -7,31 +7,8 @@ Copyright (c) 2017, Steven Siloti
 Copyright (c) 2020, Tiger Wang
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/config.hpp"
@@ -68,10 +45,16 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <cxxabi.h>
 
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
+#endif
+
 namespace libtorrent {
 std::string demangle(char const* name)
 {
-// in case this string comes
+	// in case this string comes
 	// this is needed on linux
 	char const* start = std::strchr(name, '(');
 	if (start != nullptr)
@@ -106,6 +89,10 @@ std::string demangle(char const* name)
 	::free(unmangled);
 	return ret;
 }
+
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
 }
 #elif defined _WIN32 && !defined TORRENT_WINRT
 
@@ -136,6 +123,12 @@ std::string demangle(char const* name) { return name; }
 #if TORRENT_USE_EXECINFO
 #include <execinfo.h>
 
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
+#endif
+
 namespace libtorrent {
 
 TORRENT_EXPORT void print_backtrace(char* out, int len, int max_depth, void*)
@@ -147,8 +140,12 @@ TORRENT_EXPORT void print_backtrace(char* out, int len, int max_depth, void*)
 	for (int i = 1; i < size && len > 0; ++i)
 	{
 		int ret = std::snprintf(out, std::size_t(len), "%d: %s\n", i, demangle(symbols[i]).c_str());
-		out += ret;
-		len -= ret;
+		ret = std::min(ret, len);
+		if (ret > 0)
+		{
+			out += ret;
+			len -= ret;
+		}
 		if (i - 1 == max_depth && max_depth > 0) break;
 	}
 
@@ -156,10 +153,13 @@ TORRENT_EXPORT void print_backtrace(char* out, int len, int max_depth, void*)
 }
 }
 
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
+
 #elif defined _WIN32 && !defined TORRENT_WINRT
 
 #include "libtorrent/aux_/windows.hpp"
-#include "libtorrent/utf8.hpp"
 #include <mutex>
 
 #include <WinBase.h>
@@ -252,26 +252,51 @@ TORRENT_EXPORT void print_backtrace(char* out, int len, int max_depth
 			&line_displacement, &line);
 
 		int ret = std::snprintf(out, len, "%2d: %p", i, stack[i]);
-		out += ret; len -= ret; if (len <= 0) break;
+		ret = std::min(ret, len);
+		if (ret > 0)
+		{
+			out += ret;
+			len -= ret;
+		}
+		if (len <= 0)
+			break;
 
 		if (has_symbol)
 		{
 			ret = std::snprintf(out, len, " %s +%-4" PRId64
 				, demangle(symbol.Name).c_str(), displacement);
-			out += ret; len -= ret; if (len <= 0) break;
+			ret = std::min(ret, len);
+			if (ret > 0)
+			{
+				out += ret;
+				len -= ret;
+			}
+			if (len <= 0)
+				break;
 		}
 
 		if (has_line)
 		{
 			ret = std::snprintf(out, len, " %s:%d"
 				, line.FileName, int(line.LineNumber));
-			out += ret; len -= ret; if (len <= 0) break;
+			ret = std::min(ret, len);
+			if (ret > 0)
+			{
+				out += ret;
+				len -= ret;
+			}
+			if (len <= 0)
+				break;
 		}
 
 
 		ret = std::snprintf(out, len, "\n");
-		out += ret;
-		len -= ret;
+		ret = std::min(ret, len);
+		if (ret > 0)
+		{
+			out += ret;
+			len -= ret;
+		}
 
 		if (i == max_depth && max_depth > 0) break;
 	}
@@ -284,8 +309,7 @@ namespace libtorrent {
 
 TORRENT_EXPORT void print_backtrace(char* out, int len, int /*max_depth*/, void* /* ctx */)
 {
-	out[0] = 0;
-	std::strncat(out, "<not supported>", std::size_t(len));
+	std::snprintf(out, std::size_t(len), "<not supported>");
 }
 
 }
@@ -322,6 +346,7 @@ TORRENT_EXPORT void assert_print(char const* fmt, ...)
 	va_start(va, fmt);
 	std::vfprintf(out, fmt, va);
 	va_end(va);
+	std::fflush(out);
 
 #ifdef TORRENT_PRODUCTION_ASSERTS
 	if (out != stderr) fclose(out);
@@ -359,7 +384,8 @@ TORRENT_EXPORT void assert_fail(char const* expr, int line
 				"This indicates a bug in the client application using libtorrent\n";
 	}
 
-	assert_print("%s\n"
+	assert_print("::error file=%s,line=%d,titla=Assertion error::%s\n\n"
+		"%s\n"
 #ifdef TORRENT_PRODUCTION_ASSERTS
 		"#: %d\n"
 #endif
@@ -368,8 +394,13 @@ TORRENT_EXPORT void assert_fail(char const* expr, int line
 		"function: %s\n"
 		"expression: %s\n"
 		"%s%s\n"
+		"::group::call stack\n"
 		"stack:\n"
 		"%s\n"
+		"::endgroup::\n"
+		, file
+		, line
+		, message
 		, message
 #ifdef TORRENT_PRODUCTION_ASSERTS
 		, assert_counter.load()
@@ -409,4 +440,3 @@ TORRENT_EXPORT void assert_fail(char const*, int, char const*
 #endif
 
 } // libtorrent namespace
-

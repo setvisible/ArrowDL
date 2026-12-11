@@ -1,35 +1,12 @@
 /*
 
+Copyright (c) 2017-2022, Arvid Norberg
 Copyright (c) 2017-2018, Steven Siloti
-Copyright (c) 2017-2021, Arvid Norberg
 Copyright (c) 2020, Alden Torres
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_FWD_HPP
@@ -49,7 +26,7 @@ struct alert;
 
 // include/libtorrent/alert_types.hpp
 struct dht_routing_bucket;
-TORRENT_VERSION_NAMESPACE_3
+TORRENT_VERSION_NAMESPACE_4
 struct torrent_alert;
 struct peer_alert;
 struct tracker_alert;
@@ -142,9 +119,17 @@ struct block_uploaded_alert;
 struct alerts_dropped_alert;
 struct socks5_alert;
 struct file_prio_alert;
-TORRENT_VERSION_NAMESPACE_3_END
+TORRENT_VERSION_NAMESPACE_4_END
 struct oversized_file_alert;
 struct torrent_conflict_alert;
+struct peer_info_alert;
+struct file_progress_alert;
+struct piece_info_alert;
+struct piece_availability_alert;
+struct tracker_list_alert;
+struct file_priorities_alert;
+struct file_status_alert;
+struct ip_ban_alert;
 
 // include/libtorrent/announce_entry.hpp
 TORRENT_VERSION_NAMESPACE_2
@@ -163,11 +148,16 @@ struct bitfield;
 struct client_data_t;
 
 // include/libtorrent/create_torrent.hpp
+TORRENT_VERSION_NAMESPACE_4
+struct create_file_entry;
 struct create_torrent;
+TORRENT_VERSION_NAMESPACE_4_END
 
 // include/libtorrent/disk_buffer_holder.hpp
 struct buffer_allocator_interface;
 struct disk_buffer_holder;
+struct disk_buffer_ref;
+struct bulk_free_buffer;
 
 // include/libtorrent/disk_interface.hpp
 struct open_file_state;
@@ -178,7 +168,7 @@ struct storage_holder;
 struct disk_observer;
 
 // include/libtorrent/entry.hpp
-class entry;
+struct entry;
 
 // include/libtorrent/error_code.hpp
 struct storage_error;
@@ -193,7 +183,11 @@ struct crypto_plugin;
 
 // include/libtorrent/file_storage.hpp
 struct file_slice;
+TORRENT_VERSION_NAMESPACE_4
 class file_storage;
+TORRENT_VERSION_NAMESPACE_4_END
+struct renamed_files;
+struct filenames;
 
 // include/libtorrent/hasher.hpp
 TORRENT_CRYPTO_NAMESPACE
@@ -232,9 +226,9 @@ struct peer_connection_handle;
 struct bt_peer_connection_handle;
 
 // include/libtorrent/peer_info.hpp
-TORRENT_VERSION_NAMESPACE_2
+TORRENT_VERSION_NAMESPACE_4
 struct peer_info;
-TORRENT_VERSION_NAMESPACE_2_END
+TORRENT_VERSION_NAMESPACE_4_END
 
 // include/libtorrent/peer_request.hpp
 struct peer_request;
@@ -273,26 +267,28 @@ struct partial_piece_info;
 struct torrent_handle;
 
 // include/libtorrent/torrent_info.hpp
-struct web_seed_entry;
 struct load_torrent_limits;
-TORRENT_VERSION_NAMESPACE_3
+TORRENT_VERSION_NAMESPACE_4
 class torrent_info;
-TORRENT_VERSION_NAMESPACE_3_END
+TORRENT_VERSION_NAMESPACE_4_END
 
 // include/libtorrent/torrent_status.hpp
-TORRENT_VERSION_NAMESPACE_3
+TORRENT_VERSION_NAMESPACE_4
 struct torrent_status;
-TORRENT_VERSION_NAMESPACE_3_END
+TORRENT_VERSION_NAMESPACE_4_END
+
+// include/libtorrent/web_seed_entry.hpp
+struct web_seed_entry;
 
 #if TORRENT_ABI_VERSION <= 2
 
 // include/libtorrent/alert_types.hpp
-TORRENT_VERSION_NAMESPACE_3
+TORRENT_VERSION_NAMESPACE_4
 struct torrent_added_alert;
 struct stats_alert;
 struct anonymous_mode_alert;
 struct mmap_cache_alert;
-TORRENT_VERSION_NAMESPACE_3_END
+TORRENT_VERSION_NAMESPACE_4_END
 
 // include/libtorrent/file_storage.hpp
 struct file_entry;

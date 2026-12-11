@@ -3,31 +3,8 @@
 Copyright (c) 2017-2020, Arvid Norberg
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_TORRENT_FLAGS_HPP
@@ -186,6 +163,7 @@ namespace torrent_flags {
 	// has been downloaded, instead set all file priorities to dont_download
 	constexpr torrent_flags_t stop_when_ready = 10_bit;
 
+#if TORRENT_ABI_VERSION < 4
 	// when this flag is set, the tracker list in the add_torrent_params
 	// object override any trackers from the torrent file. If the flag is
 	// not set, the trackers from the add_torrent_params object will be
@@ -196,8 +174,14 @@ namespace torrent_flags {
 	// there's an empty list of trackers, to support the case where they were
 	// explicitly removed in the previous session.
 	// This flag is not saved by write_resume_data()
-	constexpr torrent_flags_t override_trackers = 11_bit;
+	TORRENT_DEPRECATED constexpr torrent_flags_t override_trackers = 11_bit;
+#endif
 
+	// hidden
+	// this is used for the transition away from storing trackers in torrent_info
+	constexpr torrent_flags_t deprecated_override_trackers = 11_bit;
+
+#if TORRENT_ABI_VERSION < 4
 	// If this flag is set, the web seeds from the add_torrent_params
 	// object will override any web seeds in the torrent file. If it's not
 	// set, web seeds in the add_torrent_params object will be added to the
@@ -208,7 +192,12 @@ namespace torrent_flags {
 	// there's an empty list of web seeds, to support the case where they were
 	// explicitly removed in the previous session.
 	// This flag is not saved by write_resume_data()
-	constexpr torrent_flags_t override_web_seeds = 12_bit;
+	TORRENT_DEPRECATED constexpr torrent_flags_t override_web_seeds = 12_bit;
+#endif
+
+	// hidden
+	// this is used for the transition away from storing web seeds in torrent_info
+	constexpr torrent_flags_t deprecated_override_web_seeds = 12_bit;
 
 	// if this flag is set (which it is by default) the torrent will be
 	// considered needing to save its resume data immediately, in the
@@ -304,6 +293,13 @@ namespace torrent_flags {
 	// It's also set by parse_magnet_uri() if the tracker list contains such
 	// URL.
 	constexpr torrent_flags_t i2p_torrent = 24_bit;
+
+	// For hybrid (v1+v2) torrents, skip SHA-1 (v1) piece hash validation and
+	// only verify SHA-256 (v2) hashes. Saves CPU and disk I/O by avoiding the
+	// read-back required to compute v1 hashes for incomplete pieces, when v2
+	// validation alone is sufficient. Has no effect on v1-only or v2-only
+	// torrents. Cannot be changed after the torrent is added.
+	constexpr torrent_flags_t disable_v1_hashes = 25_bit;
 
 	// all torrent flags combined. Can conveniently be used when creating masks
 	// for flags

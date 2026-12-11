@@ -1,36 +1,13 @@
 /*
 
 Copyright (c) 2015, Mikhail Titov
-Copyright (c) 2009, 2011, 2013-2020, Arvid Norberg
-Copyright (c) 2016, 2019, Alden Torres
 Copyright (c) 2017, Andrei Kurushin
+Copyright (c) 2009, 2011, 2013-2021, Arvid Norberg
+Copyright (c) 2016, 2019, Alden Torres
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/config.hpp"
@@ -41,13 +18,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/aux_/proxy_settings.hpp"
 #include "libtorrent/assert.hpp"
 #include "libtorrent/error_code.hpp"
-#include "libtorrent/string_util.hpp"
 #include "libtorrent/settings_pack.hpp"
-#include "libtorrent/random.hpp"
-#include "libtorrent/hex.hpp" // for to_hex
-#include "libtorrent/debug.hpp"
-
-#include <cstring>
+#include "libtorrent/aux_/array.hpp"
 
 namespace libtorrent {
 
@@ -57,7 +29,7 @@ namespace libtorrent {
 		{ return "i2p error"; }
 		std::string message(int ev) const override
 		{
-			static char const* messages[] =
+			static aux::array<char const*, i2p_error::num_errors> messages{
 			{
 				"no error",
 				"parse failed",
@@ -68,7 +40,7 @@ namespace libtorrent {
 				"timeout",
 				"key not found",
 				"duplicated id"
-			};
+			}};
 
 			if (ev < 0 || ev >= i2p_error::num_errors) return "unknown error";
 			return messages[ev];
@@ -104,6 +76,28 @@ namespace libtorrent {
 	void i2p_connection::close(error_code& e)
 	{
 		if (m_sam_socket) m_sam_socket->close(e);
+		drop_session(boost::asio::error::operation_aborted);
+		m_i2p_local_endpoint.clear();
+	}
+
+	void i2p_connection::drop_session(error_code const& ec)
+	{
+		if (m_sam_socket)
+		{
+			error_code ignore;
+			m_sam_socket->close(ignore);
+		}
+		m_sam_socket.reset();
+		m_state = sam_idle;
+		abort_name_lookups(ec);
+	}
+
+	void i2p_connection::abort_name_lookups(error_code const& ec)
+	{
+		// the handlers may keep their owners alive
+		for (auto& nl : m_name_lookup)
+			post(m_io_service, [h = std::move(nl.second), ec] { h(ec, nullptr); });
+		m_name_lookup.clear();
 	}
 
 	aux::proxy_settings i2p_connection::proxy() const

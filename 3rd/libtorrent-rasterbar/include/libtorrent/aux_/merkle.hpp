@@ -4,31 +4,8 @@ Copyright (c) 2015, 2017, 2019-2021, Arvid Norberg
 Copyright (c) 2017, Steven Siloti
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_MERKLE_HPP_INCLUDED
@@ -123,9 +100,10 @@ namespace libtorrent {
 	// The root R is expected to be known and set in target_tree.
 	// if we're inserting the hash N, the uncle hashes provide proof of it being
 	// valid by containing 0, 1 and two (as marked in the tree above)
-	// Any non-zero hash encountered in target_tree is assumed to be valid, and
-	// will terminate the validation early, either successful (if there's a
-	// match) or unsuccessful (if there's a mismatch).
+	// Any non-zero hash encountered above target_node_idx is assumed valid
+	// and ends the walk, successfully on a match, unsuccessfully otherwise.
+	// target_node_idx may already match "node" without its sibling being
+	// proven yet; a non-empty uncle_hashes is still walked to establish that.
 	TORRENT_EXTRA_EXPORT
 	bool merkle_validate_and_insert_proofs(span<sha256_hash> target_tree
 		, int target_node_idx, sha256_hash const& node, span<sha256_hash const> uncle_hashes);
@@ -133,6 +111,13 @@ namespace libtorrent {
 	TORRENT_EXTRA_EXPORT
 	bool merkle_validate_node(sha256_hash const& left, sha256_hash const& right
 		, sha256_hash const& parent);
+
+	// same as merkle_validate_node() above, but reuses the caller's hasher256
+	// context (calling reset() on it) instead of constructing a new one. Useful
+	// when validating many nodes in a loop.
+	TORRENT_EXTRA_EXPORT
+	bool merkle_validate_node(
+		hasher256& h, sha256_hash const& left, sha256_hash const& right, sha256_hash const& parent);
 
 	// validates hashes from src and copies the valid ones to dst given root as
 	// the expected root of the tree (i.e. index 0)

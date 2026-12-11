@@ -1,35 +1,12 @@
 /*
 
-Copyright (c) 2014-2020, Arvid Norberg
-Copyright (c) 2016, Alden Torres
+Copyright (c) 2014-2021, Arvid Norberg
+Copyright (c) 2016, 2021, Alden Torres
 Copyright (c) 2018, Steven Siloti
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_RECEIVE_BUFFER_HPP_INCLUDED
@@ -37,13 +14,12 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "libtorrent/aux_/buffer.hpp"
 #include "libtorrent/disk_buffer_holder.hpp"
-#include "libtorrent/sliding_average.hpp"
+#include "libtorrent/aux_/sliding_average.hpp"
 #include "libtorrent/aux_/numeric_cast.hpp"
 
 #include <climits>
 
-namespace libtorrent {
-namespace aux {
+namespace libtorrent::aux {
 
 struct TORRENT_EXTRA_EXPORT receive_buffer
 {
@@ -159,7 +135,7 @@ private:
 
 	// keep track of how much of the receive buffer we use, if we're not using
 	// enough of it we shrink it
-	sliding_average<std::ptrdiff_t, 20> m_watermark;
+	sliding_average<std::int64_t, 20> m_watermark;
 
 	buffer m_recv_buffer;
 };
@@ -224,7 +200,6 @@ private:
 };
 #endif // TORRENT_DISABLE_ENCRYPTION
 
-} // namespace aux
-} // namespace libtorrent
+} // namespace libtorrent::aux
 
 #endif // #ifndef TORRENT_RECEIVE_BUFFER_HPP_INCLUDED

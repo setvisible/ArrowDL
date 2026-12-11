@@ -5,31 +5,8 @@ Copyright (c) 2015, Steven Siloti
 Copyright (c) 2016, Alden Torres
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_SESSION_HPP_INCLUDED
@@ -152,15 +129,12 @@ namespace aux {
 		// In order to avoid a race condition between starting the session and
 		// configuring it, you can pass in a session_params object. Its settings
 		// will take effect before the session starts up.
-		//
-		// The overloads taking ``flags`` can be used to start a session in
-		// paused mode (by passing in ``session::paused``). Note that
-		// ``add_default_plugins`` do not have an affect on constructors that
-		// take a session_params object. It already contains the plugins to use.
 		explicit session(session_params const& params);
 		explicit session(session_params&& params);
-		session(session_params const& params, session_flags_t flags);
-		session(session_params&& params, session_flags_t flags);
+#if TORRENT_ABI_VERSION < 4
+		TORRENT_DEPRECATED session(session_params const& params, session_flags_t flags);
+		TORRENT_DEPRECATED session(session_params&& params, session_flags_t flags);
+#endif
 		session();
 
 		// Overload of the constructor that takes an external io_context to run
@@ -178,8 +152,10 @@ namespace aux {
 		// 	destruct the session_proxy object.
 		session(session_params&& params, io_context& ios);
 		session(session_params const& params, io_context& ios);
-		session(session_params&& params, io_context& ios, session_flags_t);
-		session(session_params const& params, io_context& ios, session_flags_t);
+#if TORRENT_ABI_VERSION < 4
+		TORRENT_DEPRECATED session(session_params&& params, io_context& ios, session_flags_t);
+		TORRENT_DEPRECATED session(session_params const& params, io_context& ios, session_flags_t);
+#endif
 
 		// hidden
 		session(session&&);

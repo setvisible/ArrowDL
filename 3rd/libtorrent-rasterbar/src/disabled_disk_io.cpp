@@ -1,34 +1,12 @@
 /*
 
-Copyright (c) 2016, 2019-2020, Arvid Norberg
+Copyright (c) 2016, 2019-2021, Arvid Norberg
 Copyright (c) 2017-2018, Steven Siloti
+Copyright (c) 2021, Alden Torres
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/config.hpp"
@@ -37,7 +15,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/error_code.hpp"
 #include "libtorrent/time.hpp"
 #include "libtorrent/performance_counters.hpp"
-#include "libtorrent/debug.hpp"
+#include "libtorrent/aux_/debug.hpp"
 #include "libtorrent/units.hpp"
 #include "libtorrent/disk_interface.hpp"
 #include "libtorrent/peer_request.hpp"
@@ -64,7 +42,7 @@ struct TORRENT_EXTRA_EXPORT disabled_disk_io final
 	storage_holder new_torrent(storage_params const&
 		, std::shared_ptr<void> const&) override
 	{
-		return storage_holder(storage_index_t(0), *this);
+		return {storage_index_t(0), *this};
 	}
 
 	void remove_torrent(storage_index_t) override {}
@@ -81,8 +59,7 @@ struct TORRENT_EXTRA_EXPORT disabled_disk_io final
 		TORRENT_UNUSED(r);
 
 		post(m_ios, [this, h = std::move(handler)] {
-			h(disk_buffer_holder(*this, this->m_zero_buffer.get(), default_block_size)
-				, storage_error{});
+			h(disk_buffer_holder(*this, this->m_zero_buffer.get()), storage_error{});
 		});
 	}
 
@@ -119,7 +96,7 @@ struct TORRENT_EXTRA_EXPORT disabled_disk_io final
 		, std::function<void(status_t, std::string const&, storage_error const&)> handler) override
 	{
 		post(m_ios, [h = std::move(handler), path = std::move(p)] () mutable
-			{ h(status_t::no_error, std::move(path), storage_error{}); });
+			{ h(status_t{}, std::move(path), storage_error{}); });
 	}
 
 	void async_release_files(storage_index_t, std::function<void()> handler) override
@@ -138,7 +115,7 @@ struct TORRENT_EXTRA_EXPORT disabled_disk_io final
 		, aux::vector<std::string, file_index_t>
 		, std::function<void(status_t, storage_error const&)> handler) override
 	{
-		post(m_ios, [h = std::move(handler)] { h(status_t::no_error, storage_error{}); });
+		post(m_ios, [h = std::move(handler)] { h(status_t{}, storage_error{}); });
 	}
 
 	void async_rename_file(storage_index_t
@@ -178,6 +155,10 @@ struct TORRENT_EXTRA_EXPORT disabled_disk_io final
 	// since we just have a single zeroed buffer, we don't need to free anything
 	// here. The buffer is owned by the disabled_disk_io object itself
 	void free_disk_buffer(char*) override {}
+	void free_multiple_buffers(span<char*>) override {}
+#if TORRENT_DEBUG_BUFFER_POOL
+	void rename_buffer(char*, char const*) override {}
+#endif
 
 	std::vector<open_file_state> get_status(storage_index_t) const override
 	{ return {}; }

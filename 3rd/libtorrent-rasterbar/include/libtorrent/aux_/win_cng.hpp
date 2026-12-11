@@ -4,36 +4,14 @@ Copyright (c) 2019, Andrei Kurushin
 Copyright (c) 2020, Arvid Norberg
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_WIN_CNG_HPP
 #define TORRENT_WIN_CNG_HPP
 
+#include <utility>
 #include <vector>
 
 #include "libtorrent/config.hpp"
@@ -98,6 +76,12 @@ namespace libtorrent { namespace aux {
 	{
 		cng_hash() { create(); }
 		cng_hash(cng_hash const& h) { duplicate(h); }
+		cng_hash(cng_hash&& h) noexcept
+			: m_hash(h.m_hash)
+			, m_hash_object(std::move(h.m_hash_object))
+		{
+			h.m_hash = nullptr;
+		}
 		~cng_hash()
 		{
 			destroy();
@@ -109,6 +93,14 @@ namespace libtorrent { namespace aux {
 			if (m_hash == h.m_hash) return *this;
 			destroy();
 			duplicate(h);
+			return *this;
+		}
+
+		cng_hash& operator=(cng_hash&& h) & noexcept
+		{
+			using std::swap;
+			swap(m_hash, h.m_hash);
+			swap(m_hash_object, h.m_hash_object);
 			return *this;
 		}
 
@@ -151,7 +143,9 @@ namespace libtorrent { namespace aux {
 
 		void destroy()
 		{
+			if (m_hash == nullptr) return;
 			NTSTATUS status = BCryptDestroyHash(m_hash);
+			m_hash = nullptr;
 			if (status < 0) {
 				throw_ntstatus_error("BCryptDestroyHash", status);
 			}
@@ -183,7 +177,7 @@ namespace libtorrent { namespace aux {
 
 		using hash_object_t = std::vector<UCHAR>;
 
-		BCRYPT_HASH_HANDLE m_hash;
+		BCRYPT_HASH_HANDLE m_hash = nullptr;
 		hash_object_t m_hash_object
 			= hash_object_t(get_algorithm_object_size());
 	};

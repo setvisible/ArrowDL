@@ -1,33 +1,10 @@
 /*
 
-Copyright (c) 2008, 2014, 2016-2019, Arvid Norberg
+Copyright (c) 2008, 2014, 2016-2021, Arvid Norberg
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/disk_buffer_holder.hpp"
@@ -35,16 +12,17 @@ POSSIBILITY OF SUCH DAMAGE.
 
 namespace libtorrent {
 
-	disk_buffer_holder::disk_buffer_holder(buffer_allocator_interface& alloc
-		, char* const buf, int const sz) noexcept
-		: m_allocator(&alloc), m_buf(buf), m_size(sz)
+	disk_buffer_holder::disk_buffer_holder(
+		buffer_allocator_interface& alloc, char* const buf) noexcept
+		: m_allocator(&alloc)
+		, m_buf(buf)
 	{}
 
 	disk_buffer_holder::disk_buffer_holder(disk_buffer_holder&& h) noexcept
-		: m_allocator(h.m_allocator), m_buf(h.m_buf), m_size(h.m_size)
+		: m_allocator(h.m_allocator)
+		, m_buf(h.m_buf)
 	{
 		h.m_buf = nullptr;
-		h.m_size = 0;
 	}
 
 	disk_buffer_holder& disk_buffer_holder::operator=(disk_buffer_holder&& h) & noexcept
@@ -58,8 +36,52 @@ namespace libtorrent {
 	{
 		if (m_buf) m_allocator->free_disk_buffer(m_buf);
 		m_buf = nullptr;
-		m_size = 0;
 	}
 
+#if TORRENT_DEBUG_BUFFER_POOL
+	void disk_buffer_holder::rename(char const* category)
+	{
+		if (m_buf != nullptr)
+			m_allocator->rename_buffer(m_buf, category);
+	}
+#endif
+
 	disk_buffer_holder::~disk_buffer_holder() { reset(); }
+
+	disk_buffer_ref::disk_buffer_ref(disk_buffer_holder&& h) noexcept
+		: m_buf(std::exchange(h.m_buf, nullptr))
+	{
+		h.m_allocator = nullptr;
+	}
+
+	disk_buffer_ref::disk_buffer_ref(disk_buffer_ref&& h) noexcept
+		: m_buf(std::exchange(h.m_buf, nullptr))
+	{}
+
+	disk_buffer_ref& disk_buffer_ref::operator=(disk_buffer_ref&& h) noexcept
+	{
+		if (&h == this) return *this;
+		TORRENT_ASSERT(m_buf == nullptr);
+		m_buf = std::exchange(h.m_buf, nullptr);
+		return *this;
+	}
+
+	void bulk_free_buffer::add(disk_buffer_ref r)
+	{
+		if (!r.m_buf) return;
+		TORRENT_ASSERT(m_allocator != nullptr);
+		try {
+			m_bufs.push_back(r.m_buf);
+		}
+		catch (...) {
+			// bulk-free is an optimisation; if we can't batch it, free it now
+			m_allocator->free_disk_buffer(r.m_buf);
+		}
+		r.m_buf = nullptr;
+	}
+
+	bulk_free_buffer::~bulk_free_buffer()
+	{
+		if (m_allocator) m_allocator->free_multiple_buffers(m_bufs);
+	}
 }

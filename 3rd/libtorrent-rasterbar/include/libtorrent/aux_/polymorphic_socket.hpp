@@ -1,33 +1,10 @@
 /*
 
-Copyright (c) 2019, Arvid Norberg
+Copyright (c) 2019-2021, Arvid Norberg
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_POLYMORPHIC_SOCKET
@@ -35,10 +12,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "libtorrent/error_code.hpp"
 
-#include "libtorrent/aux_/disable_warnings_push.hpp"
-#include <boost/variant/variant.hpp>
-#include <boost/variant/get.hpp>
-#include "libtorrent/aux_/disable_warnings_pop.hpp"
+#include <variant>
 
 namespace libtorrent {
 namespace aux {
@@ -48,12 +22,12 @@ namespace aux {
 	{ using type = T; };
 
 #define TORRENT_FWD_CALL(x) \
-	return boost::apply_visitor([&](auto& s){ return s.x; }, *this)
+	return std::visit([&](auto& s){ return s.x; }, this->var())
 
 	template <typename... Sockets>
-	struct polymorphic_socket
-		: boost::variant<Sockets...>
+	struct polymorphic_socket : std::variant<Sockets...>
 	{
+		using base = std::variant<Sockets...>;
 		using first_socket = typename first_element<Sockets...>::type;
 		using endpoint_type = typename first_socket::endpoint_type;
 		using protocol_type = typename first_socket::protocol_type;
@@ -63,8 +37,11 @@ namespace aux {
 
 		using executor_type = typename first_socket::executor_type;
 
+		base& var() { return static_cast<base&>(*this); }
+		base const& var() const { return static_cast<base const&>(*this); }
+
 		template <typename S>
-		explicit polymorphic_socket(S s) : boost::variant<Sockets...>(std::move(s))
+		explicit polymorphic_socket(S s) : std::variant<Sockets...>(std::move(s))
 		{
 			static_assert(std::is_nothrow_move_constructible<S>::value
 				, "should really be nothrow move contsructible, since it's part of a variant");

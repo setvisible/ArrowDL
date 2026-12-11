@@ -1,37 +1,15 @@
 /*
 
-Copyright (c) 2003-2004, 2007, 2009, 2012-2020, Arvid Norberg
+Copyright (c) 2003-2004, 2007, 2009, 2013-2022, Arvid Norberg
 Copyright (c) 2004, Magnus Jonsson
-Copyright (c) 2016, Alden Torres
+Copyright (c) 2016, 2021, Alden Torres
 Copyright (c) 2017, 2019, Andrei Kurushin
 Copyright (c) 2017, Steven Siloti
+Copyright (c) 2021, Mike Tzou
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_HASHER_HPP_INCLUDED
@@ -57,18 +35,18 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/aux_/win_crypto_provider.hpp"
 
 #if !TORRENT_USE_CRYPTOAPI_SHA_512
-#include "libtorrent/sha256.hpp"
+#include "libtorrent/aux_/sha256.hpp"
 #endif
 
 #elif defined TORRENT_USE_LIBCRYPTO
 
 extern "C" {
-#include <openssl/sha.h>
+#include <openssl/evp.h>
 }
 
 #else
-#include "libtorrent/sha1.hpp"
-#include "libtorrent/sha256.hpp"
+#include "libtorrent/aux_/sha1.hpp"
+#include "libtorrent/aux_/sha256.hpp"
 #endif
 #include "libtorrent/aux_/disable_warnings_pop.hpp"
 
@@ -104,6 +82,8 @@ TORRENT_CRYPTO_NAMESPACE
 		explicit hasher(span<char const> data);
 		hasher(hasher const&);
 		hasher& operator=(hasher const&) &;
+		hasher(hasher&&) noexcept;
+		hasher& operator=(hasher&&) & noexcept;
 
 		// append the following bytes to what is being hashed
 		hasher& update(span<char const> data);
@@ -131,12 +111,18 @@ TORRENT_CRYPTO_NAMESPACE
 #elif TORRENT_USE_CRYPTOAPI
 		aux::crypt_hash<CALG_SHA1, PROV_RSA_FULL> m_context;
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA_CTX m_context;
+		EVP_MD_CTX *m_context = nullptr;
 #else
-		sha1_ctx m_context;
+		aux::sha1_ctx m_context;
 #endif
 	};
 
+	// ``hasher256`` computes a SHA-256 message digest. It is the
+	// counterpart to ``hasher`` (which computes SHA-1) and is used for
+	// BitTorrent v2 piece and merkle-tree hashes. It can be fed input
+	// incrementally via ``update()`` and the digest is produced by
+	// ``final()``. Call ``reset()`` to reuse the object for another
+	// digest.
 	class TORRENT_EXPORT hasher256
 	{
 	public:
@@ -148,6 +134,8 @@ TORRENT_CRYPTO_NAMESPACE
 		explicit hasher256(span<char const> data);
 		hasher256(hasher256 const&);
 		hasher256& operator=(hasher256 const&) &;
+		hasher256(hasher256&&) noexcept;
+		hasher256& operator=(hasher256&&) & noexcept;
 
 		// append the following bytes to what is being hashed
 		hasher256& update(span<char const> data);
@@ -173,9 +161,9 @@ TORRENT_CRYPTO_NAMESPACE
 #elif TORRENT_USE_CRYPTOAPI_SHA_512
 		aux::crypt_hash<CALG_SHA_256, PROV_RSA_AES> m_context;
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA256_CTX m_context;
+		EVP_MD_CTX *m_context = nullptr;
 #else
-		sha256_ctx m_context;
+		aux::sha256_ctx m_context;
 #endif
 	};
 

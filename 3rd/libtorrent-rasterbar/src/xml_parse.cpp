@@ -1,42 +1,19 @@
 /*
 
-Copyright (c) 2014-2019, Arvid Norberg
-Copyright (c) 2016-2017, Alden Torres
+Copyright (c) 2014-2021, Arvid Norberg
+Copyright (c) 2016-2017, 2020, Alden Torres
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include <cstring>
 
-#include "libtorrent/xml_parse.hpp"
-#include "libtorrent/string_util.hpp"
+#include "libtorrent/aux_/xml_parse.hpp"
+#include "libtorrent/aux_/string_util.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	void xml_parse(string_view input
 		, std::function<void(int, string_view, string_view)> callback)
@@ -58,12 +35,12 @@ namespace libtorrent {
 
 			// skip '<'
 			++p;
-			if (p != end && p + 8 < end && string_begins_no_case("![CDATA[", p))
+			if (p != end && p + 8 < end && string_begins_no_case("![CDATA[", {p, static_cast<std::size_t>(end - p)}))
 			{
 				// CDATA. match '![CDATA['
 				p += 8;
 				start = p;
-				while (p != end && !string_begins_no_case("]]>", p - 2)) ++p;
+				while (p != end && !string_begins_no_case("]]>", {p - 2, static_cast<std::size_t>(end - p + 2)})) ++p;
 
 				// parse error
 				if (p == end)
@@ -106,14 +83,24 @@ namespace libtorrent {
 			}
 			else if (*start == '?' && *(p - 1) == '?')
 			{
+				if (start == p - 1)
+				{
+					callback(xml_parse_error, "invalid declaration tag", {});
+					break;
+				}
 				++start;
 				callback(xml_declaration_tag, {start, std::size_t(std::min(tag_name_end - start, p - start - 1))}, {});
 				tag_end = p - 1;
 			}
-			else if (start + 5 < p && std::memcmp(start, "!--", 3) == 0 && std::memcmp(p - 2, "--", 2) == 0)
+			else if ((p - start >= 3) && std::memcmp(start, "!--", 3) == 0)
 			{
+				if (start + 5 > p || std::memcmp(p - 2, "--", 2) != 0)
+				{
+					callback(xml_parse_error, "invalid comment", {});
+					break;
+				}
 				start += 3;
-				callback(xml_comment, {start, std::size_t(tag_name_end - start - 2)}, {});
+				callback(xml_comment, {start, std::size_t(p - start - 2)}, {});
 				continue;
 			}
 			else

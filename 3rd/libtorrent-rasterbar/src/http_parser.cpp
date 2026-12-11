@@ -1,54 +1,39 @@
 /*
 
-Copyright (c) 2008-2019, 2021, Arvid Norberg
-Copyright (c) 2016-2018, Alden Torres
+Copyright (c) 2008-2021, Arvid Norberg
+Copyright (c) 2016-2018, 2020-2021, Alden Torres
 Copyright (c) 2017, Pavel Pimenov
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include <cctype>
 #include <cstring>
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <cinttypes>
+#include <system_error>
 
 #include "libtorrent/config.hpp"
-#include "libtorrent/http_parser.hpp"
+#include "libtorrent/aux_/http_parser.hpp"
 #include "libtorrent/hex.hpp" // for hex_to_int
 #include "libtorrent/assert.hpp"
-#include "libtorrent/parse_url.hpp" // for parse_url_components
-#include "libtorrent/string_util.hpp" // for ensure_trailing_slash, to_lower
+#include "libtorrent/aux_/parse_url.hpp" // for parse_url_components
+#include "libtorrent/aux_/string_util.hpp" // for ensure_trailing_slash, to_lower
 #include "libtorrent/aux_/escape_string.hpp" // for read_until
 #include "libtorrent/time.hpp" // for seconds32
 #include "libtorrent/aux_/numeric_cast.hpp"
 
-namespace libtorrent {
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
+#endif
+
+namespace libtorrent::aux {
 
 	bool is_ok_status(int http_status)
 	{
@@ -69,37 +54,58 @@ namespace libtorrent {
 	{
 		if (location.empty()) return referrer;
 
+		bool const network_path = location.size() > 1 && location[0] == '/' && location[1] == '/';
 		error_code ec;
 		using std::ignore;
 		std::tie(ignore, ignore, ignore, ignore, ignore)
 			= parse_url_components(location, ec);
 
 		// if location is a full URL, just return it
-		if (!ec) return location;
+		if (location[0] != '/' && !ec)
+			return location;
 
 		// otherwise it's likely to be just the path, or a relative path
 		std::string url = referrer;
+		std::size_t const scheme_end = url.find("://");
 
-		if (location[0] == '/')
+		// the referrer is not a valid full URL
+		if (scheme_end == std::string::npos)
+			return location;
+
+		std::size_t const authority_start = scheme_end + 3;
+		std::size_t const suffix = url.find_first_of("?#", authority_start);
+		std::size_t const path_end = suffix == std::string::npos ? url.size() : suffix;
+
+		if (network_path)
+		{
+			// a network-path reference preserves only the referrer's scheme
+			url.resize(scheme_end + 1);
+			url += location;
+		}
+		else if (location[0] == '/')
 		{
 			// it's an absolute path. replace the path component of
 			// referrer with location.
 
-			// first skip the url scheme of the referer
-			std::size_t i = url.find("://");
+			// find the end of the authority without considering slashes in the
+			// query string or fragment
+			std::size_t const path_start = url.find('/', authority_start);
+			url.resize(std::min(path_start, path_end));
 
-			// if the referrer doesn't appear to have a proper URL scheme
-			// just return the location verbatim (and probably fail)
-			if (i == std::string::npos)
-				return location;
-
-			// then skip the hostname and port, it's fine for this to fail, in
-			// case the referrer doesn't have a path component, it's just the
-			// url-scheme and hostname, in which case we just append the location
-			i = url.find_first_of('/', i + 3);
-			if (i != std::string::npos)
-				url.resize(i);
-
+			url += location;
+		}
+		else if (location[0] == '?')
+		{
+			// a query reference replaces the current query and fragment
+			url.resize(path_end);
+			url += location;
+		}
+		else if (location[0] == '#')
+		{
+			// a fragment reference preserves the current path and query
+			std::size_t const fragment = url.find('#', authority_start);
+			if (fragment != std::string::npos)
+				url.resize(fragment);
 			url += location;
 		}
 		else
@@ -107,18 +113,15 @@ namespace libtorrent {
 			// some web servers send out relative paths
 			// in the location header.
 
-			// remove the leaf filename
-			// first skip the url scheme of the referer
-			std::size_t start = url.find("://");
-
-			// the referrer is not a valid full URL
-			if (start == std::string::npos)
-				return location;
+			// remove the query string and fragment before finding the leaf
+			// filename
+			url.resize(path_end);
 
 			std::size_t end = url.find_last_of('/');
 			// if the / we find is part of the scheme, there is no / in the path
 			// component or hostname.
-			if (end <= start + 2) end = std::string::npos;
+			if (end <= scheme_end + 2)
+				end = std::string::npos;
 
 			// if this fails, the referrer is just url-scheme and hostname. We can
 			// just append the location to it.
@@ -148,7 +151,7 @@ namespace libtorrent {
 		return i->second;
 	}
 
-	boost::optional<seconds32> http_parser::header_duration(string_view const key) const
+	std::optional<seconds32> http_parser::header_duration(string_view const key) const
 	{
 		// at least GCC-5.4 for ARM (on travis) has a libstdc++ whose debug map$
 		// doesn't seem to support transparent comparators$
@@ -157,9 +160,9 @@ namespace libtorrent {
 #else
 		auto const i = m_header.find(std::string(key));
 #endif
-		if (i == m_header.end()) return boost::none;
+		if (i == m_header.end()) return std::nullopt;
 		auto const val = std::atol(i->second.c_str());
-		if (val <= 0) return boost::none;
+		if (val <= 0) return std::nullopt;
 		return seconds32(val);
 	}
 
@@ -174,9 +177,13 @@ namespace libtorrent {
 		std::tuple<int, int> ret(0, 0);
 		std::ptrdiff_t start_pos = m_recv_buffer.size();
 
-		// early exit if there's nothing new in the receive buffer
-		if (start_pos == recv_buffer.size()) return ret;
+		// the receive buffer may have been moved to a new allocation, always
+		// refer to the one we were just given, even if it has no new data
 		m_recv_buffer = recv_buffer;
+
+		// early exit if there's nothing new in the receive buffer
+		if (start_pos == recv_buffer.size())
+			return ret;
 
 		if (m_state == error_state)
 		{
@@ -221,7 +228,18 @@ restart_response:
 			m_protocol = read_until(line, ' ', line_end);
 			if (m_protocol.substr(0, 5) == "HTTP/")
 			{
-				m_status_code = atoi(read_until(line, ' ', line_end).c_str());
+				std::string const code_str = read_until(line, ' ', line_end);
+				char const* const code_end = code_str.data() + code_str.size();
+				auto const r = std::from_chars(code_str.data(), code_end, m_status_code);
+				// require a non-negative status code that consumed the full
+				// substring. negative values would also collide with the -1
+				// sentinel meaning "status line not yet parsed"
+				if (r.ec != std::errc{} || r.ptr != code_end || m_status_code < 0)
+				{
+					m_state = error_state;
+					error = true;
+					return ret;
+				}
 				m_server_message = read_until(line, '\r', line_end);
 
 				// HTTP 1.0 always closes the connection after
@@ -307,7 +325,7 @@ restart_response:
 				}
 				else if (name == "connection")
 				{
-					m_connection_close = string_begins_no_case("close", value.c_str());
+					m_connection_close = string_begins_no_case("close", value);
 				}
 				else if (name == "content-range")
 				{
@@ -318,7 +336,7 @@ restart_response:
 					// in their content-range. Don't treat it as an error
 					// if we can't find it, just assume the byte counters
 					// start immediately
-					if (string_begins_no_case("bytes ", ptr)) ptr += 6;
+					if (string_begins_no_case("bytes ", value)) ptr += 6;
 					char* end;
 					m_range_start = std::strtoll(ptr, &end, 10);
 					if (m_range_start < 0
@@ -355,7 +373,7 @@ restart_response:
 				}
 				else if (name == "transfer-encoding")
 				{
-					m_chunked_encoding = string_begins_no_case("chunked", value.c_str());
+					m_chunked_encoding = string_begins_no_case("chunked", value);
 				}
 
 				TORRENT_ASSERT(m_recv_pos <= int(recv_buffer.size()));
@@ -646,3 +664,7 @@ restart_response:
 		return buffer.first(write_ptr - buffer.data());
 	}
 }
+
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif

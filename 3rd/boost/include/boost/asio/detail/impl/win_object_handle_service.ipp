@@ -2,7 +2,7 @@
 // detail/impl/win_object_handle_service.ipp
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 //
-// Copyright (c) 2003-2021 Christopher M. Kohlhoff (chris at kohlhoff dot com)
+// Copyright (c) 2003-2026 Christopher M. Kohlhoff (chris at kohlhoff dot com)
 // Copyright (c) 2011 Boris Schaeling (boris@highscore.de)
 //
 // Distributed under the Boost Software License, Version 1.0. (See accompanying
@@ -26,6 +26,7 @@
 
 namespace boost {
 namespace asio {
+BOOST_ASIO_INLINE_NAMESPACE_BEGIN
 namespace detail {
 
 win_object_handle_service::win_object_handle_service(execution_context& context)
@@ -214,6 +215,7 @@ boost::system::error_code win_object_handle_service::assign(
   if (is_open(impl))
   {
     ec = boost::asio::error::already_open;
+    BOOST_ASIO_ERROR_LOCATION(ec);
     return ec;
   }
 
@@ -271,6 +273,7 @@ boost::system::error_code win_object_handle_service::close(
     ec = boost::system::error_code();
   }
 
+  BOOST_ASIO_ERROR_LOCATION(ec);
   return ec;
 }
 
@@ -313,6 +316,7 @@ boost::system::error_code win_object_handle_service::cancel(
     ec = boost::asio::error::bad_descriptor;
   }
 
+  BOOST_ASIO_ERROR_LOCATION(ec);
   return ec;
 }
 
@@ -327,6 +331,7 @@ void win_object_handle_service::wait(
       DWORD last_error = ::GetLastError();
       ec = boost::system::error_code(last_error,
           boost::asio::error::get_system_category());
+      BOOST_ASIO_ERROR_LOCATION(ec);
       break;
     }
   case WAIT_OBJECT_0:
@@ -440,6 +445,7 @@ void win_object_handle_service::wait_callback(PVOID param, BOOLEAN)
 }
 
 } // namespace detail
+BOOST_ASIO_INLINE_NAMESPACE_END
 } // namespace asio
 } // namespace boost
 

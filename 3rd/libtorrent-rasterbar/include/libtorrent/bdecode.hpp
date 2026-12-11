@@ -6,31 +6,8 @@ Copyright (c) 2017, Pavel Pimenov
 Copyright (c) 2017, Steven Siloti
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_BDECODE_HPP
@@ -48,7 +25,6 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/assert.hpp"
 #include "libtorrent/span.hpp"
 #include "libtorrent/string_view.hpp"
-#include "libtorrent/aux_/noexcept_movable.hpp"
 
 /*
 
@@ -104,7 +80,10 @@ example layout:
 
 namespace libtorrent {
 
-TORRENT_EXPORT boost::system::error_category& bdecode_category();
+	// returns the ``boost::system::error_category`` used for the
+	// ``bdecode_errors::error_code_enum`` errors. ``error_code`` objects
+	// produced by ``bdecode()`` use this category.
+	TORRENT_EXPORT boost::system::error_category& bdecode_category();
 
 #if TORRENT_ABI_VERSION == 1
 TORRENT_DEPRECATED
@@ -334,7 +313,11 @@ struct TORRENT_EXPORT bdecode_node
 	// functions with the ``list_`` prefix operate on lists. These functions are
 	// only valid if ``type()`` == ``list_t``. ``list_at()`` returns the item
 	// in the list at index ``i``. ``i`` may not be greater than or equal to the
-	// size of the list. ``size()`` returns the size of the list.
+	// size of the list. ``list_size()`` returns the size of the list.
+	// ``list_int_value_at()`` and ``list_string_value_at()`` return the
+	// integer or string value of the item at index ``i`` directly. If that
+	// item is not of the requested type, the provided ``default_val`` is
+	// returned instead.
 	bdecode_node list_at(int i) const;
 	string_view list_string_value_at(int i
 		, string_view default_val = string_view()) const;
@@ -414,7 +397,7 @@ private:
 	// if this is the root node, that owns all the tokens, they live in this
 	// vector. If this is a sub-node, this field is not used, instead the
 	// m_root_tokens pointer points to the root node's token.
-	aux::noexcept_movable<std::vector<aux::bdecode_token>> m_tokens;
+	std::vector<aux::bdecode_token> m_tokens;
 
 	// this points to the root nodes token vector
 	// for the root node, this points to its own m_tokens member

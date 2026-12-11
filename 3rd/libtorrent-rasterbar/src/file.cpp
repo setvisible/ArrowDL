@@ -1,38 +1,15 @@
 /*
 
 Copyright (c) 2018, d-komarov
-Copyright (c) 2004-2005, 2007-2020, 2022, Arvid Norberg
-Copyright (c) 2016, Alden Torres
+Copyright (c) 2004-2005, 2007-2022, Arvid Norberg
+Copyright (c) 2016, 2020-2021, Alden Torres
 Copyright (c) 2016-2017, Andrei Kurushin
 Copyright (c) 2016-2017, Steven Siloti
 Copyright (c) 2020, Tiger Wang
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/config.hpp"
@@ -66,10 +43,13 @@ POSSIBILITY OF SUCH DAMAGE.
 #pragma GCC diagnostic pop
 #endif
 
-#include "libtorrent/file.hpp"
+#include "libtorrent/aux_/file.hpp"
 #include "libtorrent/aux_/path.hpp" // for convert_to_native_path_string
-#include "libtorrent/string_util.hpp"
+#include "libtorrent/aux_/string_util.hpp"
+#include <algorithm> // for std::min
+#include <climits> // for IOV_MAX
 #include <cstring>
+#include <memory> // for unique_ptr
 
 #include "libtorrent/assert.hpp"
 #include "libtorrent/aux_/throw.hpp"
@@ -105,6 +85,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #ifdef TORRENT_LINUX
 // linux specifics
 
+#include <linux/fs.h>
 #include <sys/ioctl.h>
 #ifdef TORRENT_ANDROID
 #include <sys/syscall.h>
@@ -114,47 +95,242 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #endif // posix part
 
+#if TORRENT_USE_PWRITEV && (defined TORRENT_BSD || defined TORRENT_ANDROID)
+#include <unistd.h>
+#include <sys/uio.h> // for pwritev() and iovec
+#include <sys/types.h> // for pwritev() and iovec
+#endif
+
+#if TORRENT_USE_SYNC_FILE_RANGE
+#include <fcntl.h> // for sync_file_range
+#elif defined TORRENT_WINDOWS
+#include "libtorrent/aux_/windows.hpp" // for FlushFileBuffers
+#elif TORRENT_HAS_FSYNC_RANGE
+#include <unistd.h> // for fsync_range
+#else
+#include <unistd.h> // for fsync
+#endif
+
 #include "libtorrent/aux_/disable_warnings_pop.hpp"
 
-namespace libtorrent {
-namespace aux {
+#include "libtorrent/aux_/alloca.hpp"
+
+namespace libtorrent::aux {
+
+#if TORRENT_USE_PWRITEV
+namespace {
+	span<iovec> advance_iovec(span<iovec> bufs, ssize_t advance_bytes)
+	{
+		while (advance_bytes > 0)
+		{
+			if (static_cast<ssize_t>(bufs.front().iov_len) <= advance_bytes)
+			{
+				advance_bytes -= bufs.front().iov_len;
+				bufs = bufs.subspan(1);
+				continue;
+			}
+
+			bufs.front().iov_base = static_cast<char*>(bufs.front().iov_base) + advance_bytes;
+			bufs.front().iov_len -= static_cast<size_t>(advance_bytes);
+			return bufs;
+		}
+		return bufs;
+	}
+}
+
+	int pwritev_all(handle_type const handle
+		, span<span<char const> const> bufs
+		, std::int64_t file_offset
+		, error_code& ec)
+	{
+		int ret = 0;
+		TORRENT_ALLOCA(vec, iovec, bufs.size());
+		for (int i = 0; i < bufs.size(); ++i)
+		{
+			vec[i].iov_base = const_cast<char*>(bufs[i].data());
+			vec[i].iov_len = static_cast<size_t>(bufs[i].size());
+		}
+
+		do {
+			int const iovcnt = static_cast<int>(std::min<std::ptrdiff_t>(IOV_MAX, vec.size()));
+			ssize_t const r = ::pwritev(handle, vec.data(), iovcnt, file_offset);
+			if (r == 0)
+			{
+				ec = boost::asio::error::eof;
+				return ret;
+			}
+			if (r < 0)
+			{
+				ec = error_code(errno, system_category());
+				return -1;
+			}
+			ret += r;
+			file_offset += r;
+			vec = advance_iovec(vec, r);
+		} while (vec.size() > 0);
+		return ret;
+	}
+#else
+	int pwritev_all(handle_type const handle
+		, span<span<char const> const> bufs
+		, std::int64_t file_offset
+		, error_code& ec)
+	{
+		TORRENT_ASSERT(bufs.size() > 0);
+		if (bufs.size() == 1)
+			return pwrite_all(handle, bufs[0], file_offset, ec);
+
+		// bufs is always one contiguous range in the file (callers only ever
+		// batch adjacent byte ranges), so write it in one call from a scratch
+		// buffer instead of issuing a separate write per source buffer.
+		span<char const>::index_type total = 0;
+		for (auto const& b : bufs)
+			total += b.size();
+
+		std::unique_ptr<char[]> const scratch(new char[std::size_t(total)]);
+		span<char const>::index_type pos = 0;
+		for (auto const& b : bufs)
+		{
+			std::memcpy(scratch.get() + pos, b.data(), std::size_t(b.size()));
+			pos += b.size();
+		}
+
+		return pwrite_all(handle, {scratch.get(), total}, file_offset, ec);
+	}
+#endif
+
+#if TORRENT_USE_PWRITEV
+	int preadv_all(handle_type const handle,
+		span<span<char> const> bufs,
+		std::int64_t file_offset,
+		error_code& ec)
+	{
+		int ret = 0;
+		TORRENT_ALLOCA(vec, iovec, bufs.size());
+		for (int i = 0; i < bufs.size(); ++i)
+		{
+			vec[i].iov_base = bufs[i].data();
+			vec[i].iov_len = static_cast<size_t>(bufs[i].size());
+		}
+
+		do
+		{
+			int const iovcnt = static_cast<int>(std::min<std::ptrdiff_t>(IOV_MAX, vec.size()));
+			ssize_t const r = ::preadv(handle, vec.data(), iovcnt, file_offset);
+			if (r == 0)
+			{
+				ec.assign(errors::file_too_short, libtorrent_category());
+				return -1;
+			}
+			if (r < 0)
+			{
+				ec = error_code(errno, system_category());
+				return -1;
+			}
+			ret += int(r);
+			file_offset += r;
+			vec = advance_iovec(vec, r);
+		}
+		while (vec.size() > 0);
+		return ret;
+	}
+#else
+	int preadv_all(handle_type const handle,
+		span<span<char> const> bufs,
+		std::int64_t file_offset,
+		error_code& ec)
+	{
+		TORRENT_ASSERT(bufs.size() > 0);
+		if (bufs.size() == 1)
+			return pread_all(handle, bufs[0], file_offset, ec);
+
+		// bufs is always one contiguous range in the file (callers only ever
+		// batch adjacent byte ranges), so read it in one call into a scratch
+		// buffer instead of issuing a separate read per destination buffer.
+		span<char>::index_type total = 0;
+		for (auto const& b : bufs)
+			total += b.size();
+
+		std::unique_ptr<char[]> const scratch = std::make_unique<char[]>(std::size_t(total));
+		int const ret = pread_all(handle, {scratch.get(), total}, file_offset, ec);
+		if (ec)
+			return -1;
+
+		span<char>::index_type pos = 0;
+		for (auto const& b : bufs)
+		{
+			std::memcpy(b.data(), scratch.get() + pos, std::size_t(b.size()));
+			pos += b.size();
+		}
+		return ret;
+	}
+#endif
 
 #ifdef TORRENT_WINDOWS
-	int pread_all(handle_type const fd
-		, span<char> const buf
-		, std::int64_t const offset
-		, error_code& ec)
+	int pread_all(handle_type const fd, span<char> buf, std::int64_t offset, error_code& ec)
 	{
+		int ret = 0;
 		OVERLAPPED ol{};
-		ol.Offset = offset & 0xffffffff;
-		ol.OffsetHigh = offset >> 32;
-		DWORD bytes_read = 0;
-		if (ReadFile(fd, buf.data(), DWORD(buf.size()), &bytes_read, &ol) == FALSE)
+		while (buf.size() > 0)
 		{
-			ec = error_code(::GetLastError(), system_category());
-			return -1;
-		}
+			ol.Offset = offset & 0xffffffff;
+			ol.OffsetHigh = offset >> 32;
+			DWORD const bytes_to_read = DWORD(buf.size());
+			DWORD bytes_read = 0;
+			if (ReadFile(fd, buf.data(), bytes_to_read, &bytes_read, &ol) == FALSE)
+			{
+				// when the read position is at or beyond the end of the
+				// file, ReadFile() fails with ERROR_HANDLE_EOF instead of
+				// succeeding with 0 bytes read
+				DWORD const last_error = ::GetLastError();
+				if (last_error == ERROR_HANDLE_EOF)
+					ec.assign(errors::file_too_short, libtorrent_category());
+				else
+					ec = error_code(last_error, system_category());
+				return -1;
+			}
 
-		return int(bytes_read);
+			if (bytes_read == 0)
+			{
+				ec.assign(errors::file_too_short, libtorrent_category());
+				return -1;
+			}
+
+			ret += int(bytes_read);
+			offset += bytes_read;
+			buf = buf.subspan(bytes_read);
+		}
+		return ret;
 	}
 
-	int pwrite_all(handle_type const fd
-		, span<char const> const buf
-		, std::int64_t const offset
-		, error_code& ec)
+	int pwrite_all(handle_type const fd, span<char const> buf, std::int64_t offset, error_code& ec)
 	{
+		int ret = 0;
 		OVERLAPPED ol{};
-		ol.Offset = offset & 0xffffffff;
-		ol.OffsetHigh = offset >> 32;
-		DWORD bytes_written = 0;
-		if (WriteFile(fd, buf.data(), DWORD(buf.size()), &bytes_written, &ol) == FALSE)
+		while (buf.size() > 0)
 		{
-			ec = error_code(::GetLastError(), system_category());
-			return -1;
-		}
+			ol.Offset = offset & 0xffffffff;
+			ol.OffsetHigh = offset >> 32;
+			DWORD bytes_written = 0;
+			if (WriteFile(fd, buf.data(), DWORD(buf.size()), &bytes_written, &ol) == FALSE)
+			{
+				ec = error_code(::GetLastError(), system_category());
+				return -1;
+			}
 
-		return int(bytes_written);
+			if (bytes_written == 0)
+			{
+				ec.assign(errors::file_too_short, libtorrent_category());
+				return -1;
+			}
+
+			ret += int(bytes_written);
+			offset += bytes_written;
+			buf = buf.subspan(bytes_written);
+		}
+		return ret;
 	}
+
 #else
 
 	int pread_all(handle_type const handle
@@ -167,13 +343,13 @@ namespace aux {
 			auto const r = ::pread(handle, buf.data(), std::size_t(buf.size()), file_offset);
 			if (r == 0)
 			{
-				ec = boost::asio::error::eof;
-				return ret;
+				ec.assign(errors::file_too_short, libtorrent_category());
+				return -1;
 			}
 			if (r < 0)
 			{
 				ec = error_code(errno, system_category());
-				return ret;
+				return -1;
 			}
 			ret += r;
 			file_offset += r;
@@ -198,7 +374,7 @@ namespace aux {
 			if (r < 0)
 			{
 				ec = error_code(errno, system_category());
-				return -1;
+				return ret;
 			}
 			ret += r;
 			file_offset += r;
@@ -207,6 +383,34 @@ namespace aux {
 		return ret;
 	}
 #endif
+
+	void advise_dont_need(handle_type handle, std::int64_t offset, std::int64_t len)
+	{
+#if (TORRENT_HAS_FADVISE && defined POSIX_FADV_DONTNEED)
+		::posix_fadvise(handle, offset, len, POSIX_FADV_DONTNEED);
+#else
+		TORRENT_UNUSED(handle);
+		TORRENT_UNUSED(offset);
+		TORRENT_UNUSED(len);
+#endif
+	}
+
+	void sync_file(handle_type handle, std::int64_t offset, std::int64_t len)
+	{
+#if TORRENT_USE_SYNC_FILE_RANGE
+		::sync_file_range(handle, offset, len, SYNC_FILE_RANGE_WRITE);
+#elif defined TORRENT_WINDOWS
+		::FlushFileBuffers(handle);
+		TORRENT_UNUSED(offset);
+		TORRENT_UNUSED(len);
+#elif TORRENT_HAS_FSYNC_RANGE
+		::fsync_range(handle, FDATASYNC, offset, len);
+#else
+		::fsync(handle);
+		TORRENT_UNUSED(offset);
+		TORRENT_UNUSED(len);
+#endif
+	}
 
 namespace {
 #ifdef TORRENT_WINDOWS
@@ -259,7 +463,6 @@ typedef struct _FILE_ALLOCATED_RANGE_BUFFER {
 	{
 		return (mode & open_mode::write) ? OPEN_ALWAYS : OPEN_EXISTING;
 	}
-
 
 #ifndef TORRENT_WINRT
 	std::once_flag g_once_flag;
@@ -324,7 +527,7 @@ typedef struct _FILE_ALLOCATED_RANGE_BUFFER {
 		return (mode & open_mode::hidden) ? FILE_ATTRIBUTE_HIDDEN : FILE_ATTRIBUTE_NORMAL;
 	}
 
-	auto create_file(const native_path_string & name, open_mode_t const mode)
+	auto create_file(native_path_string const& name, open_mode_t const mode)
 	{
 		CREATEFILE2_EXTENDED_PARAMETERS Extended
 		{
@@ -353,7 +556,7 @@ typedef struct _FILE_ALLOCATED_RANGE_BUFFER {
 			;
 	}
 
-	auto create_file(const native_path_string & name, open_mode_t const mode)
+	auto create_file(native_path_string const& name, open_mode_t const mode)
 	{
 
 		if (mode & aux::open_mode::allow_set_file_valid_data)
@@ -383,8 +586,10 @@ typedef struct _FILE_ALLOCATED_RANGE_BUFFER {
 
 	int file_flags(open_mode_t const mode)
 	{
-		return ((mode & open_mode::write)
-			? O_RDWR | O_CREAT : O_RDONLY)
+		return ((mode & open_mode::write) ? O_RDWR | O_CREAT : O_RDONLY)
+#ifdef O_CLOEXEC
+			| O_CLOEXEC
+#endif
 #ifdef O_NOATIME
 			| ((mode & open_mode::no_atime) ? O_NOATIME : 0)
 #endif
@@ -431,7 +636,7 @@ typedef struct _FILE_ALLOCATED_RANGE_BUFFER {
 #ifdef TORRENT_WINDOWS
 file_handle::file_handle(string_view name, std::int64_t const size
 	, open_mode_t const mode)
-	: m_fd(create_file(convert_to_native_path_string(name.to_string()), mode))
+	: m_fd(create_file(convert_to_native_path_string(std::string(name)), mode))
 	, m_open_mode(mode)
 {
 	if (m_fd == invalid_handle)
@@ -473,7 +678,7 @@ file_handle::file_handle(string_view name, std::int64_t const size
 
 file_handle::file_handle(string_view name, std::int64_t const size
 	, open_mode_t const mode)
-	: m_fd(open_file(convert_to_native_path_string(name.to_string()), mode))
+	: m_fd(open_file(convert_to_native_path_string(std::string(name)), mode))
 {
 #ifdef DIRECTIO_ON
 	// for solaris
@@ -483,6 +688,21 @@ file_handle::file_handle(string_view name, std::int64_t const size
 
 	if (mode & open_mode::truncate)
 	{
+#ifdef TORRENT_LINUX
+		// This flag can only be set on a 0-size file. It's important to make
+		// this call before ftruncate() below.
+		if (mode & open_mode::no_cow)
+		{
+			int attr;
+			if (ioctl(m_fd, FS_IOC_GETFLAGS, &attr) != -1)
+			{
+				attr |= FS_NOCOW_FL;
+				// best effort, ignore errors
+				ioctl(m_fd, FS_IOC_SETFLAGS, &attr);
+			}
+		}
+#endif
+
 		static_assert(sizeof(off_t) >= sizeof(size), "There seems to be a large-file issue in truncate()");
 		if (ftruncate(m_fd, static_cast<off_t>(size)) < 0)
 		{
@@ -571,6 +791,12 @@ file_handle::file_handle(string_view name, std::int64_t const size
 	}
 #endif
 }
+
+void file_handle::set_size(std::int64_t const size)
+{
+	if (ftruncate(m_fd, static_cast<off_t>(size)) < 0)
+		throw_ex<storage_error>(error_code(errno, system_category()), operation_t::file_truncate);
+}
 #endif
 
 void file_handle::close()
@@ -611,7 +837,7 @@ void file_handle::close()
 
 file_handle::~file_handle() { close(); }
 
-file_handle& file_handle::operator=(file_handle&& rhs) &
+file_handle& file_handle::operator=(file_handle&& rhs) & noexcept
 {
 	if (&rhs == this) return *this;
 	close();
@@ -635,6 +861,4 @@ std::int64_t file_handle::get_size() const
 #endif
 }
 
-} // namespace aux
-
-}
+} // namespace libtorrent::aux

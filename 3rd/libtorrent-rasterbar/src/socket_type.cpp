@@ -1,56 +1,38 @@
 /*
 
-Copyright (c) 2009, 2012-2015, 2017-2020, Arvid Norberg
-Copyright (c) 2016, 2020, Alden Torres
+Copyright (c) 2009, 2012-2015, 2017-2022, Arvid Norberg
+Copyright (c) 2016, 2020-2021, Alden Torres
 Copyright (c) 2016, 2020, Steven Siloti
 Copyright (c) 2020, Paul-Louis Ageneau
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/config.hpp"
 #include "libtorrent/aux_/socket_type.hpp"
 #include "libtorrent/aux_/array.hpp"
-#include "libtorrent/deadline_timer.hpp"
-#include "libtorrent/ssl.hpp"
-#include "libtorrent/debug.hpp"
+#include "libtorrent/aux_/deadline_timer.hpp"
+#include "libtorrent/aux_/ssl.hpp"
+#include "libtorrent/aux_/debug.hpp"
 
 namespace libtorrent {
 
 	char const* socket_type_name(socket_type_t const s)
 	{
-		static aux::array<char const*, 9, socket_type_t> const names{{{
+		static aux::array<char const*, 10, socket_type_t> const names{{{
 			"TCP",
 			"Socks5",
 			"HTTP",
 			"uTP",
 #if TORRENT_USE_I2P
 			"I2P",
+#else
+			"",
+#endif
+#if TORRENT_USE_RTC
+			"RTC",
 #else
 			"",
 #endif
@@ -79,14 +61,14 @@ namespace aux {
 
 	bool is_ssl(socket_type const& s)
 	{
-		return boost::apply_visitor(is_ssl_visitor{}, s);
+		return std::visit(is_ssl_visitor{}, s.var());
 	}
 
 	bool is_utp(socket_type const& s)
 	{
-		return boost::get<utp_stream>(&s)
+		return std::get_if<utp_stream>(&s)
 #if TORRENT_USE_SSL
-			|| boost::get<ssl_stream<utp_stream>>(&s)
+			|| std::get_if<ssl_stream<utp_stream>>(&s)
 #endif
 			;
 	}
@@ -94,7 +76,14 @@ namespace aux {
 #if TORRENT_USE_I2P
 	bool is_i2p(socket_type const& s)
 	{
-		return boost::get<i2p_stream>(&s);
+		return std::get_if<i2p_stream>(&s);
+	}
+#endif
+
+#if TORRENT_USE_RTC
+	bool is_rtc(socket_type const& s)
+	{
+		return std::get_if<rtc_stream>(&s);
 	}
 #endif
 
@@ -106,6 +95,9 @@ namespace aux {
 #if TORRENT_USE_I2P
 		socket_type_t operator()(i2p_stream const&) const { return socket_type_t::i2p; }
 #endif
+#if TORRENT_USE_RTC
+		socket_type_t operator()(rtc_stream const&) { return socket_type_t::rtc; }
+#endif
 #if TORRENT_USE_SSL
 		socket_type_t operator()(ssl_stream<tcp::socket> const&) const { return socket_type_t::tcp_ssl; }
 		socket_type_t operator()(ssl_stream<socks5_stream> const&) const { return socket_type_t::socks5_ssl; }
@@ -116,7 +108,7 @@ namespace aux {
 
 	socket_type_t socket_type_idx(socket_type const& s)
 	{
-		return boost::apply_visitor(idx_visitor{}, s);
+		return std::visit(idx_visitor{}, s.var());
 	}
 
 	char const* socket_type_name(socket_type const& s)
@@ -138,7 +130,7 @@ namespace aux {
 
 	void set_close_reason(socket_type& s, close_reason_t code)
 	{
-		boost::apply_visitor(set_close_reason_visitor{code}, s);
+		std::visit(set_close_reason_visitor{code}, s.var());
 	}
 
 	struct get_close_reason_visitor {
@@ -154,7 +146,7 @@ namespace aux {
 
 	close_reason_t get_close_reason(socket_type const& s)
 	{
-		return boost::apply_visitor(get_close_reason_visitor{}, s);
+		return std::visit(get_close_reason_visitor{}, s.var());
 	}
 
 #if TORRENT_USE_SSL
@@ -185,7 +177,7 @@ namespace aux {
 		// of the certificate
 
 		set_ssl_hostname_visitor visitor{hostname.c_str(), ec};
-		boost::apply_visitor(visitor, s);
+		std::visit(visitor, s.var());
 
 		if (visitor.ctx_)
 			ssl::set_server_name_callback(visitor.ctx_, nullptr, nullptr, ec);
@@ -258,7 +250,7 @@ namespace aux {
 	void async_shutdown(socket_type& s, std::shared_ptr<void> holder)
 	{
 #if TORRENT_USE_SSL
-		boost::apply_visitor(issue_async_shutdown_visitor{&s, std::move(holder)}, s);
+		std::visit(issue_async_shutdown_visitor{&s, std::move(holder)}, s.var());
 #else
 		TORRENT_UNUSED(holder);
 		error_code e;

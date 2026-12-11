@@ -1,4 +1,4 @@
-/* Copyright 2003-2020 Joaquin M Lopez Munoz.
+/* Copyright 2003-2026 Joaquin M Lopez Munoz.
  * Distributed under the Boost Software License, Version 1.0.
  * (See accompanying file LICENSE_1_0.txt or copy at
  * http://www.boost.org/LICENSE_1_0.txt)
@@ -14,6 +14,7 @@
 #endif
 
 #include <boost/config.hpp> /* keep it first to prevent nasty warns in MSVC */
+#include <boost/mp11/utility.hpp>
 #include <boost/multi_index/detail/ord_index_impl.hpp>
 #include <boost/multi_index/detail/rnk_index_ops.hpp>
 #include <boost/multi_index/ranked_index_fwd.hpp>
@@ -48,6 +49,21 @@ public:
   typedef typename super::allocator_type allocator_type;
   typedef typename super::iterator       iterator;
   typedef typename super::size_type      size_type;
+
+  /* set operations */
+
+  template<typename CompatibleKey>
+  size_type count(const CompatibleKey& x)const
+  {
+    return count(x,this->comp_);
+  }
+
+  template<typename CompatibleKey,typename CompatibleCompare>
+  size_type count(const CompatibleKey& x,const CompatibleCompare& comp)const
+  {
+    std::pair<size_type,size_type> p=this->equal_range_rank(x,comp);
+    return p.second-p.first;
+  }
 
   /* rank operations */
 
@@ -131,32 +147,37 @@ public:
   std::pair<size_type,size_type>
   range_rank(LowerBounder lower,UpperBounder upper)const
   {
-    typedef typename mpl::if_<
+    typedef mp11::mp_if<
       is_same<LowerBounder,unbounded_type>,
-      BOOST_DEDUCED_TYPENAME mpl::if_<
+      mp11::mp_if<
         is_same<UpperBounder,unbounded_type>,
         both_unbounded_tag,
         lower_unbounded_tag
-      >::type,
-      BOOST_DEDUCED_TYPENAME mpl::if_<
+      >,
+      mp11::mp_if<
         is_same<UpperBounder,unbounded_type>,
         upper_unbounded_tag,
         none_unbounded_tag
-      >::type
-    >::type dispatch;
+      >
+    > dispatch;
 
     return range_rank(lower,upper,dispatch());
   }
 
 protected:
-  ranked_index(const ranked_index& x):super(x){};
-
-  ranked_index(const ranked_index& x,do_not_copy_elements_tag):
-    super(x,do_not_copy_elements_tag()){};
+  ranked_index(
+    const ranked_index& x,const allocator_type& al,index_node_type* h):
+    super(x,al,h){};
 
   ranked_index(
-    const ctor_args_list& args_list,const allocator_type& al):
-    super(args_list,al){}
+    const ranked_index& x,const allocator_type& al,index_node_type* h,
+    do_not_copy_elements_tag):
+    super(x,al,h,do_not_copy_elements_tag()){};
+
+  ranked_index(
+    const ctor_args_list& args_list,
+    const allocator_type& al,index_node_type* h):
+    super(args_list,al,h){}
 
 private:
   template<typename LowerBounder,typename UpperBounder>
@@ -166,7 +187,7 @@ private:
     index_node_type* y=this->header();
     index_node_type* z=this->root();
 
-    if(!z)return std::pair<size_type,size_type>(0,0);
+    if(!z)return std::pair<size_type,size_type>((size_type)0,(size_type)0);
 
     size_type s=z->impl()->size;
 
@@ -196,7 +217,7 @@ private:
   range_rank(LowerBounder,UpperBounder upper,lower_unbounded_tag)const
   {
     return std::pair<size_type,size_type>(
-      0,
+      (size_type)0,
       upper_range_rank(this->root(),this->header(),upper));
   }
 
@@ -213,7 +234,7 @@ private:
   std::pair<size_type,size_type>
   range_rank(LowerBounder,UpperBounder,both_unbounded_tag)const
   {
-    return std::pair<size_type,size_type>(0,this->size());
+    return std::pair<size_type,size_type>((size_type)0,this->size());
   }
 
   template<typename LowerBounder>
@@ -335,7 +356,7 @@ struct ranked_unique
 {
   typedef typename detail::ordered_index_args<
     Arg1,Arg2,Arg3>                                index_args;
-  typedef typename index_args::tag_list_type::type tag_list_type;
+  typedef typename index_args::tag_list_type       tag_list_type;
   typedef typename index_args::key_from_value_type key_from_value_type;
   typedef typename index_args::compare_type        compare_type;
 
@@ -360,7 +381,7 @@ struct ranked_non_unique
 {
   typedef detail::ordered_index_args<
     Arg1,Arg2,Arg3>                                index_args;
-  typedef typename index_args::tag_list_type::type tag_list_type;
+  typedef typename index_args::tag_list_type       tag_list_type;
   typedef typename index_args::key_from_value_type key_from_value_type;
   typedef typename index_args::compare_type        compare_type;
 

@@ -1,46 +1,60 @@
 /*
 
-Copyright (c) 2013-2014, 2016-2021, Arvid Norberg
-Copyright (c) 2016, 2018, Alden Torres
+Copyright (c) 2013-2014, 2016-2022, Arvid Norberg
+Copyright (c) 2016, 2018, 2021, Alden Torres
 Copyright (c) 2017, 2019, Andrei Kurushin
 Copyright (c) 2017, Steven Siloti
 Copyright (c) 2020, Paul-Louis Ageneau
+Copyright (c) 2021, Mike Tzou
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/hasher.hpp"
 #include "libtorrent/error_code.hpp"
 #include "libtorrent/assert.hpp"
 
-#include "libtorrent/aux_/disable_deprecation_warnings_push.hpp"
+#if defined TORRENT_USE_LIBCRYPTO
+#include <openssl/opensslv.h> // for OPENSSL_VERSION_NUMBER
+#endif
+
+#ifdef TORRENT_SIMULATE_SLOW_HASH
+#include <thread>
+#include "libtorrent/aux_/time.hpp"
+#endif
 
 namespace libtorrent {
+
+#if defined TORRENT_USE_LIBCRYPTO
+namespace {
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+// EVP_sha1()/EVP_sha256() return a legacy method table; passing it to
+// EVP_DigestInit_ex() makes OpenSSL's provider machinery fetch a
+// matching implementation on every call (evp_md_init_internal in
+// profiles). Fetching once and reusing the EVP_MD avoids that per-call
+// fetch.
+// see: https://docs.openssl.org/3.0/man7/crypto/#explicit-fetching
+EVP_MD const* sha1_md()
+{
+	static EVP_MD* const md = EVP_MD_fetch(nullptr, "SHA1", nullptr);
+	return md ? md : EVP_sha1();
+}
+
+EVP_MD const* sha256_md()
+{
+	static EVP_MD* const md = EVP_MD_fetch(nullptr, "SHA256", nullptr);
+	return md ? md : EVP_sha256();
+}
+#else
+EVP_MD const* sha1_md() { return EVP_sha1(); }
+EVP_MD const* sha256_md() { return EVP_sha256(); }
+#endif
+
+}
+#endif
 
 TORRENT_CRYPTO_NAMESPACE
 
@@ -53,9 +67,10 @@ TORRENT_CRYPTO_NAMESPACE
 #elif TORRENT_USE_CNG
 #elif TORRENT_USE_CRYPTOAPI
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA1_Init(&m_context);
+		m_context = EVP_MD_CTX_new();
+		EVP_DigestInit_ex(m_context, sha1_md(), nullptr);
 #else
-		SHA1_init(&m_context);
+		aux::SHA1_init(&m_context);
 #endif
 	}
 
@@ -85,9 +100,39 @@ TORRENT_CRYPTO_NAMESPACE
 		gcry_md_copy(&m_context, h.m_context);
 		return *this;
 	}
+#elif defined TORRENT_USE_LIBCRYPTO
+	hasher::hasher(hasher const& h)
+		: hasher()
+	{
+		EVP_MD_CTX_copy_ex(m_context, h.m_context);
+	}
+
+	hasher& hasher::operator=(hasher const& h) &
+	{
+		if (this == &h) return *this;
+		EVP_MD_CTX_copy_ex(m_context, h.m_context);
+		return *this;
+	}
 #else
 	hasher::hasher(hasher const&) = default;
 	hasher& hasher::operator=(hasher const&) & = default;
+#endif
+
+#if defined TORRENT_USE_LIBCRYPTO
+	hasher::hasher(hasher&& h) noexcept
+	{
+		std::swap(m_context, h.m_context);
+	}
+
+	hasher& hasher::operator=(hasher&& h) & noexcept
+	{
+		if (this == &h) return *this;
+		std::swap(m_context, h.m_context);
+		return *this;
+	}
+#else
+	hasher::hasher(hasher&&) noexcept = default;
+	hasher& hasher::operator=(hasher&&) & noexcept = default;
 #endif
 
 	hasher& hasher::update(char const* data, int len)
@@ -97,6 +142,9 @@ TORRENT_CRYPTO_NAMESPACE
 
 	hasher& hasher::update(span<char const> data)
 	{
+#ifdef TORRENT_SIMULATE_SLOW_HASH
+		std::this_thread::sleep_for(milliseconds(10 + data.size() / 10));
+#endif
 		TORRENT_ASSERT(data.size() > 0);
 #ifdef TORRENT_USE_LIBGCRYPT
 		gcry_md_write(m_context, data.data(), static_cast<std::size_t>(data.size()));
@@ -107,10 +155,10 @@ TORRENT_CRYPTO_NAMESPACE
 #elif TORRENT_USE_CRYPTOAPI
 		m_context.update(data);
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA1_Update(&m_context, reinterpret_cast<unsigned char const*>(data.data())
+		EVP_DigestUpdate(m_context, reinterpret_cast<unsigned char const*>(data.data())
 			, static_cast<std::size_t>(data.size()));
 #else
-		SHA1_update(&m_context, reinterpret_cast<unsigned char const*>(data.data())
+		aux::SHA1_update(&m_context, reinterpret_cast<unsigned char const*>(data.data())
 			, static_cast<std::size_t>(data.size()));
 #endif
 		return *this;
@@ -129,9 +177,9 @@ TORRENT_CRYPTO_NAMESPACE
 #elif TORRENT_USE_CRYPTOAPI
 		m_context.get_hash(digest.data(), digest.size());
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA1_Final(reinterpret_cast<unsigned char*>(digest.data()), &m_context);
+		EVP_DigestFinal_ex(m_context, reinterpret_cast<unsigned char*>(digest.data()), nullptr);
 #else
-		SHA1_final(reinterpret_cast<unsigned char*>(digest.data()), &m_context);
+		aux::SHA1_final(reinterpret_cast<unsigned char*>(digest.data()), &m_context);
 #endif
 		return digest;
 	}
@@ -147,9 +195,9 @@ TORRENT_CRYPTO_NAMESPACE
 #elif TORRENT_USE_CRYPTOAPI
 		m_context.reset();
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA1_Init(&m_context);
+		EVP_DigestInit_ex(m_context, sha1_md(), nullptr);
 #else
-		SHA1_init(&m_context);
+		aux::SHA1_init(&m_context);
 #endif
 	}
 
@@ -157,6 +205,8 @@ TORRENT_CRYPTO_NAMESPACE
 	{
 #if defined TORRENT_USE_LIBGCRYPT
 		gcry_md_close(m_context);
+#elif defined TORRENT_USE_LIBCRYPTO
+		if (m_context) EVP_MD_CTX_free(m_context);
 #endif
 	}
 
@@ -169,9 +219,10 @@ TORRENT_CRYPTO_NAMESPACE
 #elif TORRENT_USE_CNG
 #elif TORRENT_USE_CRYPTOAPI_SHA_512
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA256_Init(&m_context);
+		m_context = EVP_MD_CTX_new();
+		EVP_DigestInit_ex(m_context, sha256_md(), nullptr);
 #else
-		SHA256_init(m_context);
+		aux::SHA256_init(m_context);
 #endif
 	}
 
@@ -201,9 +252,39 @@ TORRENT_CRYPTO_NAMESPACE
 		gcry_md_copy(&m_context, h.m_context);
 		return *this;
 	}
+#elif defined TORRENT_USE_LIBCRYPTO
+	hasher256::hasher256(hasher256 const& h)
+		: hasher256()
+	{
+		EVP_MD_CTX_copy_ex(m_context, h.m_context);
+	}
+
+	hasher256& hasher256::operator=(hasher256 const& h) &
+	{
+		if (this == &h) return *this;
+		EVP_MD_CTX_copy_ex(m_context, h.m_context);
+		return *this;
+	}
 #else
 	hasher256::hasher256(hasher256 const&) = default;
 	hasher256& hasher256::operator=(hasher256 const&) & = default;
+#endif
+
+#if defined TORRENT_USE_LIBCRYPTO
+	hasher256::hasher256(hasher256&& h) noexcept
+	{
+		std::swap(m_context, h.m_context);
+	}
+
+	hasher256& hasher256::operator=(hasher256&& h) & noexcept
+	{
+		if (this == &h) return *this;
+		std::swap(m_context, h.m_context);
+		return *this;
+	}
+#else
+	hasher256::hasher256(hasher256&&) noexcept = default;
+	hasher256& hasher256::operator=(hasher256&&) & noexcept = default;
 #endif
 
 	hasher256& hasher256::update(char const* data, int len)
@@ -213,6 +294,9 @@ TORRENT_CRYPTO_NAMESPACE
 
 	hasher256& hasher256::update(span<char const> data)
 	{
+#ifdef TORRENT_SIMULATE_SLOW_HASH
+		std::this_thread::sleep_for(milliseconds(10 + data.size() / 10));
+#endif
 		TORRENT_ASSERT(!data.empty());
 #ifdef TORRENT_USE_LIBGCRYPT
 		gcry_md_write(m_context, data.data(), data.size());
@@ -223,10 +307,10 @@ TORRENT_CRYPTO_NAMESPACE
 #elif TORRENT_USE_CRYPTOAPI_SHA_512
 		m_context.update(data);
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA256_Update(&m_context, reinterpret_cast<unsigned char const*>(data.data())
+		EVP_DigestUpdate(m_context, reinterpret_cast<unsigned char const*>(data.data())
 			, static_cast<std::size_t>(data.size()));
 #else
-		SHA256_update(m_context, reinterpret_cast<unsigned char const*>(data.data())
+		aux::SHA256_update(m_context, reinterpret_cast<unsigned char const*>(data.data())
 			, static_cast<std::size_t>(data.size()));
 #endif
 		return *this;
@@ -245,9 +329,9 @@ TORRENT_CRYPTO_NAMESPACE
 #elif TORRENT_USE_CRYPTOAPI_SHA_512
 		m_context.get_hash(digest.data(), digest.size());
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA256_Final(reinterpret_cast<unsigned char*>(digest.data()), &m_context);
+		EVP_DigestFinal_ex(m_context, reinterpret_cast<unsigned char*>(digest.data()), nullptr);
 #else
-		SHA256_final(reinterpret_cast<unsigned char*>(digest.data()), m_context);
+		aux::SHA256_final(reinterpret_cast<unsigned char*>(digest.data()), m_context);
 #endif
 		return digest;
 	}
@@ -263,9 +347,9 @@ TORRENT_CRYPTO_NAMESPACE
 #elif TORRENT_USE_CRYPTOAPI_SHA_512
 		m_context.reset();
 #elif defined TORRENT_USE_LIBCRYPTO
-		SHA256_Init(&m_context);
+		EVP_DigestInit_ex(m_context, sha256_md(), nullptr);
 #else
-		SHA256_init(m_context);
+		aux::SHA256_init(m_context);
 #endif
 	}
 
@@ -273,11 +357,11 @@ TORRENT_CRYPTO_NAMESPACE
 	{
 #if defined TORRENT_USE_LIBGCRYPT
 		gcry_md_close(m_context);
+#elif defined TORRENT_USE_LIBCRYPTO
+		if (m_context) EVP_MD_CTX_free(m_context);
 #endif
 	}
 
 TORRENT_CRYPTO_NAMESPACE_END
-
-#include "libtorrent/aux_/disable_warnings_pop.hpp"
 
 }

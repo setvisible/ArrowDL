@@ -5,31 +5,8 @@ Copyright (c) 2016-2017, 2019, Steven Siloti
 Copyright (c) 2018, Alden Torres
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_ERROR_CODE_HPP_INCLUDED
@@ -47,10 +24,11 @@ POSSIBILITY OF SUCH DAMAGE.
 namespace libtorrent {
 
 namespace errors {
-	// libtorrent uses boost.system's ``error_code`` class to represent
-	// errors. libtorrent has its own error category
-	// libtorrent_category() with the error codes defined by
-	// error_code_enum.
+// libtorrent uses boost.system's ``error_code`` class to represent
+// errors. libtorrent has its own error category
+// libtorrent_category() with the error codes defined by
+// error_code_enum.
+// clang-format off
 	enum error_code_enum
 	{
 		// Not an error
@@ -389,8 +367,17 @@ namespace errors {
 		// specifying the flag to only save when there's anything new to save
 		// (torrent_handle::only_if_modified) and there wasn't anything changed.
 		resume_data_not_modified,
+
 		// the save_path in add_torrent_params is not valid
 		invalid_save_path,
+
+		// The torrent contained too many duplicate filenames, exceeding the
+		// configured limit.
+		too_many_duplicate_filenames,
+
+		// A file on disk is a symlink where the torrent declares a regular
+		// file, or vice versa, so it's not safe to assume ownership of it
+		mismatching_file_type,
 
 
 		// The HTTP header was not correctly formatted
@@ -401,7 +388,6 @@ namespace errors {
 		// The HTTP response was encoded with gzip or deflate but
 		// decompressing it failed
 		http_failed_decompress,
-
 
 
 		// The URL specified an i2p address, but no i2p router is configured
@@ -477,6 +463,16 @@ namespace errors {
 		torrent_inconsistent_hashes,
 		// a file in the v2 metadata has the pad attribute set
 		torrent_invalid_pad_file,
+		// the directory structure of files in the torrent exceeds the
+		// configured maximum depth (see load_torrent_limits)
+		torrent_directory_too_deep,
+
+		// the requested piece has not been written to the part file
+		partfile_missing_piece,
+
+		// two files in the v2 metadata have the same root hash but different
+		// sizes
+		torrent_inconsistent_file_roots,
 
 		// the number of error codes
 		error_code_max
@@ -504,6 +500,8 @@ namespace errors {
 		bad_gateway = 502,
 		service_unavailable = 503
 	};
+
+	// clang-format on
 
 	// hidden
 	TORRENT_EXPORT boost::system::error_code make_error_code(error_code_enum e);

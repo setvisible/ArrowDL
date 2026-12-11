@@ -1,35 +1,12 @@
 /*
 
-Copyright (c) 2013-2019, Arvid Norberg
+Copyright (c) 2013-2021, Arvid Norberg
 Copyright (c) 2015-2016, Steven Siloti
 Copyright (c) 2016-2017, Alden Torres
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include <libtorrent/hasher.hpp>
@@ -64,15 +41,23 @@ namespace {
 		char* ptr = out.data();
 
 		auto left = out.size() - (ptr - out.data());
+		// snprintf returns the number of characters it would have written had
+		// there been room, which may exceed "left". Clamp the advance so ptr
+		// never moves past the end of "out"; otherwise "left" goes negative and
+		// the std::min below hands std::copy a negative count.
 		if (!salt.empty())
 		{
-			ptr += std::snprintf(ptr, static_cast<std::size_t>(left), "4:salt%d:", int(salt.size()));
+			int const n =
+				std::snprintf(ptr, static_cast<std::size_t>(left), "4:salt%d:", int(salt.size()));
+			ptr += std::min<std::ptrdiff_t>(n, left);
 			left = out.size() - (ptr - out.data());
 			std::copy(salt.begin(), salt.begin() + std::min(salt.size(), left), ptr);
 			ptr += std::min(salt.size(), left);
 			left = out.size() - (ptr - out.data());
 		}
-		ptr += std::snprintf(ptr, static_cast<std::size_t>(left), "3:seqi%" PRId64 "e1:v", seq.value);
+		int const n =
+			std::snprintf(ptr, static_cast<std::size_t>(left), "3:seqi%" PRId64 "e1:v", seq.value);
+		ptr += std::min<std::ptrdiff_t>(n, left);
 		left = out.size() - (ptr - out.data());
 		std::copy(v.begin(), v.begin() + std::min(v.size(), left), ptr);
 		ptr += std::min(v.size(), left);
@@ -103,6 +88,11 @@ bool verify_mutable_item(
 	, public_key const& pk
 	, signature const& sig)
 {
+	// the BEP44 salt is capped at 64 bytes. a larger salt can never be part of
+	// a valid item, so fail validation rather than hand canonical_string an
+	// input that doesn't fit its buffer.
+	if (salt.size() > 64) return false;
+
 	char str[1200];
 	int len = canonical_string(v, seq, salt, str);
 

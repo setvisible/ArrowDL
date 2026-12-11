@@ -1,37 +1,14 @@
 /*
 
 Copyright (c) 2015-2020, 2022, Arvid Norberg
-Copyright (c) 2016-2017, 2019, Alden Torres
+Copyright (c) 2016-2017, 2019-2020, Alden Torres
 Copyright (c) 2016-2017, Andrei Kurushin
 Copyright (c) 2016-2017, Steven Siloti
 Copyright (c) 2017, Pavel Pimenov
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/bdecode.hpp"
@@ -46,6 +23,13 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #ifndef BOOST_SYSTEM_NOEXCEPT
 #define BOOST_SYSTEM_NOEXCEPT throw()
+#endif
+
+#ifdef __clang__
+// disable these warnings until this class is re-worked in a way clang likes
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
 #endif
 
 namespace libtorrent {
@@ -288,7 +272,7 @@ namespace aux {
 
 		// otherwise, return a reference to this node, but without
 		// being an owning root node
-		return bdecode_node(&m_tokens[0], m_buffer, m_buffer_size, m_token_idx);
+		return {&m_tokens[0], m_buffer, m_buffer_size, m_token_idx};
 	}
 
 	void bdecode_node::clear()
@@ -459,7 +443,7 @@ namespace aux {
 		m_last_token = token;
 		m_last_index = i;
 
-		return bdecode_node(tokens, m_buffer, m_buffer_size, token);
+		return {tokens, m_buffer, m_buffer_size, token};
 	}
 
 	string_view bdecode_node::list_string_value_at(int i
@@ -562,9 +546,7 @@ namespace aux {
 
 	std::pair<string_view, bdecode_node> bdecode_node::dict_at(int const i) const
 	{
-		bdecode_node key;
-		bdecode_node value;
-		std::tie(key, value) = dict_at_node(i);
+		auto const [key, value] = dict_at_node(i);
 		return {key.string_value(), value};
 	}
 
@@ -629,7 +611,7 @@ namespace aux {
 				token += t.next_item;
 				TORRENT_ASSERT(tokens[token].type != bdecode_token::end);
 
-				return bdecode_node(tokens, m_buffer, m_buffer_size, token);
+				return {tokens, m_buffer, m_buffer_size, token};
 			}
 
 			// skip key
@@ -640,7 +622,7 @@ namespace aux {
 			token += tokens[token].next_item;
 		}
 
-		return bdecode_node();
+		return {};
 	}
 
 	bdecode_node bdecode_node::dict_find_list(string_view key) const
@@ -648,7 +630,8 @@ namespace aux {
 		bdecode_node ret = dict_find(key);
 		if (ret.type() == bdecode_node::list_t)
 			return ret;
-		return bdecode_node();
+		ret.clear();
+		return ret;
 	}
 
 	bdecode_node bdecode_node::dict_find_dict(string_view key) const
@@ -656,7 +639,8 @@ namespace aux {
 		bdecode_node ret = dict_find(key);
 		if (ret.type() == bdecode_node::dict_t)
 			return ret;
-		return bdecode_node();
+		ret.clear();
+		return ret;
 	}
 
 	bdecode_node bdecode_node::dict_find_string(string_view key) const
@@ -664,7 +648,8 @@ namespace aux {
 		bdecode_node ret = dict_find(key);
 		if (ret.type() == bdecode_node::string_t)
 			return ret;
-		return bdecode_node();
+		ret.clear();
+		return ret;
 	}
 
 	bdecode_node bdecode_node::dict_find_int(string_view key) const
@@ -672,7 +657,8 @@ namespace aux {
 		bdecode_node ret = dict_find(key);
 		if (ret.type() == bdecode_node::int_t)
 			return ret;
-		return bdecode_node();
+		ret.clear();
+		return ret;
 	}
 
 	string_view bdecode_node::dict_find_string_value(string_view key
@@ -720,14 +706,15 @@ namespace aux {
 		TORRENT_ASSERT(t.type == bdecode_token::string
 			|| t.type == bdecode_token::long_string);
 
-		return string_view(m_buffer + t.offset + t.start_offset(), size);
+		return {m_buffer + t.offset + t.start_offset(), size};
 	}
 
 	std::ptrdiff_t bdecode_node::string_offset() const
 	{
 		TORRENT_ASSERT(type() == string_t);
 		bdecode_token const& t = m_root_tokens[m_token_idx];
-		TORRENT_ASSERT(t.type == bdecode_token::string);
+		TORRENT_ASSERT(t.type == bdecode_token::string
+			|| t.type == bdecode_token::long_string);
 		return t.offset + t.start_offset();
 	}
 
@@ -868,7 +855,7 @@ namespace aux {
 					// we push it into the stack so that we know where to fill
 					// in the next_node field once we pop this node off the stack.
 					// i.e. get to the node following the dictionary in the buffer
-					ret.m_tokens.push_back({start - orig_start, bdecode_token::dict});
+					ret.m_tokens.emplace_back(start - orig_start, bdecode_token::dict);
 					++start;
 					break;
 				case 'l':
@@ -876,7 +863,7 @@ namespace aux {
 					// we push it into the stack so that we know where to fill
 					// in the next_node field once we pop this node off the stack.
 					// i.e. get to the node following the list in the buffer
-					ret.m_tokens.push_back({start - orig_start, bdecode_token::list});
+					ret.m_tokens.emplace_back(start - orig_start, bdecode_token::list);
 					++start;
 					break;
 				case 'i':
@@ -894,8 +881,8 @@ namespace aux {
 						start = int_start;
 						TORRENT_FAIL_BDECODE(e);
 					}
-					ret.m_tokens.push_back({int_start - orig_start
-						, 1, bdecode_token::integer, 1});
+					ret.m_tokens.emplace_back(int_start - orig_start
+						, 1, bdecode_token::integer, 1);
 					TORRENT_ASSERT(*start == 'e');
 
 					// skip 'e'
@@ -918,7 +905,7 @@ namespace aux {
 					}
 
 					// insert the end-of-sequence token
-					ret.m_tokens.push_back({start - orig_start, 1, bdecode_token::end});
+					ret.m_tokens.emplace_back(start - orig_start, 1, bdecode_token::end);
 
 					// and back-patch the start of this sequence with the offset
 					// to the next token we'll insert
@@ -975,8 +962,8 @@ namespace aux {
 					if (header > aux::bdecode_token::long_string_max_header)
 						TORRENT_FAIL_BDECODE(bdecode_errors::limit_exceeded);
 
-					ret.m_tokens.push_back({str_start - orig_start
-						, 1, bdecode_token::string, std::uint32_t(header)});
+					ret.m_tokens.emplace_back(str_start - orig_start
+						, 1, bdecode_token::string, std::uint32_t(header));
 					start += len;
 					break;
 				}
@@ -1009,17 +996,17 @@ done:
 				&& stack[sp].state == 1)
 			{
 				// insert an empty dictionary as the value
-				ret.m_tokens.push_back({start - orig_start, 2, bdecode_token::dict});
-				ret.m_tokens.push_back({start - orig_start, bdecode_token::end});
+				ret.m_tokens.emplace_back(start - orig_start, 2, bdecode_token::dict);
+				ret.m_tokens.emplace_back(start - orig_start, bdecode_token::end);
 			}
 
 			int const top = stack[sp].token;
 			TORRENT_ASSERT(int(ret.m_tokens.size()) - top <= bdecode_token::max_next_item);
 			ret.m_tokens[std::size_t(top)].next_item = std::uint32_t(int(ret.m_tokens.size()) - top);
-			ret.m_tokens.push_back({start - orig_start, 1, bdecode_token::end});
+			ret.m_tokens.emplace_back(start - orig_start, 1, bdecode_token::end);
 		}
 
-		ret.m_tokens.push_back({start - orig_start, 0, bdecode_token::end});
+		ret.m_tokens.emplace_back(start - orig_start, 0, bdecode_token::end);
 
 		ret.m_token_idx = 0;
 		ret.m_buffer = orig_start;
@@ -1134,12 +1121,15 @@ done:
 		std::string ret;
 		switch (e.type())
 		{
-			case bdecode_node::none_t: return "none";
+			case bdecode_node::none_t:
+			{
+				ret = "none";
+				return ret;
+			}
 			case bdecode_node::int_t:
 			{
-				char str[100];
-				std::snprintf(str, sizeof(str), "%" PRId64, e.int_value());
-				return str;
+				ret = std::to_string(e.int_value());
+				return ret;
 			}
 			case bdecode_node::string_t:
 			{
@@ -1185,3 +1175,7 @@ done:
 		return ret;
 	}
 }
+
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif

@@ -4,31 +4,8 @@ Copyright (c) 2010-2012, 2014, 2016-2017, 2019-2020, Arvid Norberg
 Copyright (c) 2017, Alden Torres
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/aux_/packet_buffer.hpp"
@@ -40,6 +17,20 @@ namespace aux {
 
 	bool compare_less_wrap(std::uint32_t lhs, std::uint32_t rhs
 		, std::uint32_t mask);
+
+	namespace {
+
+		constexpr packet_buffer::index_type index_mask = 0xffff;
+
+		bool is_in_range(packet_buffer::index_type const idx,
+			packet_buffer::index_type const first,
+			packet_buffer::index_type const capacity)
+		{
+			TORRENT_ASSERT_VAL(idx <= index_mask, idx);
+			return ((idx - first) & index_mask) < capacity;
+		}
+
+	}
 
 #if TORRENT_USE_INVARIANT_CHECKS
 	void packet_buffer::check_invariant() const
@@ -53,6 +44,38 @@ namespace aux {
 	}
 #endif
 
+	void packet_buffer::grow_to_include(index_type idx)
+	{
+		if (compare_less_wrap(idx, m_first, 0xffff))
+		{
+			// Index comes before m_first. If we have room, we can simply
+			// adjust m_first backward.
+
+			std::uint32_t free_space = 0;
+
+			for (index_type i = (m_first - 1) & (m_capacity - 1); i != (m_first & (m_capacity - 1));
+				 i = (i - 1) & (m_capacity - 1))
+			{
+				if (m_storage[i & (m_capacity - 1)])
+					break;
+				++free_space;
+			}
+
+			if (((m_first - idx) & 0xffff) > free_space)
+				reserve(((m_first - idx) & 0xffff) + m_capacity - free_space);
+
+			m_first = idx;
+		}
+		else
+		{
+			// idx is beyond the current window; grow forward to include it.
+			// (idx - m_first) & 0xffff is the wrapped distance to idx, which
+			// stays correct even once m_first + m_capacity overflows past
+			// 0xffff.
+			reserve(((idx - m_first) & 0xffff) + 1);
+		}
+	}
+
 	packet_ptr packet_buffer::insert(index_type idx, packet_ptr value)
 	{
 		INVARIANT_CHECK;
@@ -65,38 +88,8 @@ namespace aux {
 
 		if (m_size != 0)
 		{
-			if (compare_less_wrap(idx, m_first, 0xffff))
-			{
-				// Index comes before m_first. If we have room, we can simply
-				// adjust m_first backward.
-
-				std::uint32_t free_space = 0;
-
-				for (index_type i = (m_first - 1) & (m_capacity - 1);
-						i != (m_first & (m_capacity - 1)); i = (i - 1) & (m_capacity - 1))
-				{
-					if (m_storage[i & (m_capacity - 1)])
-						break;
-					++free_space;
-				}
-
-				if (((m_first - idx) & 0xffff) > free_space)
-					reserve(((m_first - idx) & 0xffff) + m_capacity - free_space);
-
-				m_first = idx;
-			}
-			else if (idx >= m_first + m_capacity)
-			{
-				reserve(idx - m_first + 1);
-			}
-			else if (idx < m_first)
-			{
-				// We have wrapped.
-				if (idx >= ((m_first + m_capacity) & 0xffff) && m_capacity < 0xffff)
-				{
-					reserve(m_capacity + (idx + 1 - ((m_first + m_capacity) & 0xffff)));
-				}
-			}
+			if (!is_in_range(idx, m_first, m_capacity))
+				grow_to_include(idx);
 			if (compare_less_wrap(m_last, (idx + 1) & 0xffff, 0xffff))
 				m_last = (idx + 1) & 0xffff;
 		}
@@ -123,10 +116,7 @@ namespace aux {
 	packet* packet_buffer::at(index_type idx) const
 	{
 		INVARIANT_CHECK;
-		if (idx >= m_first + m_capacity)
-			return nullptr;
-
-		if (compare_less_wrap(idx, m_first, 0xffff))
+		if (!is_in_range(idx, m_first, m_capacity))
 			return nullptr;
 
 		std::size_t const mask = m_capacity - 1;
@@ -142,7 +132,7 @@ namespace aux {
 		while (new_size < size)
 			new_size <<= 1;
 
-		aux::unique_ptr<packet_ptr[], index_type> new_storage(new packet_ptr[new_size]);
+		auto new_storage = aux::make_unique<packet_ptr[], index_type>(new_size);
 
 		for (index_type i = m_first; i < (m_first + m_capacity); ++i)
 			new_storage[i & (new_size - 1)] = std::move(m_storage[i & (m_capacity - 1)]);
@@ -154,12 +144,8 @@ namespace aux {
 	packet_ptr packet_buffer::remove(index_type idx)
 	{
 		INVARIANT_CHECK;
-		// TODO: use compare_less_wrap for this comparison as well
-		if (idx >= m_first + m_capacity)
-			return packet_ptr();
-
-		if (compare_less_wrap(idx, m_first, 0xffff))
-			return packet_ptr();
+		if (!is_in_range(idx, m_first, m_capacity))
+			return {};
 
 		std::size_t const mask = m_capacity - 1;
 		packet_ptr old_value = std::move(m_storage[idx & mask]);

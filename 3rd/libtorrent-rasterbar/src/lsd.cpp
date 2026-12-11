@@ -1,35 +1,12 @@
 /*
 
-Copyright (c) 2007-2012, 2014-2020, Arvid Norberg
-Copyright (c) 2016-2017, Alden Torres
+Copyright (c) 2007-2012, 2014-2022, Arvid Norberg
+Copyright (c) 2016-2017, 2020-2021, Alden Torres
 Copyright (c) 2016, Pavel Pimenov
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include <cstdlib>
@@ -37,15 +14,15 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <functional>
 #include <cstdio> // for vsnprintf
 
-#include "libtorrent/lsd.hpp"
+#include "libtorrent/aux_/lsd.hpp"
 #include "libtorrent/time.hpp"
-#include "libtorrent/random.hpp"
-#include "libtorrent/http_parser.hpp"
-#include "libtorrent/socket_io.hpp" // for print_address
-#include "libtorrent/debug.hpp"
+#include "libtorrent/aux_/random.hpp"
+#include "libtorrent/aux_/http_parser.hpp"
+#include "libtorrent/aux_/socket_io.hpp" // for print_address
+#include "libtorrent/aux_/debug.hpp"
 #include "libtorrent/hex.hpp" // to_hex, from_hex
 #include "libtorrent/aux_/numeric_cast.hpp"
-#include "libtorrent/enum_net.hpp"
+#include "libtorrent/aux_/enum_net.hpp"
 #include "libtorrent/aux_/scope_end.hpp"
 
 #include "libtorrent/aux_/disable_warnings_push.hpp"
@@ -54,12 +31,12 @@ POSSIBILITY OF SUCH DAMAGE.
 
 using namespace std::placeholders;
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 namespace {
 
 int render_lsd_packet(char* dst, int const len, int const listen_port
-	, char const* info_hash_hex, int const cookie, char const* host)
+	, char const* info_hash_hex, std::uint32_t const cookie, char const* host)
 {
 	TORRENT_ASSERT(len > 0);
 	return std::snprintf(dst, aux::numeric_cast<std::size_t>(len),
@@ -79,7 +56,7 @@ lsd::lsd(io_context& ios, aux::lsd_callback& cb
 	, m_netmask(netmask)
 	, m_socket(ios)
 	, m_broadcast_timer(ios)
-	, m_cookie((random(0x7fffffff) ^ std::uintptr_t(this)) & 0x7fffffff)
+	, m_cookie((aux::random(0x7fffffff) ^ std::uintptr_t(this)) & 0x7fffffff)
 {
 }
 
@@ -120,6 +97,8 @@ void lsd::start(error_code& ec)
 	if (ec) return;
 
 	m_socket.bind(udp::endpoint(v4 ? address(address_v4::any()) : address(address_v6::any()), lsd_port), ec);
+	if (ec) return;
+	m_socket.non_blocking(true, ec);
 	if (ec) return;
 	if (v4)
 		m_socket.set_option(join_group(lsd_multicast_addr4, m_listen_address.to_v4()), ec);
@@ -169,15 +148,20 @@ void lsd::announce_impl(sha1_hash const& ih, int const listen_port
 			, lsd_port);
 
 #ifndef TORRENT_DISABLE_LOGGING
-		debug_log("==> LSD: ih: %s port: %u [iface: %s]", aux::to_hex(ih).c_str()
+		debug_log("==> LSD: ih: %s port: %d [iface: %s]", aux::to_hex(ih).c_str()
 			, listen_port, m_listen_address.to_string().c_str());
 #endif
+
+		if (msg_len < 0)
+			return;
 
 		m_socket.send_to(boost::asio::buffer(msg, static_cast<std::size_t>(msg_len))
 			, to, {}, ec);
 		if (ec)
 		{
-			m_disabled = true;
+			bool const dropped =
+				ec == boost::asio::error::would_block || ec == boost::asio::error::try_again;
+			if (!dropped) m_disabled = true;
 #ifndef TORRENT_DISABLE_LOGGING
 			if (should_log())
 			{
@@ -229,7 +213,12 @@ void lsd::on_announce(error_code const& ec, std::size_t len)
 			, std::bind(&lsd::on_announce, self(), _1, _2));
 	});
 
-	if (!match_addr_mask(from.address(), m_listen_address, m_netmask))
+	process_packet(span<char const>{m_buffer.data(), std::ptrdiff_t(len)}, from);
+}
+
+void lsd::process_packet(span<char const> packet, udp::endpoint const& from)
+{
+	if (!aux::match_addr_mask(from.address(), m_listen_address, m_netmask))
 	{
 		// we don't care about this network. Ignore this packet
 #ifndef TORRENT_DISABLE_LOGGING
@@ -239,10 +228,10 @@ void lsd::on_announce(error_code const& ec, std::size_t len)
 		return;
 	}
 
-	http_parser p;
+	aux::http_parser p;
 
 	bool error = false;
-	p.incoming(span<char const>{m_buffer.data(), std::ptrdiff_t(len)}, error);
+	p.incoming(packet, error);
 
 	if (!p.header_finished() || error)
 	{
@@ -285,7 +274,7 @@ void lsd::on_announce(error_code const& ec, std::size_t len)
 	{
 		// we expect it to be hexadecimal
 		// if it isn't, it's not our cookie anyway
-		long const cookie = std::strtol(cookie_iter->second.c_str(), nullptr, 16);
+		unsigned long const cookie = std::strtoul(cookie_iter->second.c_str(), nullptr, 16);
 		if (cookie == m_cookie)
 		{
 #ifndef TORRENT_DISABLE_LOGGING
@@ -318,7 +307,7 @@ void lsd::on_announce(error_code const& ec, std::size_t len)
 			if (should_log())
 			{
 				debug_log("<== LSD: %s:%d ih: %s"
-					, print_address(from.address()).c_str()
+					, aux::print_address(from.address()).c_str()
 					, int(port), ih_str.c_str());
 			}
 #endif
@@ -336,4 +325,4 @@ void lsd::close()
 	m_disabled = true;
 }
 
-} // libtorrent namespace
+} // libtorrent::aux namespace

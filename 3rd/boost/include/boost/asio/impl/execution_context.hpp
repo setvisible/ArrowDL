@@ -2,7 +2,7 @@
 // impl/execution_context.hpp
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~
 //
-// Copyright (c) 2003-2021 Christopher M. Kohlhoff (chris at kohlhoff dot com)
+// Copyright (c) 2003-2026 Christopher M. Kohlhoff (chris at kohlhoff dot com)
 //
 // Distributed under the Boost Software License, Version 1.0. (See accompanying
 // file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
@@ -15,14 +15,84 @@
 # pragma once
 #endif // defined(_MSC_VER) && (_MSC_VER >= 1200)
 
+#include <cstring>
 #include <boost/asio/detail/handler_type_requirements.hpp>
-#include <boost/asio/detail/scoped_ptr.hpp>
+#include <boost/asio/detail/memory.hpp>
 #include <boost/asio/detail/service_registry.hpp>
+#include <boost/asio/detail/throw_exception.hpp>
 
 #include <boost/asio/detail/push_options.hpp>
 
 namespace boost {
 namespace asio {
+BOOST_ASIO_INLINE_NAMESPACE_BEGIN
+
+template <typename Allocator>
+execution_context::execution_context(allocator_arg_t, const Allocator& a)
+  : execution_context(detail::allocate_object<allocator_impl<Allocator>>(a, a))
+{
+}
+
+template <typename Allocator>
+execution_context::execution_context(allocator_arg_t, const Allocator& a,
+    const service_maker& initial_services)
+  : execution_context(detail::allocate_object<allocator_impl<Allocator>>(a, a),
+      initial_services)
+{
+}
+
+inline execution_context::auto_allocator_ptr::~auto_allocator_ptr()
+{
+  ptr_->destroy();
+}
+
+template <typename Allocator>
+void execution_context::allocator_impl<Allocator>::destroy()
+{
+  detail::deallocate_object(allocator_, this);
+}
+
+template <typename Allocator>
+void* execution_context::allocator_impl<Allocator>::allocate(
+    std::size_t size, std::size_t align)
+{
+  typename std::allocator_traits<Allocator>::template
+    rebind_alloc<unsigned char> alloc(allocator_);
+
+  std::size_t space = size + align - 1;
+  unsigned char* base = std::allocator_traits<decltype(alloc)>::allocate(
+      alloc, space + sizeof(std::ptrdiff_t));
+
+  void* p = base;
+  if (detail::align(align, size, p, space))
+  {
+    std::ptrdiff_t off = static_cast<unsigned char*>(p) - base;
+    std::memcpy(static_cast<unsigned char*>(p) + size, &off, sizeof(off));
+    return p;
+  }
+
+  std::bad_alloc ex;
+  boost::asio::detail::throw_exception(ex);
+  return 0;
+}
+
+template <typename Allocator>
+void execution_context::allocator_impl<Allocator>::deallocate(
+    void* ptr, std::size_t size, std::size_t align)
+{
+  if (ptr)
+  {
+    typename std::allocator_traits<Allocator>::template
+      rebind_alloc<unsigned char> alloc(allocator_);
+
+    std::ptrdiff_t off;
+    std::memcpy(&off, static_cast<unsigned char*>(ptr) + size, sizeof(off));
+    unsigned char* base = static_cast<unsigned char*>(ptr) - off;
+
+    std::allocator_traits<decltype(alloc)>::deallocate(
+        alloc, base, size + align - 1 + sizeof(std::ptrdiff_t));
+  }
+}
 
 #if !defined(GENERATING_DOCUMENTATION)
 
@@ -35,50 +105,18 @@ inline Service& use_service(execution_context& e)
   return e.service_registry_->template use_service<Service>();
 }
 
-#if defined(BOOST_ASIO_HAS_VARIADIC_TEMPLATES)
-
 template <typename Service, typename... Args>
-Service& make_service(execution_context& e, BOOST_ASIO_MOVE_ARG(Args)... args)
+Service& make_service(execution_context& e, Args&&... args)
 {
-  detail::scoped_ptr<Service> svc(
-      new Service(e, BOOST_ASIO_MOVE_CAST(Args)(args)...));
-  e.service_registry_->template add_service<Service>(svc.get());
-  Service& result = *svc;
-  svc.release();
-  return result;
+  // Check that Service meets the necessary type requirements.
+  (void)static_cast<execution_context::service*>(static_cast<Service*>(0));
+
+  return e.service_registry_->template make_service<Service>(
+      static_cast<Args&&>(args)...);
 }
 
-#else // defined(BOOST_ASIO_HAS_VARIADIC_TEMPLATES)
-
 template <typename Service>
-Service& make_service(execution_context& e)
-{
-  detail::scoped_ptr<Service> svc(new Service(e));
-  e.service_registry_->template add_service<Service>(svc.get());
-  Service& result = *svc;
-  svc.release();
-  return result;
-}
-
-#define BOOST_ASIO_PRIVATE_MAKE_SERVICE_DEF(n) \
-  template <typename Service, BOOST_ASIO_VARIADIC_TPARAMS(n)> \
-  Service& make_service(execution_context& e, \
-      BOOST_ASIO_VARIADIC_MOVE_PARAMS(n)) \
-  { \
-    detail::scoped_ptr<Service> svc( \
-        new Service(e, BOOST_ASIO_VARIADIC_MOVE_ARGS(n))); \
-    e.service_registry_->template add_service<Service>(svc.get()); \
-    Service& result = *svc; \
-    svc.release(); \
-    return result; \
-  } \
-  /**/
-  BOOST_ASIO_VARIADIC_GENERATE(BOOST_ASIO_PRIVATE_MAKE_SERVICE_DEF)
-#undef BOOST_ASIO_PRIVATE_MAKE_SERVICE_DEF
-
-#endif // defined(BOOST_ASIO_HAS_VARIADIC_TEMPLATES)
-
-template <typename Service>
+BOOST_ASIO_DEPRECATED_MSG("Use make_service()")
 inline void add_service(execution_context& e, Service* svc)
 {
   // Check that Service meets the necessary type requirements.
@@ -103,6 +141,7 @@ inline execution_context& execution_context::service::context()
   return owner_;
 }
 
+BOOST_ASIO_INLINE_NAMESPACE_END
 } // namespace asio
 } // namespace boost
 

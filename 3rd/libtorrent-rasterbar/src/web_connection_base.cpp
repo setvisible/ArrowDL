@@ -1,37 +1,14 @@
 /*
 
 Copyright (c) 2010, 2013-2017, 2019-2021, Arvid Norberg
-Copyright (c) 2016, 2019, Alden Torres
 Copyright (c) 2016, Andrei Kurushin
 Copyright (c) 2017, Steven Siloti
+Copyright (c) 2019-2021, Alden Torres
 Copyright (c) 2020, Paul-Louis Ageneau
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/config.hpp"
@@ -39,22 +16,24 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <limits>
 #include <cstdlib>
 
-#include "libtorrent/web_connection_base.hpp"
+#include "libtorrent/aux_/web_connection_base.hpp"
 #include "libtorrent/aux_/invariant_check.hpp"
-#include "libtorrent/parse_url.hpp"
+#include "libtorrent/aux_/parse_url.hpp"
+#include "libtorrent/aux_/piece_picker.hpp"
 #include "libtorrent/peer_info.hpp"
+#include "libtorrent/aux_/string_util.hpp"
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	web_connection_base::web_connection_base(
 		peer_connection_args& pack
-		, web_seed_t const& web)
+		, aux::web_seed_t const& web)
 		: peer_connection(pack)
 		, m_first_request(true)
 		, m_ssl(false)
 		, m_external_auth(web.auth)
 		, m_extra_headers(web.extra_headers)
-		, m_parser(http_parser::dont_parse_chunks)
+		, m_parser(aux::http_parser::dont_parse_chunks)
 		, m_body_start(0)
 	{
 		TORRENT_ASSERT(&web.peer_info == pack.peerinfo);
@@ -67,6 +46,10 @@ namespace libtorrent {
 		TORRENT_ASSERT(is_outgoing());
 
 		TORRENT_ASSERT(!m_torrent.lock()->is_upload_only());
+
+		// HTTP requests are expensive, keep requesting large contiguous ranges
+		// even when there are many partial pieces
+		picker_options(piece_picker::ignore_partial_limit);
 
 		// we only want left-over bandwidth
 		// TODO: introduce a web-seed default class which has a low download priority
@@ -118,7 +101,7 @@ namespace libtorrent {
 
 	void web_connection_base::on_connected()
 	{
-		std::shared_ptr<torrent> t = associated_torrent().lock();
+		auto t = associated_torrent().lock();
 		TORRENT_ASSERT(t);
 
 		// it is always possible to request pieces
@@ -131,7 +114,7 @@ namespace libtorrent {
 		, aux::session_settings const& sett, bool const using_proxy) const
 	{
 		request += "Host: ";
-		request += m_host;
+		request += format_host_header(m_host, m_port, m_ssl ? 443 : 80);
 		if ((m_first_request || m_settings.get_bool(settings_pack::always_send_user_agent))
 			&& !m_settings.get_bool(settings_pack::anonymous_mode))
 		{

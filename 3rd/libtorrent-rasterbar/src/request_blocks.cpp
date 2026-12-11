@@ -1,49 +1,28 @@
 /*
 
 Copyright (c) 2014-2021, Arvid Norberg
-Copyright (c) 2016, 2019-2020, Alden Torres
+Copyright (c) 2016, 2019-2021, Alden Torres
+Copyright (c) 2020, Paul-Louis Ageneau
 Copyright (c) 2021, Denis Kuzmenok
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #include "libtorrent/bitfield.hpp"
-#include "libtorrent/peer_connection.hpp"
-#include "libtorrent/torrent.hpp"
+#include "libtorrent/aux_/peer_connection.hpp"
+#include "libtorrent/aux_/torrent.hpp"
 #include "libtorrent/aux_/socket_type.hpp"
 #include "libtorrent/peer_info.hpp" // for peer_info flags
-#include "libtorrent/request_blocks.hpp"
+#include "libtorrent/aux_/request_blocks.hpp"
 #include "libtorrent/aux_/alert_manager.hpp"
 #include "libtorrent/aux_/has_block.hpp"
 
+#include <cstdint>
 #include <vector>
 
-namespace libtorrent {
+namespace libtorrent::aux {
 
 	int source_rank(peer_source_flags_t const source_bitmask)
 	{
@@ -94,7 +73,7 @@ namespace libtorrent {
 #ifndef TORRENT_DISABLE_LOGGING
 		if (c.should_log(peer_log_alert::info))
 		{
-			c.peer_log(peer_log_alert::info, "PIECE_PICKER"
+			c.peer_log(peer_log_alert::info, peer_log_alert::piece_picker
 				, "dlq: %d rqq: %d target: %d req: %d endgame: %d"
 				, int(c.download_queue().size()), int(c.request_queue().size())
 				, desired_queue_size, num_requests, c.endgame());
@@ -113,28 +92,31 @@ namespace libtorrent {
 
 		int prefer_contiguous_blocks = c.prefer_contiguous_blocks();
 
-		if (prefer_contiguous_blocks == 0
-			&& !time_critical_mode
-			&& t.settings().get_int(settings_pack::whole_pieces_threshold) > 0)
+		if (prefer_contiguous_blocks == 0 && !time_critical_mode)
 		{
-			// if our download rate lets us download a whole piece in
-			// "whole_pieces_threshold" seconds, we prefer to pick an entire piece.
-			// If we can download multiple whole pieces, we prefer to download that
-			// many contiguous pieces.
+			int const whole_pieces_threshold =
+				t.settings().get_int(settings_pack::whole_pieces_threshold);
+			if (whole_pieces_threshold > 0)
+			{
+				// if our download rate lets us download a whole piece in
+				// "whole_pieces_threshold" seconds, we prefer to pick an entire piece.
+				// If we can download multiple whole pieces, we prefer to download that
+				// many contiguous pieces.
 
-			// download_rate times the whole piece threshold (seconds) gives the
-			// number of bytes downloaded in one window of that threshold, divided
-			// by the piece size give us the number of (whole) pieces downloaded
-			// in the window.
-			int const contiguous_pieces =
-				std::min(c.statistics().download_payload_rate()
-				* t.settings().get_int(settings_pack::whole_pieces_threshold)
-				, 8 * 1024 * 1024)
-				/ t.torrent_file().piece_length();
+				// download_rate times the whole piece threshold (seconds) gives the
+				// number of bytes downloaded in one window of that threshold, divided
+				// by the piece size give us the number of (whole) pieces downloaded
+				// in the window.
+				std::int64_t const download_window =
+					std::int64_t(c.statistics().download_payload_rate()) * whole_pieces_threshold;
+				int const contiguous_pieces =
+					int(std::min(download_window, std::int64_t(8 * 1024 * 1024))
+						/ t.torrent_file().piece_length());
 
-			int const blocks_per_piece = t.torrent_file().piece_length() / t.block_size();
+				int const blocks_per_piece = t.torrent_file().piece_length() / t.block_size();
 
-			prefer_contiguous_blocks = contiguous_pieces * blocks_per_piece;
+				prefer_contiguous_blocks = contiguous_pieces * blocks_per_piece;
+			}
 		}
 
 		// if we prefer whole pieces, the piece picker will pick at least
@@ -183,10 +165,10 @@ namespace libtorrent {
 		if (t.alerts().should_post<picker_log_alert>()
 			&& !interesting_pieces.empty())
 		{
-			t.alerts().emplace_alert<picker_log_alert>(t.get_handle(), c.remote()
-				, c.pid(), flags, interesting_pieces);
+			t.alerts().emplace_alert<picker_log_alert>(
+				t.get_handle(), c.remote_endpoint(), c.pid(), flags, interesting_pieces);
 		}
-		c.peer_log(peer_log_alert::info, "PIECE_PICKER"
+		c.peer_log(peer_log_alert::info, peer_log_alert::piece_picker
 			, "prefer_contiguous: %d picked: %d"
 			, prefer_contiguous_blocks, int(interesting_pieces.size()));
 #else
@@ -244,7 +226,7 @@ namespace libtorrent {
 				if (j != dq.end()) TORRENT_ASSERT(j->timed_out || j->not_wanted);
 #endif
 #ifndef TORRENT_DISABLE_LOGGING
-				c.peer_log(peer_log_alert::info, "PIECE_PICKER"
+				c.peer_log(peer_log_alert::info, peer_log_alert::piece_picker
 					, "not_picking: %d,%d already in queue"
 					, static_cast<int>(pb.piece_index), pb.block_index);
 #endif

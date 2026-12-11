@@ -17,12 +17,12 @@ file(STRINGS
     BOOST_VERSION_LINE
     REGEX "^#define BOOST_VERSION"
 )
-if(NOT BOOST_VERSION_LINE MATCHES "BOOST_VERSION 107700")
+if(NOT BOOST_VERSION_LINE MATCHES "BOOST_VERSION 109200")
     message(FATAL_ERROR
-        "Expected Boost 1.77.0, found: ${BOOST_VERSION_LINE}"
+        "Expected Boost 1.92.0, found: ${BOOST_VERSION_LINE}"
     )
 endif()
-set(BOOST_VERSION_STR "1.77.0" PARENT_SCOPE)
+set(BOOST_VERSION_STR "1.92.0" PARENT_SCOPE)
 # ---------------------------------------------------------
 
 set(Boost_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/3rd/boost/include/)

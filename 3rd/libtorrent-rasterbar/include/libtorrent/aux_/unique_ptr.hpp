@@ -4,31 +4,8 @@ Copyright (c) 2017, Alden Torres
 Copyright (c) 2018-2020, Arvid Norberg
 All rights reserved.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in
-      the documentation and/or other materials provided with the distribution.
-    * Neither the name of the author nor the names of its
-      contributors may be used to endorse or promote products derived
-      from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
-
+You may use, distribute and modify this code under the terms of the BSD license,
+see LICENSE file.
 */
 
 #ifndef TORRENT_UNIQUE_PTR_HPP
@@ -52,15 +29,43 @@ namespace libtorrent { namespace aux {
 		using underlying_index = typename underlying_index_t<IndexType>::type;
 
 		unique_ptr() = default;
-		explicit unique_ptr(T* arr) : base(arr) {}
 
+#if TORRENT_USE_ASSERTS
+		explicit unique_ptr(T* arr, IndexType const size) : base(arr), m_size(size) {}
+	private:
+		IndexType m_size = 0;
+	public:
+#else
+		explicit unique_ptr(T* arr) : base(arr) {}
+		explicit unique_ptr(base b): base(std::move(b)) {}
+#endif
 		decltype(auto) operator[](IndexType idx) const
 		{
 			TORRENT_ASSERT(idx >= IndexType(0));
+			TORRENT_ASSERT(idx < m_size);
 			return this->base::operator[](std::size_t(static_cast<underlying_index>(idx)));
 		}
+
+		void reset() {
+#if TORRENT_USE_ASSERTS
+			m_size = 0;
+#endif
+			base::reset();
+		}
+		// we can't track array size via a plain reset()
+		void reset(T* arr) = delete;
 	};
 
+	template <typename T, typename IndexType = std::ptrdiff_t>
+	unique_ptr<T, IndexType> make_unique(IndexType const num) {
+		static_assert(std::is_array_v<T>);
+		auto const n = std::size_t(num);
+#if TORRENT_USE_ASSERTS
+		return unique_ptr<T, IndexType>(new std::remove_extent_t<T>[n], IndexType(n));
+#else
+		return unique_ptr<T, IndexType>(new std::remove_extent_t<T>[n]);
+#endif
+	}
 }}
 
 #endif
