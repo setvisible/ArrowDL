@@ -709,9 +709,9 @@ inline void WorkerThread::signalizeDataUpdated(const lt::torrent_handle &handle,
     if (!ti || !ti->is_valid()) {
         // it's a magnet link perhaps, metadata has not have been received yet
         d.metaInfo.error = TorrentError(TorrentError::NoInfoYetError);
+    } else {
+        d.metaInfo = TorrentUtils::toTorrentMetaInfo(handle, params);
     }
-
-    d.metaInfo = TorrentUtils::toTorrentMetaInfo(params);
     emit dataUpdated(d);
 }
 
