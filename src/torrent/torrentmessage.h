@@ -28,6 +28,8 @@
 #include <QtCore/QTime>
 #include <QtNetwork/QHostAddress>
 
+#include "libtorrent/session.hpp"
+
 typedef QString UniqueId;
 
 /******************************************************************************
@@ -131,7 +133,9 @@ public:
     QString fileName = {};
     QString filePath = {};
 
-    QString hash = {}; // unique identifier
+    // BitTorrent v1 / v2
+    // QString v1_hash;       // SHA-1 ou SHA-256 w.r.t. the context
+    QString v2_merkleRoot; // SHA-256
 
     QDateTime modifiedTime = {};
 
@@ -179,7 +183,7 @@ public:
         RemoteInterested,
         RemoteChoked,
         SupportsExtensions,
-        LocalConnection,
+        OutgoingConnection,
         Handshake,
         Connecting,
         //Queued,
@@ -435,17 +439,11 @@ public:
 class TorrentWebSeedMetaInfo
 {
 public:
-    enum Type {
-        UrlSeed,
-        HttpSeed
-    };
-
     auto operator<=>(const TorrentWebSeedMetaInfo&) const = default;
 
     QString url = {};
     QString auth = {};
     QList<QPair<QString, QString> > extraHeaders = {};
-    Type type = UrlSeed;
 };
 
 /******************************************************************************
@@ -532,9 +530,7 @@ public:
     int peersInSwarm = -1; // number of peers in the swarm that do not have  every piece.
     int downloadsInSwarm = -1; // number of times the torrent has been downloaded (not initiated, but the number of times a download has completed).
 
-
-    QList<QString> httpSeeds; // if not empty, this list overrides the ones given in .torrent file
-    QList<QString> urlSeeds; /// \todo unify seeds QLists
+    QList<QString> urlSeeds;
 
     QList<TorrentPeerInfo> defaultPeers = {};
     QList<TorrentPeerInfo> bannedPeers = {};
@@ -555,6 +551,13 @@ struct TorrentData
     auto operator<=>(const TorrentData&) const = default;
 
     UniqueId unique_id = {};
+
+    /// immutable info-dict data: files, pieces, hash, sizes
+    // std::shared_ptr<lt::torrent_info const> ti;
+
+    /// mutable session data: trackers, seeds, comments, dates, DHT
+    lt::add_torrent_params params;
+
     TorrentMetaInfo metaInfo = {};
     TorrentHandleInfo detail = {};
 };

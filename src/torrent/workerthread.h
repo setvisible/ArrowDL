@@ -41,8 +41,8 @@ public:
     bool isEnabled() const;
     void setEnabled(bool enabled);
 
-    lt::torrent_handle addTorrent(lt::add_torrent_params const& params, lt::error_code& ec);
-    void removeTorrent(const lt::torrent_handle& h, lt::remove_flags_t options = {});
+    lt::torrent_handle addTorrent(const lt::add_torrent_params &params, lt::error_code &ec);
+    void removeTorrent(const lt::torrent_handle &h, lt::remove_flags_t options = {});
 
     lt::torrent_handle findTorrent(const UniqueId &uuid) const;
 

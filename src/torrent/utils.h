@@ -29,13 +29,18 @@ public:
     static UniqueId toUniqueId(const lt::sha1_hash &hash);
     static lt::sha1_hash fromUniqueId(const UniqueId &uuid);
 
-    static TorrentInitialMetaInfo toTorrentInitialMetaInfo(std::shared_ptr<lt::torrent_info const> ti);
-    static TorrentMetaInfo toTorrentMetaInfo(const lt::add_torrent_params &params);
+    static TorrentInitialMetaInfo toTorrentInitialMetaInfo(
+        std::shared_ptr<lt::torrent_info const> ti,
+        const libtorrent::torrent_handle &handle,
+        const libtorrent::add_torrent_params &params
+    );
+    static TorrentMetaInfo toTorrentMetaInfo(const lt::torrent_handle &handle, const lt::add_torrent_params &params);
     static TorrentHandleInfo toTorrentHandleInfo(const lt::torrent_handle &handle);
 
     static QString toString(const std::string &str);
-    static QString toString(const lt::string_view &s);
+    static QString toString(const std::string_view &s);
     static QString toString(const lt::sha1_hash &hash);
+    static QString toString(const lt::digest32<256> &hash);
     static QDateTime toDateTime(const std::time_t &time);
 
     static QBitArray toBitArray(const lt::typed_bitfield<lt::piece_index_t> &pieces);

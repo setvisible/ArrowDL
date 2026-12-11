@@ -1,11 +1,11 @@
 <div align="center">
-     
+
 [![ArrowDL](./src/resources/logo/icon64.png)](#readme)
 
 # ArrowDL (Arrow Downloader)
 
 [![Release version](https://img.shields.io/github/v/release/setvisible/arrowdl?style=for-the-badge)](../../releases/latest)
-[![License](https://img.shields.io/github/license/setvisible/arrowdl.svg?style=for-the-badge)](LICENSE) 
+[![License](https://img.shields.io/github/license/setvisible/arrowdl.svg?style=for-the-badge)](LICENSE)
 ![GitHub All Releases](https://img.shields.io/github/downloads/setvisible/ArrowDL/total?style=for-the-badge)
 
 ![Chrome Web Store Users](https://img.shields.io/chrome-web-store/users/modofbhnhlagjmejdbalnijgncppjeio?style=for-the-badge&label=users&logo=google&logoColor=white)
@@ -18,135 +18,172 @@
 
 ## Overview
 
-*ArrowDL* is a standalone download manager for Windows, MacOS and Linux. 
+**ArrowDL (Arrow Downloader)** is a free, open-source download manager for Windows, macOS, and Linux.
 
-It aims to work with latest versions of Mozilla Firefox (powered by *WebExtensions*), and other web browsers (Chrome, Edge, Safari...). 
+It helps you download files, videos, and other web content. It can also collect links from web pages and handle multiple downloads at once.
 
-
-## Development
-
-*ArrowDL* is written in C++ and based on the [Qt](https://www.qt.io/ "https://www.qt.io/") framework.
-
-| master | develop |
-|---------|-----------|
-| [![Built with GitHub Actions](https://github.com/setvisible/ArrowDL/actions/workflows/deployment.yml/badge.svg?style=for-the-badge&branch=master)](https://github.com/setvisible/ArrowDL/actions "Go to GitHub Actions") | [![Built with GitHub Actions](https://github.com/setvisible/arrowdl/actions/workflows/deployment.yml/badge.svg?style=for-the-badge&branch=develop)](https://github.com/setvisible/ArrowDL/actions "Go to GitHub Actions") |
+ArrowDL integrates with modern web browsers through its browser extensions, using the WebExtensions API.
+It supports Mozilla Firefox and other compatible browsers, including Google Chrome and Microsoft Edge.
 
 
 ## Screenshots
 
 <details>
-<summary>Overview</summary>
+<summary>Application overview</summary>
 
 ![ArrowDL](./screenshots/screenshot.png)
 
 </details>
 <details>
-<summary>Video Streams</summary>
+<summary>Video downloads</summary>
 
 ![Video Download](./screenshots/anim_youtube.gif)
 
 </details>
 <details>
-<summary>Webpage Content</summary>
+<summary>Web page content</summary>
 
 ![WebPage](./screenshots/anim_01.gif)
 
 </details>
 <details>
-<summary>Batch of Files</summary>
+<summary>Batch downloads</summary>
 
 ![Batch](./screenshots/anim_02.gif)
 
 </details>
 
-More screenshots on the [Gallery](https://www.arrow-dl.com/screenshots/ "Go to Screenshots page") page.
+See the [Screenshot Gallery](https://www.arrow-dl.com/screenshots/ "Go to Screenshots page") for more images.
 
 
 ## Installation
 
-Go to [Download](https://www.arrow-dl.com/download/) page to install the application for your operating system.
+Visit the [Download](https://www.arrow-dl.com/download/) page to find the appropriate version for your operating system.
 
-Rem: *Native-Client* is an alternative to *ArrowDL*. Click [here](NativeClient.md "NativeClient.md") for more information.
+### Windows: Chocolatey
 
-On Windows, you can also use the [Chocolatey package](https://community.chocolatey.org/packages/arrowdl) to handle the installation/updates:
+You can also install and update ArrowDL using [Chocolatey package](https://community.chocolatey.org/packages/arrowdl):
+
 ```powershell
 choco install arrowdl
 ```
 
+### Native Client
+
+The Native Client is an alternative way to integrate ArrowDL with web browsers.
+
+See [NativeClient.md](NativeClient.md "NativeClient.md") for more information.
+
+
 ## Usage
 
-Go to [Tutorial](https://www.arrow-dl.com/tutorial/) page.
+Visit the [Tutorial](https://www.arrow-dl.com/tutorial/) for instructions and examples.
+
 
 ## Under the hood
 
-*ArrowDL* is a standalone application, embedding its own web engine. That is, it aims to be free and independent, and not rely on any third-party Web Browser technology.
+ArrowDL is a standalone application with its own web content processing engine.
+It does not depend on an external web browser to retrieve and parse web pages.
 
-The internal web engine is currently:
+Depending on the build configuration, ArrowDL uses one of the following engines:
 
-* [Google Gumbo Parser](https://github.com/google/gumbo-parser "https://github.com/google/gumbo-parser"), for the **MinGW** and **GNU** versions. 
+* [Google Gumbo Parser](https://github.com/google/gumbo-parser "https://github.com/google/gumbo-parser") - used in MinGW and GNU builds.
 
-     Gumbo is a small pure-C HTML5 parser (but doesn't parse Javascript)
-
-* [Chromium](https://fr.wikipedia.org/wiki/Chromium "https://fr.wikipedia.org/wiki/Chromium"), for the **MSVC** version.
-
-     Chromium is a powerful web engine (parses HTML+Javascript)
-
-When we give an URL address to *ArrowDL*, *ArrowDL* downloads the page, parses the HTML page and collects the links.
-
-Due to rapid evolution of web technology, *ArrowDL* is designed to implement new parsers or add existing ones if required.
+     Gumbo is a lightweight HTML5 parser written in C. It parses HTML but does not execute JavaScript.
 
 
-## Code of Conduct
+* [Chromium](https://fr.wikipedia.org/wiki/Chromium "https://fr.wikipedia.org/wiki/Chromium") - used in MSVC builds.
 
-Click [here](CODE_OF_CONDUCT.md "CODE_OF_CONDUCT.md") for Code of Conduct.
+     Chromium provides a full web engine capable of processing HTML, CSS, and JavaScript.
+
+When you provide a URL, ArrowDL retrieves the web page, parses its content, and extracts available links.
+
+Web technologies evolve rapidly. ArrowDL is designed to support additional parsers and web engines as needed.
+
+
+## Development
+
+ArrowDL is written in **C++** and built with the [Qt](https://www.qt.io/ "https://www.qt.io/") framework.
+
+### Build status
+
+The following badge tracks the development branch:
+
+| develop |
+|-----------|
+| [![Built with GitHub Actions](https://github.com/setvisible/arrowdl/actions/workflows/deployment.yml/badge.svg?style=for-the-badge&branch=develop)](https://github.com/setvisible/ArrowDL/actions "Go to GitHub Actions") |
+
+
+## Building on Windows with Qt Creator
+
+The following instructions describe how to configure and build ArrowDL using Qt Creator on Windows.
+
+### Requirements
+
+* Qt Creator
+* A configured Qt Desktop Kit (for example, *Desktop Qt 6.3.1 MinGW 64-bit*, see **Tools** > **Options** > **Kits**)
+* CMake
+* A previously compiled version of libtorrent
+
+### Build instructions
+
+Assuming that libtorrent is already compiled.
+
+1. Open Qt Creator.
+
+1. Select **File** > **Open File or Project...** and open `./CMakeLists.txt` from the ArrowDL source directory.
+
+1. Select the appropriate build kit.
+
+1. Go to **Projects** > **Build** > **Parameters** and configure the CMake options.
+
+1. If CMake cannot locate OpenSSL automatically, specify its installation directory:
+
+    `OpenSSL_ROOT_DIR: "(path/to/Qt6)/Tools/OpenSSL/Win_x64"`
+
+1. Optionally, change the installation directory by setting:
+
+    `CMAKE_INSTALL_PREFIX: Chose another install path`
+
+1. Run CMake configuration.
+
+1. Open the Editor page, build the project, and run it.
+
+### Installing ArrowDL
+
+To install ArrowDL:
+
+1. Open **Projects** > **Build** > **Parameters**.
+
+1. In the build steps, enable the `install` target.
+
+1. Build the project to compile and install the application.
+
+
+## Other Build Configurations
+
+For additional build instructions, dependencies, and development tips, see [CONTRIBUTING.md](CONTRIBUTING.md "CONTRIBUTING.md").
+
+
+## Contributing
+
+Contributions, bug reports, and suggestions are welcome.
+
+Before contributing, please read the [Code of Conduct ](CODE_OF_CONDUCT.md "CODE_OF_CONDUCT.md") and the [Contribution Guide](CONTRIBUTING.md "CONTRIBUTING.md").
 
 
 ## Translations
 
-Click [here](TRANSLATORS.md "TRANSLATORS.md") for translator guide.
+ArrowDL welcomes contributions from translators.
 
+See [TRANSLATORS.md](TRANSLATORS.md "TRANSLATORS.md") for the translation guide.
 
-## Build with QtCreator on Windows
-
-Assuming that the configured Kit in QtCreator is the auto-detected *Desktop Qt 6.3.1 MinGW 64-bit (by default)*. (see **Tools** > **Options** > **Kits**)
-
-Assuming that libtorrent is already compiled.
-
-1. **File** > **Open File or Project...**. 
-   Select `./CMakeLists.txt`
-
-1. Go to page **Debug**. Click **Configure**
-
-1. Go to page **Projects**.
-   Select **Build** > **Parameters**    
-   Set the values:
-    - *Boost_ROOT*: "path/to/Boost"
-    - *LibtorrentRasterbar_ROOT*: "path/to/libtorrent"
-
-    Eventually, if OpenSSL path is not recognized, set explicitly:
-    - *OpenSSL_ROOT_DIR*: "(path/to/Qt6)/Tools/OpenSSL/Win_x64"
-
-    Moreover,
-    - *CMAKE_INSTALL_PREFIX*: Chose another install path.
-
-1. Click **Run CMake**.
-
-1. Go to page **Editor**. Build. Run.
-
-1. To install: go to page **Projects**.
-    Select **Build** > **Parameters**.
-    In Step *Build*, check *install* amongst the targets, thus CMake will build and install.
-
-
-## Other builds
-
-Click [here](CONTRIBUTING.md "CONTRIBUTING.md") for build instructions and tips.
 
 
 ## License and Disclaimer
 
 The code is released under the GNU [Lesser General Public License (LGPL)](LICENSE "LICENSE").
 
-Use it at your own risk. None of the authors, contributors, or anyone else connected with this ArrowDL software and the ArrowDL add-ons, in any way whatsoever, can be responsible for your use of the application. 
+Use it at your own risk. None of the authors, contributors, or anyone else connected with this ArrowDL software and the ArrowDL add-ons, in any way whatsoever, can be responsible for your use of the application.
 
 Please be aware that this site contains copyrighted material the use of which has not always been specifically authorized by the copyright owner.

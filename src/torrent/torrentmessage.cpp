@@ -175,7 +175,7 @@ QString TorrentPeerInfo::flagUnicodeSymbol(Flag flag)
     case RemoteInterested     : return S_LOVE;
     case RemoteChoked         : return S_RED_FLAG;
     case SupportsExtensions   : return S_RECEIPT;
-    case LocalConnection      : return S_SMILE;
+    case OutgoingConnection   : return S_SMILE;
     case Handshake            : return S_HAND_SHAKE;
     case Connecting           : return S_THUMB_UP;
         //case Queued
@@ -216,7 +216,7 @@ QString TorrentPeerInfo::flagComment(Flag flag)
     case RemoteInterested     : return "The peer is interested in us"_L1;
     case RemoteChoked         : return "The peer has choked us."_L1;
     case SupportsExtensions   : return "The peer supports the extension protocol."_L1;
-    case LocalConnection      : return "The peer connection was opened by us."_L1;
+    case OutgoingConnection   : return "The peer connection was opened by us."_L1;
     case Handshake            : return "The handshake is done."_L1;
     case Connecting           : return "The connection is in a half-open state."_L1;
     //case Queued             : return "The connection is currently queued for a connection attempt."_L1;
