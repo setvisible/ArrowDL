@@ -93,7 +93,7 @@ bool FileReader::read(IScheduler *scheduler)
             m_errorString = FileReader::tr("Unable to read data");
             return false;
         }
-    } catch (std::exception const& e) {
+    } catch (const std::exception &e) {
         m_fileReaderError = UnknownError;
         m_errorString = QString::fromUtf8(e.what());
         return false;

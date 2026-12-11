@@ -44,7 +44,9 @@ lt::sha1_hash TorrentUtils::fromUniqueId(const UniqueId &uuid)
 /******************************************************************************
  ******************************************************************************/
 TorrentInitialMetaInfo TorrentUtils::toTorrentInitialMetaInfo(
-    std::shared_ptr<lt::torrent_info const> ti)
+    std::shared_ptr<lt::torrent_info const> ti,
+    const lt::torrent_handle &handle,
+    const lt::add_torrent_params &params)
 {
     TorrentInitialMetaInfo m;
     if (!ti || !ti->is_valid()) {
@@ -65,18 +67,18 @@ TorrentInitialMetaInfo TorrentUtils::toTorrentInitialMetaInfo(
 
     m.name          = toString(ti->name()); // name of the .torrent file
 
-    m.creationDate  = toDateTime(ti->creation_date());
-    m.creator       = toString(ti->creator());
-    m.comment       = toString(ti->comment());
-    m.magnetLink    = toString(lt::make_magnet_uri(*ti));
+    m.creationDate  = toDateTime(params.creation_date);
+    m.creator       = toString(params.created_by);
+    m.comment       = toString(params.comment);
+    m.magnetLink    = toString(lt::make_magnet_uri(params));
 
-    for (auto node : ti->nodes()) {
+    for (auto node : params.dht_nodes) {
         m.nodes.append( TorrentNodeInfo(toString(node.first), node.second) );
     }
 
     //m.bytesMetaData = ti->metadata_size();
 
-    auto files = ti->files();
+    const auto &files = ti->layout();
     for (auto index : files.file_range()) {
 
         TorrentFileMetaInfo f;
@@ -87,7 +89,13 @@ TorrentInitialMetaInfo TorrentUtils::toTorrentInitialMetaInfo(
         if (flags & lt::file_storage::flag_executable) f.setFlag(TorrentFileMetaInfo::Flag::Executable);
         if (flags & lt::file_storage::flag_symlink)    f.setFlag(TorrentFileMetaInfo::Flag::Symlink);
 
-        f.hash              = toString(files.hash(index));
+        // v1 is deprecated
+        // if (ti->v1()) {
+        //    f.v1_hash = toString(files.hash(index));
+        // }
+        if (ti->v2()) {
+            f.v2_merkleRoot = toString(files.root(index));
+        }
 
         if (f.flags.testFlag(TorrentFileMetaInfo::Flag::Symlink)) {
             f.symlink       = toString(files.symlink(index));
@@ -99,13 +107,12 @@ TorrentInitialMetaInfo TorrentUtils::toTorrentInitialMetaInfo(
         f.isPadFile         = files.pad_file_at(index);
         f.bytesOffset       = static_cast<qsizetype>(files.file_offset(index));
         f.isPathAbsolute    = files.file_absolute_path(index);
-        f.crc32FilePathHash = files.file_path_hash(index, std::string());
+        f.crc32FilePathHash = files.file_path_hash(index, {});
 
         m.files.append(f);
     }
 
-
-    for (auto tracker : ti->trackers()) {
+    for (const auto& tracker : handle.trackers()) {
         auto t = toTorrentTrackerInfo(tracker);
         m.trackers.append(t);
     }
@@ -118,16 +125,17 @@ TorrentInitialMetaInfo TorrentUtils::toTorrentInitialMetaInfo(
         m.collections.append(toString(collection));
     }
 
-    for (auto web_seed : ti->web_seeds()) {
+    for (const auto &web_seed : params.url_seeds) {
         TorrentWebSeedMetaInfo w;
-        w.url   = toString(web_seed.url);
-        w.auth  = toString(web_seed.auth);
-        for (auto extra_header : web_seed.extra_headers) {
-            w.extraHeaders.append(
-                        QPair<QString,QString>(
-                            toString(extra_header.first),
-                            toString(extra_header.second)));
-        }
+        w.url   = toString(web_seed);
+        // w.url   = toString(web_seed.url);
+        // w.auth  = toString(web_seed.auth);
+        // for (auto extra_header : web_seed.extra_headers) {
+        //     w.extraHeaders.append(
+        //                 QPair<QString,QString>(
+        //                     toString(extra_header.first),
+        //                     toString(extra_header.second)));
+        // }
         m.webSeeds.append(w);
     }
     return m;
@@ -178,11 +186,12 @@ TorrentHandleInfo TorrentUtils::toTorrentHandleInfo(const lt::torrent_handle &ha
     // ***************
     std::vector<lt::peer_info> peers;
     handle.get_peer_info(peers);
-    for (auto peer : peers) {
+    for (const auto &peer : peers) {
         TorrentPeerInfo d;
 
-        auto peerIp = toString(peer.ip.address().to_string());
-        auto peerPort = peer.ip.port();
+        auto endpoint = peer.remote_endpoint();
+        auto peerIp = toString(endpoint.address().to_string());
+        auto peerPort = endpoint.port();
         d.endpoint = EndPoint(peerIp, peerPort);
         d.userAgent = toString(peer.client);
 
@@ -272,13 +281,13 @@ TorrentHandleInfo TorrentUtils::toTorrentHandleInfo(const lt::torrent_handle &ha
     return t;
 }
 
-TorrentMetaInfo TorrentUtils::toTorrentMetaInfo(const lt::add_torrent_params &params)
+TorrentMetaInfo TorrentUtils::toTorrentMetaInfo(const lt::torrent_handle &handle, const lt::add_torrent_params &params)
 {
     TorrentMetaInfo m;
 
     auto ti = params.ti;
 
-    m.initialMetaInfo = toTorrentInitialMetaInfo(ti);
+    m.initialMetaInfo = toTorrentInitialMetaInfo(ti, handle, params);
     for (auto tracker : params.trackers) {
         m.trackers2.append(toString(tracker));
     }
@@ -357,9 +366,9 @@ QString TorrentUtils::toString(const std::string &s)
     return QString::fromStdString(s);
 }
 
-QString TorrentUtils::toString(const lt::string_view &s)
+QString TorrentUtils::toString(const std::string_view &s)
 {
-    return QString::fromStdString(s.to_string()).toUpper();
+    return QString::fromUtf8(s.data(), qsizetype(s.size())).toUpper();
 }
 
 QString TorrentUtils::toString(const lt::sha1_hash &hash)
@@ -369,6 +378,11 @@ QString TorrentUtils::toString(const lt::sha1_hash &hash)
         return QString::fromStdString(hex).toUpper();
     }
     return {};
+}
+
+QString TorrentUtils::toString(const lt::digest32<256> &hash)
+{
+    return QString::fromStdString(lt::aux::to_hex(hash));
 }
 
 QBitArray TorrentUtils::toBitArray(const lt::typed_bitfield<lt::piece_index_t> &vec)

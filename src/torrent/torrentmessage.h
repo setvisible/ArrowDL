@@ -28,6 +28,8 @@
 #include <QtCore/QTime>
 #include <QtNetwork/QHostAddress>
 
+#include "libtorrent/session.hpp"
+
 typedef QString UniqueId;
 
 /******************************************************************************
@@ -131,7 +133,9 @@ public:
     QString fileName = {};
     QString filePath = {};
 
-    QString hash = {}; // unique identifier
+    // BitTorrent v1 / v2
+    // QString v1_hash;       // SHA-1 ou SHA-256 w.r.t. the context
+    QString v2_merkleRoot; // SHA-256
 
     QDateTime modifiedTime = {};
 
@@ -547,6 +551,13 @@ struct TorrentData
     auto operator<=>(const TorrentData&) const = default;
 
     UniqueId unique_id = {};
+
+    /// immutable info-dict data: files, pieces, hash, sizes
+    // std::shared_ptr<lt::torrent_info const> ti;
+
+    /// mutable session data: trackers, seeds, comments, dates, DHT
+    lt::add_torrent_params params;
+
     TorrentMetaInfo metaInfo = {};
     TorrentHandleInfo detail = {};
 };

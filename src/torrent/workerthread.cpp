@@ -20,6 +20,7 @@
 #include <chrono>
 
 #include "libtorrent/alert_types.hpp"
+#include "libtorrent/load_torrent.hpp"
 #include "libtorrent/session.hpp"
 
 #ifndef TORRENT_DISABLE_EXTENSIONS
@@ -108,23 +109,25 @@ void WorkerThread::setSettings(lt::settings_pack &pack)
  ******************************************************************************/
 TorrentInitialMetaInfo WorkerThread::dump(const QString &filename) const
 {
-    lt::error_code error_code;
-    const lt::torrent_info torrent_info(filename.toStdString(), error_code);
-    if (error_code) {
-        // qWarning() << "failed to decode file '"
+    lt::error_code ec;
+    auto params = lt::load_torrent_file(filename.toStdString(), ec, lt::load_torrent_limits{});
+    if (ec) {
+        // qWarning() << "Failed to load torrent:"
         //            << filename
-        //            << "' due to"
-        //            << QString::fromStdString(error_code.message());
+        //            << QString::fromStdString(ec.message());
         return {};
     }
-    auto ptr_torrent_info= std::make_shared<lt::torrent_info>(torrent_info);
-    return TorrentUtils::toTorrentInitialMetaInfo(ptr_torrent_info);
+    auto ti = params.ti;
+    if (!ti || !ti->is_valid()) {
+        return {};
+    }
+    const lt::torrent_handle handle; // handle = findTorrent()
+    return TorrentUtils::toTorrentInitialMetaInfo(ti, handle, params);
 }
 
 /******************************************************************************
  ******************************************************************************/
-lt::torrent_handle WorkerThread::addTorrent(lt::add_torrent_params const& params,
-                                            lt::error_code& ec)
+lt::torrent_handle WorkerThread::addTorrent(const lt::add_torrent_params &params, lt::error_code &ec)
 {
     qDebug_2 << Q_FUNC_INFO;
     Q_ASSERT(m_session_ptr);
@@ -643,6 +646,7 @@ inline void WorkerThread::onTorrentAdded(const lt::torrent_handle &handle,
 
         TorrentData d;
         d.unique_id = TorrentUtils::toUniqueId(handle.info_hash());
+        d.params = params;
         d.metaInfo.error = TorrentError(TorrentError::FailedToAddError);
         d.metaInfo.error.message = QString::fromStdString(error.message());
         emit dataUpdated(d);
@@ -677,7 +681,7 @@ inline void WorkerThread::onMetadataReceived(const lt::torrent_handle &handle)
         if (handle.is_valid()) {
             std::shared_ptr<lt::torrent_info const> ti = handle.torrent_file();
             if (ti) {
-                d.metaInfo.initialMetaInfo = TorrentUtils::toTorrentInitialMetaInfo(ti);
+                d.metaInfo.initialMetaInfo = TorrentUtils::toTorrentInitialMetaInfo(ti, handle, d.params);
             }
         }
         emit metadataUpdated(d);
@@ -703,6 +707,7 @@ inline void WorkerThread::signalizeDataUpdated(const lt::torrent_handle &handle,
     }
     TorrentData d;
     d.unique_id = TorrentUtils::toUniqueId(handle.info_hash());
+    d.params = params;
     d.detail = TorrentUtils::toTorrentHandleInfo(handle);
 
     auto ti = params.ti;

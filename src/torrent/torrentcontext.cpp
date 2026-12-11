@@ -28,15 +28,19 @@
 #include <QtNetwork/QNetworkReply>
 
 #include <chrono>
+#include <fstream>
+#include <string_view>
 
 #include "libtorrent/add_torrent_params.hpp"
 #include "libtorrent/bdecode.hpp"
 #include "libtorrent/bencode.hpp"
 #include "libtorrent/create_torrent.hpp"
+#include "libtorrent/load_torrent.hpp"
 #include "libtorrent/magnet_uri.hpp"
 #include "libtorrent/session.hpp"
 #include "libtorrent/settings_pack.hpp"
 #include "libtorrent/version.hpp"
+#include <libtorrent/write_resume_data.hpp>
 
 /* Show the thread, of which the debug message comes from */
 #define qDebug_1 qDebug() << " + | " // from TorrentContext
@@ -315,7 +319,7 @@ void TorrentContext::prepareTorrent(Torrent *torrent)
         } else {
             qDebug_1 << Q_FUNC_INFO << "error: can't prepare, invalid format";
         }
-    } catch (std::exception const& e) {
+    } catch (const std::exception &e) {
         qWarning() << "Caught exception in " << Q_FUNC_INFO << ": " << QString::fromUtf8(e.what());
     }
 }
@@ -326,7 +330,7 @@ void TorrentContext::stopPrepare(Torrent *torrent)
         abortNetworkReply(torrent); // abort conventional download
         removeTorrent(torrent);     // also abort magnet metainfo download
 
-    } catch (std::exception const& e) {
+    } catch (const std::exception &e) {
         qWarning() << "Caught exception in " << Q_FUNC_INFO << ": " << QString::fromUtf8(e.what());
     }
 }
@@ -339,7 +343,7 @@ bool TorrentContext::hasTorrent(Torrent *torrent)
         qDebug_1 << Q_FUNC_INFO;
         auto handle = find(torrent);
         return handle.is_valid();
-    } catch (std::exception const& e) {
+    } catch (const std::exception &e) {
         qWarning() << "Caught exception in " << Q_FUNC_INFO << ": " << QString::fromUtf8(e.what());
     }
     return false;
@@ -360,7 +364,7 @@ bool TorrentContext::addTorrent(Torrent *torrent)
             return false;
         }
         return true;
-    } catch (std::exception const& e) {
+    } catch (const std::exception &e) {
         qWarning() << "Caught exception in " << Q_FUNC_INFO << ": " << QString::fromUtf8(e.what());
         return false;
     }
@@ -379,7 +383,7 @@ void TorrentContext::removeTorrent(Torrent *torrent)
             m_hashMap.remove(uuid);
         }
 
-    } catch (std::exception const& e) {
+    } catch (const std::exception &e) {
         qWarning() << "Caught exception in " << Q_FUNC_INFO << ": " << QString::fromUtf8(e.what());
     }
 }
@@ -394,7 +398,7 @@ void TorrentContext::resumeTorrent(Torrent *torrent)
         if (handle.is_valid()) {
             handle.resume();
         }
-    } catch (std::exception const& e) {
+    } catch (const std::exception &e) {
         qWarning() << "Caught exception in " << Q_FUNC_INFO << ": " << QString::fromUtf8(e.what());
     }
 }
@@ -421,7 +425,7 @@ void TorrentContext::setPriority(Torrent *torrent, int index, TorrentFileInfo::P
         torrent->setFilePriority(index, p);
 
         changeFilePriority(torrent, index, p);
-    } catch (std::exception const& e) {
+    } catch (const std::exception &e) {
         qWarning() << "Caught exception in " << Q_FUNC_INFO << ": " << QString::fromUtf8(e.what());
     }
 }
@@ -567,66 +571,72 @@ void TorrentContext::onMetadataUpdated(TorrentData data)
 {
     qDebug_1 << Q_FUNC_INFO;
     auto torrent = find(data.unique_id);
-    if (torrent) {
-        torrent->setDetail(data.detail, true);
-        torrent->setMetaInfo(data.metaInfo); // setMetaInfo will emit the GUI update signal
+    if (!torrent) {
+        return;
+    }
+    torrent->setDetail(data.detail, true);
+    torrent->setMetaInfo(data.metaInfo); // setMetaInfo will emit the GUI update signal
 
-        auto handle = m_workerThread->findTorrent(data.unique_id);
-        if (handle.is_valid()) {
-            auto ti = handle.torrent_file();
+    auto handle = m_workerThread->findTorrent(data.unique_id);
+    if (!handle.is_valid()) {
+        return;
+    }
+    auto ti = handle.torrent_file();
+    if (!ti) {
+        return;
+    }
 
-            try {
-                /*
-                 * Try to save the torrent file on disk.
-                 *
-                 * Note:
-                 * Torrent files in BitTorrent v2 throw exception
-                 * because Bencode cannot write a file with missing piece hashes.
-                 */
+    try {
+        /*
+         * Try to save the torrent file on disk.
+         *
+         * Note:
+         * Torrent files in BitTorrent v2 throw exception
+         * because Bencode cannot write a file with missing piece hashes.
+         */
 
-                if (ti) {
-                    auto torrentFile = torrent->localFullFileName();  // destination
-                    ensureDestinationPathExists(torrent);
+        auto torrentFile = torrent->localFullFileName();  // destination
+        ensureDestinationPathExists(torrent);
 
-                    writeTorrentFileFromMagnet(torrentFile, ti);
+        writeTorrentFileFromMagnet(torrentFile, data.params);
 
-                    /*
-                     * The .torrent file is immediately loaded after being written,
-                     * so that the program ensures the file is correctly written
-                     * (compliant with the bittorrent format specification).
-                     */
-                    readTorrentFile(torrentFile, torrent);
-                }
-                /*
-                 * `removeTorrent` aborts the torrent download,
-                 * but contrary to the name, it keeps the file on disk.
-                 *
-                 * This is temporarly disabled.
-                 */
-                // removeTorrent(torrent);
+        /*
+         * The .torrent file is immediately loaded after being written,
+         * so that the program ensures the file is correctly written
+         * (compliant with the bittorrent format specification).
+         */
+        readTorrentFile(torrentFile, torrent);
 
-            } catch (const std::exception &exception) {
+        /*
+         * `removeTorrent` aborts the torrent download,
+         * but contrary to the name, it keeps the file on disk.
+         *
+         * This is temporarly disabled.
+         */
+        // removeTorrent(torrent);
 
-                qWarning() << "Caught exception" << QString::fromUtf8(exception.what());
+    } catch (const std::exception &exception) {
 
-                /*
-                 * Safe mode: .torrent file is not saved on disk.
-                 */
-                if (ti) {
-                    auto metaInfo = torrent->metaInfo();
+        qWarning() << "Caught exception" << QString::fromUtf8(exception.what());
 
-                    TorrentInitialMetaInfo initialMetaInfo = TorrentUtils::toTorrentInitialMetaInfo(ti);
-                    metaInfo.initialMetaInfo = initialMetaInfo;
+        /*
+         * Safe mode: .torrent file is not saved on disk.
+         */
+        auto metaInfo = torrent->metaInfo();
 
-                    auto info = torrent->info();
-                    info.state = TorrentInfo::stopped;
-                    torrent->setInfo(info, true);
-                    torrent->setMetaInfo(metaInfo); // setMetaInfo will emit the GUI update signal
+        auto initialMetaInfo = TorrentUtils::toTorrentInitialMetaInfo(
+            ti,
+            handle,
+            data.params
+        );
+        metaInfo.initialMetaInfo = initialMetaInfo;
 
-                    resetPriorities(torrent);
-                }
-            }
-        }
+        auto info = torrent->info();
+        info.state = TorrentInfo::stopped;
+        torrent->setInfo(info, true);
+        torrent->setMetaInfo(metaInfo); // setMetaInfo will emit the GUI update signal
+
+        resetPriorities(torrent);
     }
 }
 
@@ -822,36 +832,18 @@ bool TorrentContext::writeTorrentFile(const QString &filename, QIODevice *data)
 
 void TorrentContext::writeTorrentFileFromMagnet(
     const QString &filename,
-    std::shared_ptr<lt::torrent_info const> ti)
+    const lt::add_torrent_params &params)
 {
-    /*
-     * BUGFIX Libtorrent v2.0.9
-     * This method is temporarly deprecated
-     * due to bug with generate() when writing v2-mode torrents to disk.
-     */
-    return;
-
     archiveExistingFile(filename);
 
     // Bittorrent Encoding
-    lt::create_torrent ct(*ti);
-
-    // BUG
-    // Torrent in v2-mode are currently not supported,
-    // because the mode doesn't generate piece hash.
-    /// \todo add piece layers manually before generate() it
-    auto entry = ct.generate(); // this method throws exception
-
-    std::vector<char> buffer;
-    lt::bencode(std::back_inserter(buffer), entry);
+    auto entry = lt::write_torrent_file(params);
 
     // Write
-    QByteArray data(&buffer[0], static_cast<int>(buffer.size()));
-    QFile file(filename);
-    if (file.open(QIODevice::WriteOnly)) {
-        file.write(data);
-        file.close();
-    }
+    QByteArray path = filename.toUtf8();
+    std::ofstream out(path.constData(), std::ios::binary);
+
+    lt::bencode(std::ostream_iterator<char>(out), entry);
 }
 
 /******************************************************************************
@@ -910,7 +902,7 @@ bool TorrentContext::_addTorrent(Torrent *torrent) // resumeTorrent
     info.state = TorrentInfo::checking_files;
     torrent->setInfo(info, false);
 
-    auto source = torrent->url();
+    QString source = torrent->url();
     auto torrentFile = torrent->localFullFileName(); // destination
 
     if (QFileInfo::exists(torrentFile)) {
@@ -932,15 +924,15 @@ bool TorrentContext::_addTorrent(Torrent *torrent) // resumeTorrent
         auto bytes = source.toLatin1();
         // QByteArray bytes = source.toUtf8();
 
-        auto ptr = bytes.constData();
-        auto size = static_cast<boost::string_view::size_type>(bytes.size());
+        std::string_view uri(
+            bytes.constData(),
+            static_cast<std::size_t>(bytes.size()));
 
-        lt::string_view uri { ptr, size };
         lt::error_code ec;
-        p = lt::parse_magnet_uri(uri.to_string(), ec);
+        p = lt::parse_magnet_uri(uri, ec);
         if (ec) {
             qDebug_1 << "invalid magnet link:";
-            qDebug_1 << QString::fromStdString(uri.to_string());
+            qDebug_1 << source;
             qDebug_1 << QString::fromStdString(ec.message());
             return false;
         }
@@ -951,32 +943,36 @@ bool TorrentContext::_addTorrent(Torrent *torrent) // resumeTorrent
         p.file_priorities.assign(1000000, lt::dont_download);
 
     } else {
-        if (isTorrentSource(source)) { // Add from .torrent file
-            auto torrent = source.toStdString();
+        if (isTorrentSource(source)) {
+            // Add from .torrent file
+            const QByteArray path = source.toUtf8();
+            const std::string filename(
+                path.constData(),
+                static_cast<std::size_t>(path.size()));
+
+            // Load the complete torrent parameters
             lt::error_code ec;
-            auto ti = std::make_shared<lt::torrent_info>(torrent, ec);
+            p = lt::load_torrent_file(filename, ec, lt::load_torrent_limits{});
+
             if (ec) {
                 qDebug_1 << "failed to load torrent";
-                qDebug_1 << QString::fromStdString(torrent);
+                qDebug_1 << source;
                 qDebug_1 << QString::fromStdString(ec.message());
                 return false;
             }
-            p.ti = ti;
-
         } else {
-
             // Add from the info-hash of the torrent
             //
             // set this to the info hash of the torrent to add in case the info-hash
             // is the only known property of the torrent. i.e. you don't have a
             // .torrent file nor a magnet link.
-
-            auto bytes = source.toLocal8Bit();
+            const QByteArray bytes = source.toLocal8Bit();
             lt::sha1_hash h1(bytes.constData());
             lt::info_hash_t infohashes(h1);
             p.info_hashes = infohashes;
         }
 
+        // Apply file priorities
         p.file_priorities.clear();
         for (auto fi = 0; fi < torrent->fileCount(); ++fi) {
             auto priority = TorrentUtils::fromPriority(torrent->filePriority(fi));

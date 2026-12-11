@@ -117,7 +117,7 @@ private:
 
     void archiveExistingFile(const QString &filename);
     bool writeTorrentFile(const QString &filename, QIODevice *data);
-    void writeTorrentFileFromMagnet(const QString &filename, std::shared_ptr<lt::torrent_info const> ti);
+    void writeTorrentFileFromMagnet(const QString &filename, const lt::add_torrent_params &params);
     void readTorrentFile(const QString &filename, Torrent *torrent);
 
     void resetPriorities(Torrent *torrent);

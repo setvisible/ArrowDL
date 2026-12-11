@@ -367,7 +367,7 @@ void TorrentFileTableModel::retranslateUi()
             << tr("Pieces")
             << tr("Priority")
             << tr("Modification date")
-            << tr("SHA-1")
+            << tr("SHA-256 (v2)")
             << tr("CRC-32");
 }
 
@@ -486,7 +486,7 @@ QVariant TorrentFileTableModel::data(const QModelIndex &index, int role) const
         case  8: return percent(mi, ti);
         case  9: return ti.priority;
         case 10: return mi.modifiedTime;
-        case 11: return mi.hash;
+        case 11: return mi.v2_merkleRoot;
         case 12: return mi.crc32FilePathHash;
         default:
             break;
@@ -505,7 +505,7 @@ QVariant TorrentFileTableModel::data(const QModelIndex &index, int role) const
         case  8: return {}; // Progress bar
         case  9: return ti.priorityString();
         case 10: return mi.modifiedTime;
-        case 11: return mi.hash;
+        case 11: return mi.v2_merkleRoot;
         case 12: return mi.crc32FilePathHash;
         default:
             break;
