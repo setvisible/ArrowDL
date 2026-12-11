@@ -179,7 +179,7 @@ public:
         RemoteInterested,
         RemoteChoked,
         SupportsExtensions,
-        LocalConnection,
+        OutgoingConnection,
         Handshake,
         Connecting,
         //Queued,
